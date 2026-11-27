@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { getRoute } from "../utils/navigation";
 import { handleKioskResponse } from "./responseHandler";
+import { resolveUiScreenAndContext } from "./voice/conversationService";
 import { isValidTranscript, isNonSpeechTranscript } from "./voice/transcriptFilter";
 
 describe("Prasadam Voice & Navigation Integration", () => {
@@ -155,6 +156,323 @@ describe("Prasadam Voice & Navigation Integration", () => {
         handleKioskResponse({ screen: "unknown_mystery_page" }, { navigate, executeUIAction })
       ).not.toThrow();
       expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it("does not re-navigate blindly on provider outage or missing section_id", () => {
+      const navigate = vi.fn();
+      handleKioskResponse(
+        {
+          message: "Voice assistant temporarily unavailable",
+          screen: "menu_items",
+          actions: [],
+          data: { provider_outage: true, section_id: "dose_special" },
+        },
+        { navigate, location: { pathname: "/menu-items", search: "?section=dose_special" } }
+      );
+      handleKioskResponse(
+        {
+          message: "Showing menu items",
+          screen: "menu_items",
+          actions: [],
+          data: {},
+        },
+        { navigate, location: { pathname: "/menu-items", search: "?section=dose_special" } }
+      );
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it("navigates via fallback when actions is empty and a valid destination is provided", () => {
+      const navigate = vi.fn();
+      const executeUIAction = vi.fn();
+
+      handleKioskResponse(
+        {
+          message: "Chinese starters include Gobi Manchurian.",
+          intent: "menu_query",
+          screen: "menu_items",
+          actions: [],
+          data: {
+            section_id: "chinese_starters",
+            category_id: "starters_and_sides",
+          },
+        },
+        {
+          navigate,
+          location: { pathname: "/menu-items", search: "?section=chinese_rice_items" },
+          executeUIAction,
+        }
+      );
+
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("/menu-items?section=chinese_starters");
+      expect(executeUIAction).not.toHaveBeenCalled();
+    });
+
+    it("navigates to a different section from a Categories section URL", () => {
+      const navigate = vi.fn();
+
+      handleKioskResponse(
+        {
+          intent: "menu_query",
+          screen: "menu_items",
+          actions: [],
+          data: {
+            section_id: "chinese_starters",
+            category_id: "starters_and_sides",
+          },
+        },
+        {
+          navigate,
+          location: {
+            pathname: "/Categories",
+            search: "?group=meals_and_rice&section=north_indian_rice_items",
+          },
+        }
+      );
+
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("/menu-items?section=chinese_starters");
+    });
+
+    it("does not duplicate navigation when an explicit navigate action was already processed", () => {
+      const navigate = vi.fn();
+
+      handleKioskResponse(
+        {
+          intent: "show_section",
+          screen: "menu_items",
+          actions: [
+            {
+              type: "navigate",
+              payload: { screen: "menu_items", section_id: "chinese_starters" },
+            },
+          ],
+          data: { section_id: "chinese_starters" },
+        },
+        {
+          navigate,
+          location: { pathname: "/menu-items", search: "?section=chinese_rice_items" },
+        }
+      );
+
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("/menu-items?section=chinese_starters");
+    });
+
+    it("processes cart-only actions without triggering fallback navigation", () => {
+      const navigate = vi.fn();
+      const executeUIAction = vi.fn();
+      const payload = { id: "ghee_plain_dosa", name: "Ghee Plain Dosa", quantity: 1, price: 70 };
+
+      handleKioskResponse(
+        {
+          intent: "add_to_cart",
+          screen: "menu_items",
+          actions: [{ type: "add_to_cart", payload }],
+          data: {
+            section_id: "dose_special",
+            cart: [payload],
+          },
+        },
+        {
+          navigate,
+          location: {
+            pathname: "/Categories",
+            search: "?group=south_indian_favourites&section=dose_special",
+          },
+          executeUIAction,
+        }
+      );
+
+      expect(executeUIAction).toHaveBeenCalledWith("add_to_cart", payload, {
+        backendCartSynced: true,
+      });
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it("does not navigate when response contains stale section info without requesting navigation", () => {
+      const navigate = vi.fn();
+
+      // Non-navigation intent with stale section_id while user is on /cart
+      handleKioskResponse(
+        {
+          intent: "dietary_query",
+          screen: "menu_items",
+          actions: [],
+          data: { section_id: "chinese_rice_items" },
+        },
+        { navigate, location: { pathname: "/cart", search: "" } }
+      );
+
+      // Same section already displayed on /Categories?group=...&section=...
+      handleKioskResponse(
+        {
+          intent: "menu_query",
+          screen: "menu_items",
+          actions: [],
+          data: { section_id: "chinese_rice_items" },
+        },
+        {
+          navigate,
+          location: {
+            pathname: "/Categories",
+            search: "?group=meals_and_rice&section=chinese_rice_items",
+          },
+        }
+      );
+
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it("navigates from /Categories to snacks section for Kannada snacks discovery response", () => {
+      const navigate = vi.fn();
+
+      handleKioskResponse(
+        {
+          message: "ಸ್ನ್ಯಾಕ್ಸ್ ವಿಭಾಗದಲ್ಲಿ ಮದ್ದೂರ್ ವಡೆ (₹35) ಮತ್ತು ಗೋಳಿ ಬಜ್ಜಿ (₹65) ಲಭ್ಯವಿದೆ.",
+          screen: "menu_items",
+          intent: "show_section",
+          language: "kn",
+          actions: [
+            {
+              type: "navigate",
+              payload: {
+                screen: "menu_items",
+                section_id: "bajji_pakoda_snacks",
+                category_id: "south_indian_favourites",
+              },
+            },
+          ],
+          data: {
+            section_id: "bajji_pakoda_snacks",
+            category_id: "south_indian_favourites",
+          },
+        },
+        {
+          navigate,
+          location: { pathname: "/Categories", search: "" },
+        }
+      );
+
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("/menu-items?section=bajji_pakoda_snacks");
+    });
+
+    it("refreshes /clarification in place with replace:true and preserves prior origin when updating clarification options", () => {
+      const navigate = vi.fn();
+      const updatedClarification = {
+        active: true,
+        query: "Masala Dosa",
+        original_query: "Masala Dosa",
+        original_requested_quantity: 1,
+        requested_quantity: 1,
+        discovery_query: "Paneer Dosa",
+        question: "Showing options for Paneer Dosa (pending: Masala Dosa ×1).",
+        options: [
+          { id: "paneer_plain_dosa", name: "Paneer Plain Dosa", price: 115 },
+          { id: "paneer_masala_dosa", name: "Paneer Masala Dosa", price: 130 },
+        ],
+      };
+
+      handleKioskResponse(
+        {
+          message: "ಪನ್ನೀರ್‌ನಲ್ಲಿ Paneer Plain Dosa (₹115) ಮತ್ತು Paneer Masala Dosa (₹130) ಇದೆ.",
+          screen: "clarification",
+          intent: "clarify_item",
+          actions: [
+            {
+              type: "navigate",
+              payload: { screen: "clarification", clarification: updatedClarification },
+            },
+          ],
+          data: { clarification: updatedClarification },
+        },
+        {
+          navigate,
+          location: {
+            pathname: "/clarification",
+            search: "",
+            state: { origin: "/menu-items?section=dose_special" },
+          },
+        }
+      );
+
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("/clarification", {
+        state: {
+          clarification: updatedClarification,
+          origin: "/menu-items?section=dose_special",
+        },
+        replace: true,
+      });
+    });
+
+    it("routes browse_selection filtered results to /clarification while preserving origin route", () => {
+      const navigate = vi.fn();
+      const executeUIAction = vi.fn();
+      const browseSelection = {
+        active: true,
+        clarification_active: true,
+        display_mode: "browse_selection",
+        mode: "browse_selection",
+        question: "Showing Paneer Curries",
+        options: [
+          { id: "paneer_butter_masala", name: "Paneer Butter Masala", price: 180, section_id: "indian_curries" },
+          { id: "shahi_paneer", name: "Shahi Paneer", price: 225, section_id: "indian_curries" },
+        ],
+      };
+
+      handleKioskResponse(
+        {
+          message: "Here are the Paneer Curries available.",
+          screen: "clarification",
+          intent: "menu_query",
+          actions: [
+            {
+              type: "navigate",
+              payload: { screen: "clarification", clarification: browseSelection },
+            },
+          ],
+          data: { clarification: browseSelection },
+        },
+        {
+          navigate,
+          location: { pathname: "/menu-items", search: "?section=indian_curries" },
+          executeUIAction,
+        }
+      );
+
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("/clarification", {
+        state: {
+          clarification: browseSelection,
+          origin: "/menu-items?section=indian_curries",
+        },
+        replace: false,
+      });
+    });
+  });
+
+  describe("UI Screen & Context Normalization (conversationService.js)", () => {
+    it("maps React Router paths and query params to canonical screens and ui_context", () => {
+      expect(
+        resolveUiScreenAndContext({ pathname: "/menu-items", search: "?section=dose_special" })
+      ).toEqual({
+        screen: "menu_items",
+        uiContext: { route: "/menu-items?section=dose_special", section_id: "dose_special" },
+      });
+      expect(
+        resolveUiScreenAndContext({ pathname: "/Categories", search: "?group=beverages_and_sweets" })
+      ).toEqual({
+        screen: "subcategories",
+        uiContext: { route: "/Categories?group=beverages_and_sweets", category_id: "beverages_and_sweets" },
+      });
+      expect(
+        resolveUiScreenAndContext({ pathname: "/cart", search: "" })
+      ).toEqual({
+        screen: "cart",
+        uiContext: { route: "/cart" },
+      });
     });
   });
 

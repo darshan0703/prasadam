@@ -21,7 +21,7 @@ import "./Categories.css";
 export function OrderCompletePage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { stopVoiceConversation } = useVoiceConversation();
+  const { stopVoiceConversation, resetGreetingState } = useVoiceConversation();
 
   useEffect(() => {
     syncScreen("order_complete");
@@ -52,9 +52,17 @@ export function OrderCompletePage() {
   const handleStartNewOrder = () => {
     // Retire completed session tokens
     if (typeof window !== "undefined") {
+      const oldSessionId =
+        sessionStorage.getItem("session_id") || localStorage.getItem("session_id");
+      if (oldSessionId) {
+        sessionStorage.removeItem(`kiosk_greeting_played_${oldSessionId}`);
+      }
       sessionStorage.removeItem("session_id");
       sessionStorage.removeItem("prasadam_kiosk_cart");
       localStorage.removeItem("session_id");
+    }
+    if (typeof resetGreetingState === "function") {
+      resetGreetingState();
     }
     navigate("/", { replace: true });
   };

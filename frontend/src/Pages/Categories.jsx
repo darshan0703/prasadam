@@ -11,6 +11,7 @@ import {
   findSectionById,
 } from "../data/prasadamMenuStructure";
 import { useCart } from "../context/CartContext";
+import { useVoiceConversation } from "../context/VoiceConversationProvider";
 import { syncScreen } from "../services/screenService";
 import "./Categories.css";
 
@@ -18,6 +19,7 @@ export function Categories() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { cart, total, clearCart } = useCart();
+  const { startVoiceConversation, voiceActive } = useVoiceConversation();
 
   const [activeGroupId, setActiveGroupId] = useState(
     searchParams.get("group") || null
@@ -27,6 +29,13 @@ export function Categories() {
   );
 
   const [showCartDrawer, setShowCartDrawer] = useState(false);
+
+  // Automatically start voice session & initial greeting when entering menu if not already active
+  useEffect(() => {
+    if (!voiceActive) {
+      startVoiceConversation();
+    }
+  }, [voiceActive, startVoiceConversation]);
 
   // Synchronize state with URL parameters to support browser refresh/back button
   useEffect(() => {

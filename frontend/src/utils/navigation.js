@@ -12,6 +12,7 @@ export const screenRoutes = {
   menu_items: "/menu-items",
   product: "/product",
   product_details: "/product",
+  clarification: "/clarification",
   cart: "/cart",
   checkout: "/cart",
   payment: "/cart",

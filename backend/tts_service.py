@@ -25,14 +25,19 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 import numpy as np
 import soundfile as sf
+from elevenlabs_service import ElevenLabsTTSService, ElevenLabsAPIError
+from google_tts_service import GoogleCloudTTSService, GoogleCloudTTSAPIError
+from perf_instrumentation import perf_span
 
 logger = logging.getLogger("prasadam.tts")
 logging.basicConfig(level=logging.INFO)
 
 try:
-    from kokoro import KPipeline
+    from pykokoro import GenerationConfig, KokoroSynthesizer, SynthesisConfig
 except ImportError:
-    KPipeline = None
+    GenerationConfig = None
+    KokoroSynthesizer = None
+    SynthesisConfig = None
 
 
 class DualLanguageTTSService:
@@ -74,14 +79,45 @@ class DualLanguageTTSService:
 
         # System binaries
         self.say_bin = shutil.which("say") or "/usr/bin/say"
-        self.ffmpeg_bin = shutil.which("ffmpeg") or "/Users/pavan/.local/bin/ffmpeg"
+        self.ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
         self.kannada_voice = os.getenv("KANNADA_VOICE", "Soumya")
 
-        if auto_init:
+        # Primary Kannada neural speech provider: Google Cloud TTS (kn-IN-Chirp3-HD-Despina)
+        self.google_tts = GoogleCloudTTSService()
+
+        # Primary English neural speech provider: ElevenLabs
+        self.elevenlabs = ElevenLabsTTSService()
+
+        # Kokoro toggle: Temporarily disabled per architectural requirement.
+        # Kokoro implementation is preserved for future reactivation.
+        self.kokoro_enabled = os.getenv("KOKORO_ENABLED", "false").lower() in ("true", "1", "yes")
+
+        if auto_init and self.kokoro_enabled:
             self.initialize()
 
+    def _resolve_kokoro_lang(self) -> str:
+        """Maps Kokoro short lang codes ('a', 'b') to pykokoro language identifiers."""
+        code = (self.lang_code or "a").strip().lower()
+        if code in ("b", "en-gb", "en_gb"):
+            return "en-gb"
+        if code in ("a", "en", "en-us", "en_us"):
+            return "en-us"
+        return code
+
+    def _build_kokoro_config(self, voice: Optional[str] = None, speed: float = 1.0) -> Any:
+        espeak_bin = shutil.which("espeak-ng") or "/opt/homebrew/bin/espeak-ng"
+        if os.path.exists(espeak_bin) and not os.getenv("ESPEAKNG_RUNTIME_EXECUTABLE"):
+            os.environ["ESPEAKNG_RUNTIME_EXECUTABLE"] = espeak_bin
+        target_voice = voice if (voice and voice in self.SUPPORTED_VOICES) else self.default_voice
+        return SynthesisConfig(
+            voice=target_voice,
+            generation=GenerationConfig(lang=self._resolve_kokoro_lang(), speed=float(speed)),
+            long_text_split="sentence",
+            long_text_use_spacy=False,
+        )
+
     def initialize(self) -> bool:
-        """Loads the Kokoro KPipeline model into memory once."""
+        """Initializes the PyKokoro ONNX synthesizer instance once."""
         if self._is_initialized and self.pipeline is not None:
             return True
 
@@ -89,34 +125,34 @@ class DualLanguageTTSService:
             if self._is_initialized and self.pipeline is not None:
                 return True
 
-            logger.info("Initializing Kokoro TTS (lang_code=%s, repo_id=%s)...", self.lang_code, self.repo_id)
-            if KPipeline is None:
-                self._init_error = "kokoro package is not installed."
+            logger.info("Initializing PyKokoro TTS (lang=%s, default_voice=%s)...", self._resolve_kokoro_lang(), self.default_voice)
+            if KokoroSynthesizer is None or SynthesisConfig is None or GenerationConfig is None:
+                self._init_error = "pykokoro package is not installed."
                 logger.error("Kokoro TTS initialization failed: %s", self._init_error)
                 return False
 
             try:
-                self.pipeline = KPipeline(
-                    lang_code=self.lang_code,
-                    repo_id=self.repo_id,
-                )
+                cfg = self._build_kokoro_config(voice=self.default_voice, speed=1.0)
+                self.pipeline = KokoroSynthesizer(cfg)
                 self._is_initialized = True
                 self._init_error = None
                 logger.info(
-                    "Kokoro TTS initialized! (Voice: %s, Rate: %d Hz). Kannada voice: %s (%s)",
+                    "PyKokoro TTS initialized! (Voice: %s, Rate: %d Hz). Legacy macOS voice: %s (%s)",
                     self.default_voice,
                     self.sample_rate,
                     self.kannada_voice,
-                    "available" if os.path.exists(self.say_bin) else "unavailable"
+                    "available" if os.path.exists(self.say_bin) else "unavailable",
                 )
                 return True
             except Exception as e:
-                self._init_error = f"Kokoro model load error: {repr(e)}"
-                logger.error("Kokoro TTS initialization error: %s", self._init_error, exc_info=True)
+                self._init_error = f"PyKokoro model load error: {repr(e)}"
+                logger.error("PyKokoro TTS initialization error: %s", self._init_error, exc_info=True)
                 return False
 
     def is_ready(self) -> bool:
-        """Checks if speech engines are available."""
+        """Checks if Kokoro speech engine is available."""
+        if not self.kokoro_enabled:
+            return False
         return self._is_initialized and self.pipeline is not None
 
     def has_kannada_script(self, text: str) -> bool:
@@ -192,7 +228,9 @@ class DualLanguageTTSService:
         voice: Optional[str] = None,
         speed: float = 1.0,
     ) -> bytes:
-        """Synthesizes English text using Kokoro-82M."""
+        """Synthesizes English text using Kokoro-82M (via PyKokoro ONNX runtime)."""
+        if not self.kokoro_enabled:
+            raise RuntimeError("Kokoro TTS is disabled. ElevenLabs is the active English TTS provider.")
         if not self.is_ready():
             if not self.initialize():
                 raise RuntimeError(f"Kokoro TTS is not ready: {self._init_error or 'Unknown initialization error'}")
@@ -201,40 +239,50 @@ class DualLanguageTTSService:
         if not clean_text:
             clean_text = "Prasadam order updated."
 
-        target_voice = voice or self.default_voice
+        target_voice = voice if (voice and voice in self.SUPPORTED_VOICES) else self.default_voice
+        target_lang = self._resolve_kokoro_lang()
+        safe_speed = float(speed) if speed and float(speed) > 0 else 1.0
 
         with self._kokoro_lock:
             try:
-                logger.info("Generating Kokoro audio with voice '%s': '%s'", target_voice, clean_text[:60])
-                generator = self.pipeline(
-                    clean_text,
-                    voice=target_voice,
-                    speed=speed,
-                )
+                logger.info("Generating PyKokoro audio with voice '%s': '%s'", target_voice, clean_text[:60])
+                if abs(safe_speed - 1.0) < 1e-3:
+                    rendered = self.pipeline.synthesize_text(
+                        clean_text,
+                        language=target_lang,
+                        voice=target_voice,
+                    )
+                else:
+                    cfg = self._build_kokoro_config(voice=target_voice, speed=safe_speed)
+                    with KokoroSynthesizer(cfg) as temp_synth:
+                        rendered = temp_synth.synthesize_text(
+                            clean_text,
+                            language=target_lang,
+                            voice=target_voice,
+                        )
 
-                audio_segments = []
-                for _, _, audio in generator:
-                    if audio is not None:
-                        audio_segments.append(np.asarray(audio, dtype=np.float32))
+                raw_audio = getattr(rendered, "audio", None)
+                if raw_audio is None:
+                    raise RuntimeError("PyKokoro TTS generated empty audio.")
 
-                if not audio_segments:
-                    raise RuntimeError("Kokoro TTS generated empty audio segments.")
-
-                audio_data = np.concatenate(audio_segments)
+                audio_data = np.asarray(raw_audio, dtype=np.float32).reshape(-1)
                 if len(audio_data) == 0:
-                    raise RuntimeError("Kokoro audio data is 0 samples.")
+                    raise RuntimeError("PyKokoro audio data is 0 samples.")
+
+                rendered_sr = int(getattr(rendered, "sample_rate", self.sample_rate) or self.sample_rate)
 
                 # Encode to 24 kHz mono WAV buffer
                 buf = io.BytesIO()
-                sf.write(buf, audio_data, self.sample_rate, format="WAV")
+                sf.write(buf, audio_data, rendered_sr, format="WAV")
                 buf.seek(0)
                 audio_bytes = buf.read()
 
                 logger.info(
-                    "Kokoro audio generated successfully: %d samples, %d bytes (%.2fs)",
+                    "Kokoro audio generated successfully: %d samples, %d bytes (%.2fs @ %d Hz)",
                     len(audio_data),
                     len(audio_bytes),
-                    len(audio_data) / self.sample_rate,
+                    len(audio_data) / rendered_sr,
+                    rendered_sr,
                 )
                 return audio_bytes
 
@@ -250,17 +298,13 @@ class DualLanguageTTSService:
     ) -> bytes:
         """
         Unified synthesis router:
-        If text contains Kannada Unicode characters, routes to native Kannada (Soumya).
-        Otherwise routes to Kokoro-82M.
-        Always returns 24 kHz mono WAV bytes.
+        1. If text contains Kannada Unicode characters, routes to native Kannada (Soumya).
+        2. If ElevenLabs is configured (API key available), uses ElevenLabs as primary provider.
+        3. If ElevenLabs is unavailable (missing or empty key), falls back to Kokoro-82M.
+        Always returns 24 kHz mono WAV bytes (or MP3 stream).
         """
-        if not text or not text.strip():
-            raise ValueError("Text for speech synthesis cannot be empty.")
-
-        if self.has_kannada_script(text):
-            return self.synthesize_kannada(text)
-        else:
-            return self.synthesize_english(text, voice=voice, speed=speed)
+        meta = self.synthesize_with_metadata(text, voice=voice, speed=speed)
+        return meta["audio_bytes"]
 
     def synthesize_with_metadata(
         self,
@@ -268,51 +312,99 @@ class DualLanguageTTSService:
         voice: Optional[str] = None,
         speed: float = 1.0,
     ) -> Dict[str, Any]:
-        """Synthesizes text and returns audio bytes with engine metadata."""
+        """
+        Synthesizes text and returns audio bytes with engine metadata.
+        
+        Provider selection logic:
+        1. Kannada script routing: Google Cloud TTS (kn-IN-Chirp3-HD-Despina).
+           Direct neural synthesis via Google Cloud REST API with ADC authentication.
+           If Google Cloud TTS fails, GoogleCloudTTSAPIError is raised (no silent fallback).
+        2. English / Multilingual: ElevenLabs is the ONLY active provider.
+           Kokoro automatic fallback is removed per architectural directive.
+           If ElevenLabs fails, ElevenLabsAPIError propagates to return a clean HTTP error.
+        """
         if not text or not text.strip():
             raise ValueError("Text for speech synthesis cannot be empty.")
 
-        is_kannada = self.has_kannada_script(text)
-        if is_kannada:
-            audio_bytes = self.synthesize_kannada(text)
-            engine = "kannada-soumya"
-            lang = "kn"
-        else:
-            audio_bytes = self.synthesize_english(text, voice=voice, speed=speed)
-            engine = "kokoro"
-            lang = "en"
+        # 1. Kannada script routing: Google Cloud TTS (kn-IN-Chirp3-HD-Despina)
+        if self.has_kannada_script(text):
+            logger.info("Synthesizing Kannada text with Google Cloud TTS (kn-IN-Chirp3-HD-Despina)")
+            with perf_span("tts", "route_kannada_google_cloud"):
+                result = self.google_tts.synthesize(text, voice_name=voice, speaking_rate=speed)
+            result["fallback_used"] = False
+            return result
 
-        return {
-            "audio_bytes": audio_bytes,
-            "engine": engine,
-            "lang": lang,
-            "sample_rate": self.sample_rate,
-        }
+        # 2. English / Multilingual: ElevenLabs primary; Kokoro fallback when KOKORO_ENABLED=true
+        if self.elevenlabs.is_available():
+            logger.info("Synthesizing English text with ElevenLabs (primary provider)")
+            try:
+                with perf_span("tts", "route_english_elevenlabs"):
+                    result = self.elevenlabs.synthesize(text, voice_id=voice)
+                result["fallback_used"] = False
+                return result
+            except ElevenLabsAPIError as exc:
+                if not self.kokoro_enabled:
+                    raise
+                logger.warning("ElevenLabs failed (%s); falling back to Kokoro-82M.", exc.message)
+
+        if self.kokoro_enabled:
+            fallback_voice = voice if (voice and voice in self.SUPPORTED_VOICES) else self.default_voice
+            with perf_span("tts", "route_english_kokoro"):
+                audio_bytes = self.synthesize_english(text, voice=fallback_voice, speed=speed)
+            return {
+                "audio_bytes": audio_bytes,
+                "engine": "kokoro",
+                "voice": fallback_voice,
+                "lang": "en",
+                "sample_rate": self.sample_rate,
+                "content_type": "audio/wav",
+                "fallback_used": True,
+            }
+
+        raise ElevenLabsAPIError(
+            status_code=503,
+            message="ElevenLabs API key is not configured and Kokoro TTS is disabled.",
+        )
 
     def get_status(self) -> Dict[str, Any]:
-        """Returns diagnostic details about both TTS engines."""
+        """Returns diagnostic details about all configured TTS providers."""
+        el_status = self.elevenlabs.get_status()
+        google_status = self.google_tts.get_status()
+        primary_configured = el_status["configured"]
+        kokoro_ready = self.kokoro_enabled and (self.is_ready() or KokoroSynthesizer is not None)
+        active_engine = "elevenlabs" if primary_configured else ("kokoro" if kokoro_ready else "none")
+        fallback_provider = "kokoro" if self.kokoro_enabled else "none"
+
         return {
-            "ready": self.is_ready(),
-            "engine": "kokoro",
+            "ready": (primary_configured or kokoro_ready) and google_status["available"],
+            "primary_provider": "elevenlabs",
+            "active_engine": active_engine,
+            "fallback_provider": fallback_provider,
+            "kokoro_enabled": self.kokoro_enabled,
+            "engine": active_engine,
             "sample_rate": self.sample_rate,
-            "default_voice": self.default_voice,
+            "default_voice": self.elevenlabs.get_voice_id() if primary_configured else self.default_voice,
             "supported_voices": self.SUPPORTED_VOICES,
+            "elevenlabs": el_status,
+            "google_tts": google_status,
             "engines": {
+                "elevenlabs": el_status,
                 "english": {
-                    "engine": "kokoro",
-                    "model_repo": self.repo_id,
-                    "lang_code": self.lang_code,
-                    "default_voice": self.default_voice,
-                    "supported_voices": self.SUPPORTED_VOICES,
-                    "sample_rate": self.sample_rate,
-                    "ready": self._is_initialized and self.pipeline is not None,
-                    "error": self._init_error,
+                    "engine": "elevenlabs",
+                    "voice": self.elevenlabs.get_voice_id(),
+                    "kokoro_enabled": self.kokoro_enabled,
+                    "fallback_available": kokoro_ready,
+                    "fallback_provider": fallback_provider,
+                    "fallback_voice": self.default_voice,
                 },
                 "kannada": {
-                    "engine": "kannada-soumya",
-                    "voice": self.kannada_voice,
+                    "engine": "google-cloud-tts",
+                    "provider": "google-cloud",
+                    "voice": self.google_tts.get_voice_name(),
+                    "language_code": self.google_tts.get_language_code(),
                     "sample_rate": self.sample_rate,
-                    "ready": os.path.exists(self.say_bin) and os.path.exists(self.ffmpeg_bin),
+                    "ready": google_status["available"],
+                    "project_id": google_status["project_id"],
                 }
             }
         }

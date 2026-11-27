@@ -2670,3 +2670,27 @@ REVIEW_ITEMS_DB: Dict[str, List[Dict[str, Any]]] = {   'hot_beverages': [   {   
                                       'requires_review': True,
                                       'review_reason': 'Handwritten combination marking requires confirmation'}]}
 
+
+def _enrich_catalogue_with_product_knowledge() -> None:
+    """
+    Merges curated public culinary product knowledge directly onto the
+    authoritative SECTION_ITEMS_DB records in-place so all API endpoints,
+    UI flows, and cashier tools read from a single catalogue store without
+    altering IDs, names, prices, categories, or availability/review flags.
+    """
+    from menu_product_knowledge import PUBLIC_PRODUCT_KNOWLEDGE
+
+    for sec_items in SECTION_ITEMS_DB.values():
+        for item in sec_items:
+            pk = PUBLIC_PRODUCT_KNOWLEDGE.get(item["id"])
+            if not pk:
+                continue
+            item["description"] = pk["description"]
+            item["product_knowledge"] = {
+                k: v for k, v in pk.items() if k != "description"
+            }
+
+
+_enrich_catalogue_with_product_knowledge()
+
+

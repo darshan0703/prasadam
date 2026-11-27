@@ -32,7 +32,10 @@ Thumbs.db
 .idea/
 
 # Agent and AI Tooling Artifacts
-.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/llm-semantic-option-resolution/
 skills-lock.json
 
 # Scratch and Development Media

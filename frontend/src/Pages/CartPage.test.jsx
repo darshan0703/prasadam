@@ -235,4 +235,30 @@ describe("Prasadam Cart & Order Review Page", () => {
     // Must NOT navigate away
     expect(mockNavigate).not.toHaveBeenCalled();
   });
+
+  it("does not duplicate POST /cart/clear when kiosk-ui-action carries backendCartSynced", async () => {
+    const fetchSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ cart: [], total: 0, item_count: 0 }),
+    });
+    global.fetch = fetchSpy;
+
+    renderCartPageWithItems(mockCartItems);
+    fetchSpy.mockClear();
+
+    window.dispatchEvent(
+      new CustomEvent("kiosk-ui-action", {
+        detail: {
+          action: "clear_cart",
+          value: {},
+          backendCartSynced: true,
+        },
+      })
+    );
+
+    await waitFor(() => {
+      const clearCalls = fetchSpy.mock.calls.filter(([url]) => url === "/cart/clear");
+      expect(clearCalls).toHaveLength(0);
+    });
+  });
 });

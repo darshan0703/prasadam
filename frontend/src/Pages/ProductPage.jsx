@@ -217,16 +217,20 @@ export function ProductPage() {
   // Voice action listener for in-page actions
   useEffect(() => {
     const handleVoiceUIAction = (event) => {
-      const { action, value } = event.detail || {};
+      const { action, value, backendCartSynced } = event.detail || {};
       if (!action) return;
+
+      const isAlreadySynced = Boolean(backendCartSynced || value?.backendCartSynced);
 
       if (action === "go_back") {
         handleGoBack();
       } else if (action === "add_to_cart") {
+        // Backend /message already mutated session_carts and CartContext.syncCart updated state.
+        if (isAlreadySynced) return;
         handleAddToCart();
       } else if (action === "set_quantity") {
         const newQty = Number(value?.quantity ?? value);
-        if (newQty && newQty > 0) {
+        if (newQty && newQty > 0 && (!value?.id || value.id === targetItemId)) {
           setQuantity(newQty);
         }
       } else if (action === "increase_quantity") {

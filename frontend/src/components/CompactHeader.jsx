@@ -28,6 +28,7 @@ export function CompactHeader({
   let lastTranscript = "";
   let errorMessage = "";
   let languagePreference = "AUTO";
+  let speakingMessage = "";
   let setLanguagePreference = () => {};
   let startVoiceConversation = () => {};
   let stopVoiceConversation = () => {};
@@ -39,6 +40,7 @@ export function CompactHeader({
       voiceActive = voiceContext.voiceActive;
       voiceState = voiceContext.voiceState;
       lastTranscript = voiceContext.lastTranscript;
+      speakingMessage = voiceContext.speakingMessage || "";
       errorMessage = voiceContext.errorMessage;
       languagePreference = voiceContext.languagePreference || "AUTO";
       setLanguagePreference = voiceContext.setLanguagePreference;
@@ -225,7 +227,12 @@ export function CompactHeader({
                   <span className="wave-bar wb-3" />
                   <span className="wave-bar wb-4" />
                 </div>
-                <span className="pill-message-text">Cashier speaking...</span>
+                <span
+                  className="pill-message-text"
+                  lang={speakingMessage && /[\u0C80-\u0CFF]/.test(speakingMessage) ? "kn" : undefined}
+                >
+                  {speakingMessage || "Cashier speaking..."}
+                </span>
               </div>
             )}
 

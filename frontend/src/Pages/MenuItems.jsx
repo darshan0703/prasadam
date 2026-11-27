@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams, useLocation } from "react-router-dom";
 import CompactHeader from "../components/CompactHeader";
 import SectionItemsView from "../components/SectionItemsView";
 import CartSummaryDock from "../components/CartSummaryDock";
@@ -16,15 +16,28 @@ import "./Categories.css";
 export function MenuItems() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const location = useLocation();
   const { cart, total, clearCart } = useCart();
   const [showCartDrawer, setShowCartDrawer] = useState(false);
 
-  const sectionId = searchParams.get("section") || "dose_special";
-  const activeSection = findSectionById(sectionId) || MENU_GROUPS[0].sections[0];
+  const querySection = searchParams.get("section");
+  const stateSection = location.state?.section_id || location.state?.section;
+  const sectionId = querySection || stateSection;
+
+  useEffect(() => {
+    if (!sectionId) {
+      console.warn("MenuItems loaded without section identifier, redirecting to /Categories");
+      navigate("/Categories", { replace: true });
+    }
+  }, [sectionId, navigate]);
+
+  const activeSection = sectionId ? findSectionById(sectionId) : null;
   const activeGroup = activeSection?.group;
 
   useEffect(() => {
-    syncScreen("menu_items", { section_id: sectionId });
+    if (sectionId) {
+      syncScreen("menu_items", { section_id: sectionId });
+    }
   }, [sectionId]);
 
   const handleBackNavigation = () => {
@@ -45,6 +58,24 @@ export function MenuItems() {
     window.addEventListener("kiosk-ui-action", handleVoiceAction);
     return () => window.removeEventListener("kiosk-ui-action", handleVoiceAction);
   }, [activeGroup]);
+
+  if (!activeSection) {
+    return (
+      <div className="prasadam-categories-page">
+        <CompactHeader
+          onBack={handleBackNavigation}
+          backLabel="Back to Categories"
+          subtitle="MENU ITEMS"
+          onOpenCart={() => setShowCartDrawer(true)}
+        />
+        <main className="categories-stage-area" style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "300px" }}>
+          <p style={{ color: "var(--heritage-cream)", fontSize: "1.2rem" }}>
+            Navigating to category menu...
+          </p>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="prasadam-categories-page">

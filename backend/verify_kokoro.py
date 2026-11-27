@@ -22,13 +22,11 @@ def run_verification():
 
     # 1. Dependency imports
     print("\n[Check 1] Checking package imports...")
-    import kokoro
-    import torch
-    import misaki
-    print(f"  - kokoro version:     {kokoro.__version__}")
-    print(f"  - torch version:      {torch.__version__}")
-    print(f"  - misaki version:     {misaki.__version__}")
-    print("  -> Kokoro and dependencies imported successfully.")
+    import pykokoro
+    import onnxruntime
+    print(f"  - pykokoro version:   {pykokoro.__version__}")
+    print(f"  - onnxruntime:        {onnxruntime.__version__}")
+    print("  -> Kokoro (pykokoro) and dependencies imported successfully.")
 
     # 2. Model initialization
     print("\n[Check 2] Inspecting model initialization status...")

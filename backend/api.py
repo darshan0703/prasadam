@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import uuid
 import time
 import shutil
@@ -8,12 +9,18 @@ import subprocess
 import threading
 import logging
 from pathlib import Path
+from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
 from dotenv import load_dotenv
 
 # Authoritatively load environment variables before initializing adapters
-load_dotenv(Path(__file__).parent / ".env")
+load_dotenv(Path(__file__).parent / ".env", override=True)
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
 logger = logging.getLogger("prasadam.api")
 
 from fastapi import FastAPI, HTTPException, Header, Query, Request, Response, UploadFile, File
@@ -25,14 +32,42 @@ from conversation_service import (
     PrasadamConversationEngine,
     MessageRequest,
     KioskResponse,
+    calculate_cart_totals,
+    apply_cart_actions,
 )
-from tts_service import kokoro_tts
+from tts_service import kokoro_tts, ElevenLabsAPIError, GoogleCloudTTSAPIError
+from perf_instrumentation import (
+    is_perf_enabled,
+    perf_logger,
+    perf_store,
+    perf_span,
+    start_perf_context,
+    end_perf_context,
+    get_current_perf_record,
+    sanitize_interaction_id,
+    build_compact_header_payload,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Startup/shutdown lifecycle: pre-warms Google Cloud Kannada greeting cache asynchronously."""
+    def _warm():
+        try:
+            kokoro_tts.synthesize_with_metadata("ನಮಸ್ಕಾರ! ಪ್ರಸಾದಂಗೆ ಸ್ವಾಗತ. ನಿಮಗೆ ಏನು ಬೇಕು?")
+            logger.info("Pre-warmed Google Cloud TTS welcome greeting cache successfully.")
+        except Exception as e:
+            logger.warning("Greeting cache pre-warm notice: %s", e)
+
+    threading.Thread(target=_warm, daemon=True).start()
+    yield
 
 
 app = FastAPI(
     title="TheAtom Prasadam API",
     description="Backend service for Prasadam Hotel Restaurant Kiosk",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # Concurrency lock ensuring atomic operations across session carts and orders
@@ -46,6 +81,76 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def log_http_activity(request: Request, call_next):
+    path = request.url.path
+    if not is_perf_enabled() or path.startswith(("/menu-items/", "/sections/", "/perf/")):
+        start_time = time.perf_counter()
+        response = await call_next(request)
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        if not path.startswith(("/menu-items/", "/sections/")):
+            logger.info("HTTP %s %s -> %s (%.1fms)", request.method, path, response.status_code, duration_ms)
+        return response
+
+    raw_iid = request.headers.get("x-interaction-id") or request.query_params.get("interaction_id")
+    session_hdr = request.headers.get("x-session-id") or request.query_params.get("session_id")
+    interaction_id = sanitize_interaction_id(raw_iid) if raw_iid else None
+
+    token = None
+    rec = None
+    if interaction_id is not None:
+        started = start_perf_context(interaction_id=interaction_id, session_id=session_hdr)
+        if started is not None:
+            rec, token = started
+    elif path in {"/message", "/tts", "/stt", "/clarification/resolve"}:
+        started = start_perf_context(interaction_id=None, session_id=session_hdr)
+        if started is not None:
+            rec, token = started
+
+    t0 = time.perf_counter()
+    if rec is not None:
+        request.state.interaction_id = rec.interaction_id
+        request.state.t_http_received = t0
+    try:
+        response = await call_next(request)
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+        if rec is not None:
+            rec.record_endpoint(path=path, method=request.method, status_code=response.status_code, duration_ms=duration_ms)
+            rec.add_span(
+                stage="api_endpoint",
+                operation=f"{request.method} {path}",
+                duration_ms=duration_ms,
+                meta={"status_code": response.status_code},
+            )
+            response.headers["X-Interaction-ID"] = rec.interaction_id
+            if path in {"/message", "/tts", "/stt", "/clarification/resolve"}:
+                response.headers["X-Perf-Backend"] = build_compact_header_payload(rec, path)
+                if path in {"/message", "/tts", "/clarification/resolve"}:
+                    perf_logger.info("[PERF_REPORT]\n%s", rec.format_table())
+        logger.info("HTTP %s %s -> %s (%.1fms)", request.method, path, response.status_code, duration_ms)
+        return response
+    finally:
+        end_perf_context(token)
+
+
+@app.get("/perf/trace/{interaction_id}")
+def get_perf_trace(interaction_id: str):
+    """Diagnostic-only endpoint returning structured timing spans for one interaction_id."""
+    if not is_perf_enabled():
+        raise HTTPException(status_code=404, detail="Performance instrumentation is disabled")
+    rec = perf_store.get(interaction_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"No perf trace found for interaction '{interaction_id}'")
+    return {"success": True, "trace": rec.summarize()}
+
+
+@app.get("/perf/recent")
+def get_recent_perf_traces(limit: int = Query(15, ge=1, le=50)):
+    """Diagnostic-only endpoint returning recent interaction perf summaries."""
+    if not is_perf_enabled():
+        raise HTTPException(status_code=404, detail="Performance instrumentation is disabled")
+    return {"success": True, "count": limit, "traces": perf_store.recent(limit=limit)}
 
 # Mount frontend public assets for direct static resolution
 _public_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../frontend/public"))
@@ -165,15 +270,25 @@ for sec_id, items in SECTION_ITEMS_DB.items():
             "category": item.get("category"),
             "section_id": sec_id,
             "description": item.get("description"),
+            "product_knowledge": item.get("product_knowledge"),
             "image": item.get("image"),
             "is_veg": item.get("is_veg", True),
             "dietary_type": "pure_veg" if item.get("is_veg", True) else "non_veg",
             "available": bool(item.get("available", True)),
             "requires_review": bool(item.get("requires_review", False)),
+            **({"review_reason": item["review_reason"]} if item.get("review_reason") else {}),
         }
 
 # Authoritative conversational AI engine grounded with canonical menu catalogue
 conversation_engine = PrasadamConversationEngine(ALL_ITEMS_BY_ID, MENU_STRUCTURE)
+logger.info(
+    "LLM provider configuration: primary=%s, lm_studio_model=%s, lm_studio_base_url=%s, fallback_enabled=%s, fallback_provider=%s",
+    conversation_engine.model_adapter._get_primary_provider(),
+    conversation_engine.model_adapter._get_lm_studio_model(),
+    conversation_engine.model_adapter._get_lm_studio_base_url(),
+    conversation_engine.model_adapter._is_fallback_enabled(),
+    conversation_engine.model_adapter._get_fallback_provider(),
+)
 
 
 def _resolve_session_id(
@@ -188,9 +303,7 @@ def _resolve_session_id(
 
 def _calculate_cart_totals(cart: List[Dict[str, Any]]) -> tuple[int, float]:
     """Computes authoritative item count and sum total from line items."""
-    item_count = sum(int(i.get("quantity", 1)) for i in cart)
-    total = round(sum(float(i.get("price", 0)) * int(i.get("quantity", 1)) for i in cart), 2)
-    return item_count, total
+    return calculate_cart_totals(cart)
 
 
 class AddToCartItemRequest(BaseModel):
@@ -218,6 +331,17 @@ class CompleteOrderRequest(BaseModel):
     idempotency_key: Optional[str] = None
 
 
+class ClarificationResolveRequest(BaseModel):
+    item_id: str
+    order_quantity: Optional[int] = None
+    session_id: Optional[str] = None
+    idempotency_key: Optional[str] = None
+
+
+class ClarificationCancelRequest(BaseModel):
+    session_id: Optional[str] = None
+
+
 @app.get("/health")
 def health():
     return {
@@ -243,27 +367,13 @@ def start_session():
 
     # Initialize fresh conversation memory and state isolated to this session
     conversation_engine.memory_manager.get_memory(session_id).reset_session()
-    conversation_engine.session_states[session_id] = {
-        "dialogue_turn": 0,
-        "last_intent": None,
-        "last_mentioned_item": None,
-        "last_added_item_id": None,
-        "last_added_items": [],
-        "last_options_shown": [],
-        "cheapest_item": None,
-        "pending_clarification": None,
-        "pending_order_quantity": 1,
-        "pending_checkout": False,
-        "rejected_items": [],
-        "customer_language": "en",
-        "language_preference": "AUTO",
-        "conversational_phase": "browsing",
-    }
+    conversation_engine.sync_state_snapshot(session_id)
 
     return {
         "success": True,
         "session_id": session_id,
         "message": "Welcome to Prasadam",
+        "greeting": "ನಮಸ್ಕಾರ! ಪ್ರಸಾದಂಗೆ ಸ್ವಾಗತ. ನಿಮಗೆ ಏನು ಬೇಕು?",
         "created_at": session_data["created_at"]
     }
 
@@ -307,6 +417,12 @@ def update_screen(request: Dict[str, Any], raw_req: Request = None):
             "stale_ignored": True,
             "seq": session_screens[session_id].get("seq"),
         }
+
+    conversation_engine.sync_ui_screen(
+        session_id,
+        screen,
+        session_screens[session_id].get("extra", {}),
+    )
 
     return {
         "success": True,
@@ -370,6 +486,123 @@ def get_menu_item(item_id: str):
         "success": True,
         "item": item
     }
+
+
+@app.get("/clarification/current")
+def get_current_clarification(
+    session_id: Optional[str] = Query(None),
+    x_session_id: Optional[str] = Header(None, alias="X-Session-ID"),
+):
+    """Returns active pending product clarification or filtered browse selection state for the current session."""
+    sid = _resolve_session_id(session_id, x_session_id)
+    mem = conversation_engine.memory_manager.get_memory(sid)
+    return {
+        "success": True,
+        "clarification": mem.get_active_display_selection(),
+    }
+
+
+@app.post("/clarification/resolve")
+def resolve_clarification_endpoint(
+    request: ClarificationResolveRequest,
+    x_session_id: Optional[str] = Header(None, alias="X-Session-ID"),
+):
+    """
+    Applies touchscreen product selection for the active clarification, preserves
+    requested quantity and pack-size safety, mutates cart deterministically via
+    apply_cart_actions, and advances any remaining queued ambiguous items.
+    """
+    from cashier_tools import resolve_session_clarification
+
+    sid = _resolve_session_id(request.session_id, x_session_id)
+    with cart_lock:
+        if request.idempotency_key:
+            idem_key = f"clar:{sid}:{request.idempotency_key}"
+            if idem_key in processed_cart_idempotency:
+                return processed_cart_idempotency[idem_key]
+
+        if sid not in session_carts:
+            session_carts[sid] = []
+
+        mem = conversation_engine.memory_manager.get_memory(sid)
+
+        def _apply_for_session(actions: List[Dict[str, Any]]) -> Dict[str, Any]:
+            snapshot = apply_cart_actions(session_carts[sid], actions, ALL_ITEMS_BY_ID)
+            session_carts[sid] = list(snapshot["cart"])
+            return snapshot
+
+        res = resolve_session_clarification(
+            item_id=request.item_id,
+            order_quantity=request.order_quantity,
+            all_items=ALL_ITEMS_BY_ID,
+            menu_structure=MENU_STRUCTURE,
+            section_items_db=SECTION_ITEMS_DB,
+            memory=mem,
+            apply_actions_fn=_apply_for_session,
+        )
+        if not res.get("success"):
+            raise HTTPException(status_code=400, detail=res.get("error") or "Could not apply clarification selection.")
+
+        conversation_engine.sync_touch_cart(sid, session_carts[sid])
+        prev_seq = session_screens.get(sid, {}).get("seq", 0)
+        session_screens[sid] = {
+            "screen": res["screen"],
+            "seq": prev_seq,
+            "extra": {
+                **({"category_id": res["category_id"]} if res.get("category_id") else {}),
+                **({"section_id": res["section_id"]} if res.get("section_id") else {}),
+            },
+            "updated_at": time.time(),
+        }
+        mem.record_turn(
+            user_utterance=f"[Selected {request.item_id}]",
+            assistant_response=res["message"],
+            intent="clarify_item" if res.get("clarification") else "add_to_cart",
+            target_id=request.item_id,
+            screen=res["screen"],
+        )
+
+        response_payload = {
+            **res,
+            "conversation_state": conversation_engine.sync_state_snapshot(sid),
+        }
+        if request.idempotency_key:
+            processed_cart_idempotency[f"clar:{sid}:{request.idempotency_key}"] = response_payload
+        return response_payload
+
+
+@app.post("/clarification/cancel")
+def cancel_clarification_endpoint(
+    request: Optional[ClarificationCancelRequest] = None,
+    session_id: Optional[str] = Query(None),
+    x_session_id: Optional[str] = Header(None, alias="X-Session-ID"),
+):
+    """Cancels active clarification cleanly without mutating the cart."""
+    from cashier_tools import cancel_session_clarification
+
+    sid = _resolve_session_id(
+        (request.session_id if request else None) or session_id,
+        x_session_id,
+    )
+    with cart_lock:
+        if sid not in session_carts:
+            session_carts[sid] = []
+        mem = conversation_engine.memory_manager.get_memory(sid)
+        res = cancel_session_clarification(memory=mem, cart=session_carts[sid])
+        prev_seq = session_screens.get(sid, {}).get("seq", 0)
+        session_screens[sid] = {
+            "screen": res["screen"],
+            "seq": prev_seq,
+            "extra": {
+                **({"category_id": res["category_id"]} if res.get("category_id") else {}),
+                **({"section_id": res["section_id"]} if res.get("section_id") else {}),
+            },
+            "updated_at": time.time(),
+        }
+        return {
+            **res,
+            "conversation_state": conversation_engine.sync_state_snapshot(sid),
+        }
 
 
 @app.post("/cart/add")
@@ -439,6 +672,12 @@ def add_to_cart(
             })
 
         item_count, total = _calculate_cart_totals(cart)
+        conversation_engine.sync_touch_cart(
+            session_id,
+            cart,
+            action="add",
+            item_id=request.item_id,
+        )
         response_data = {
             "success": True,
             "cart": list(cart),
@@ -479,6 +718,7 @@ def clear_cart(
     sid = _resolve_session_id(session_id, x_session_id)
     with cart_lock:
         session_carts[sid] = []
+        conversation_engine.sync_touch_cart(sid, [], action="clear")
         return {
             "success": True,
             "message": "Cart cleared",
@@ -559,6 +799,12 @@ def update_cart_item(
             raise HTTPException(status_code=400, detail=f"Unsupported action '{action}'")
 
         item_count, total = _calculate_cart_totals(cart)
+        conversation_engine.sync_touch_cart(
+            session_id,
+            cart,
+            action=action,
+            item_id=target_item["id"],
+        )
         return {
             "success": True,
             "cart": list(cart),
@@ -673,6 +919,12 @@ def complete_order(
 
         # Clear the session cart authoritatively only AFTER successful order creation
         session_carts[session_id] = []
+        conversation_engine.sync_touch_cart(
+            session_id,
+            [],
+            action="order_complete",
+            order_number=order_number,
+        )
 
         return {
             "success": True,
@@ -710,95 +962,126 @@ def handle_conversation_message(request: MessageRequest, raw_req: Request = None
     Central conversational processing endpoint shared by voice transcripts,
     typed messages, and quick suggestion chips. Grounded in canonical menu data.
     """
-    session_id = _resolve_session_id(
-        body_session_id=request.session_id,
-        header_session_id=raw_req.headers.get("x-session-id") if raw_req else None,
-    )
+    perf_rec = get_current_perf_record()
+    rebound_tok = None
+    if request.interaction_id and is_perf_enabled():
+        clean_req_iid = sanitize_interaction_id(request.interaction_id)
+        if perf_rec is None or perf_rec.interaction_id != clean_req_iid:
+            started = start_perf_context(interaction_id=clean_req_iid, session_id=request.session_id)
+            if started is not None:
+                perf_rec, rebound_tok = started
+    t_entry = time.perf_counter()
+    if perf_rec is not None and raw_req is not None and hasattr(raw_req.state, "t_http_received"):
+        val_ms = (t_entry - float(raw_req.state.t_http_received)) * 1000.0
+        perf_rec.add_span(stage="request_validation", operation="pydantic_validate_message_request", duration_ms=val_ms)
 
-    tracked_screen = session_screens.get(session_id, {}).get("screen") or "home"
-    current_screen = request.screen or tracked_screen
-    logger.info("INCOMING /message request: session=%s, screen=%s, message='%s'", session_id, current_screen, request.message)
+    try:
+        session_id = _resolve_session_id(
+            body_session_id=request.session_id,
+            header_session_id=raw_req.headers.get("x-session-id") if raw_req else None,
+        )
+        if perf_rec is not None:
+            perf_rec.session_id = session_id
 
-    with cart_lock:
-        if request.cart_items is not None and not session_carts.get(session_id):
-            session_carts[session_id] = list(request.cart_items)
-        if session_id not in session_carts:
-            session_carts[session_id] = []
-        cart_items = list(request.cart_items) if request.cart_items is not None else list(session_carts[session_id])
+        with perf_span("database", "load_session_screen_and_cart"):
+            t_db0 = time.perf_counter()
+            tracked_entry = session_screens.get(session_id, {})
+            tracked_screen = tracked_entry.get("screen") or "home"
+            screen_context = tracked_entry.get("extra") or {}
+            req_screen = request.screen if (request.screen and not str(request.screen).startswith("/")) else None
+            current_screen = req_screen or tracked_screen
+            merged_ui_ctx = {**screen_context, **(request.ui_context or {})}
+            logger.info("INCOMING /message request: interaction=%s, session=%s, screen=%s, modality=%s, message='%s'", (perf_rec.interaction_id if perf_rec else "-"), session_id, current_screen, request.input_modality, request.message)
 
-    # Process conversational intent with the catalogue engine
-    response = conversation_engine.process_message(
-        message=request.message,
-        session_id=session_id,
-        current_screen=current_screen,
-        cart_items=cart_items,
-        orders_store=order_records,
-        language_preference=request.language_preference,
-    )
-    logger.info("OUTGOING /message response: intent=%s, screen=%s, actions=%s, message='%s'", response.intent, response.screen, response.actions, response.message)
+            with cart_lock:
+                if request.cart_items is not None and not session_carts.get(session_id):
+                    session_carts[session_id] = list(request.cart_items)
+                if session_id not in session_carts:
+                    session_carts[session_id] = []
+                cart_items = list(request.cart_items) if request.cart_items is not None else list(session_carts[session_id])
+            if perf_rec is not None:
+                perf_rec.record_db_query("load_session_screen_and_cart", (time.perf_counter() - t_db0) * 1000.0, count=len(cart_items))
 
+        def _mutate_session_cart(actions: List[Dict[str, Any]]) -> Dict[str, Any]:
+            with cart_lock:
+                if request.cart_items is not None and not session_carts.get(session_id):
+                    session_carts[session_id] = list(request.cart_items)
+                if session_id not in session_carts:
+                    session_carts[session_id] = []
+                snapshot = apply_cart_actions(session_carts[session_id], actions, ALL_ITEMS_BY_ID)
+                session_carts[session_id] = list(snapshot["cart"])
+                return snapshot
 
-    # Execute validated cart mutations returned in actions
-    with cart_lock:
-        for action in response.actions:
-            action_type = action.get("type")
-            payload = action.get("payload", {})
+        # Process unified tool-calling cashier loop -> validated POS execution
+        response = conversation_engine.process_message(
+            message=request.message,
+            session_id=session_id,
+            current_screen=current_screen,
+            cart_items=cart_items,
+            orders_store=order_records,
+            language_preference=request.language_preference,
+            screen_context=screen_context,
+            cart_mutator=_mutate_session_cart,
+            input_modality=request.input_modality,
+            ui_context=merged_ui_ctx,
+            interaction_id=perf_rec.interaction_id if perf_rec else request.interaction_id,
+        )
 
-            if action_type == "add_to_cart":
-                item_id = payload.get("id")
-                qty = int(payload.get("quantity", 1))
-                if item_id in ALL_ITEMS_BY_ID:
-                    cat_item = ALL_ITEMS_BY_ID[item_id]
-                    existing = next(
-                        (i for i in session_carts[session_id] if i.get("id") == item_id or i.get("item_id") == item_id),
-                        None
-                    )
-                    if existing:
-                        existing["quantity"] += qty
-                        existing["subtotal"] = round(existing["quantity"] * cat_item["price"], 2)
-                    else:
-                        session_carts[session_id].append({
-                            "id": item_id,
-                            "item_id": item_id,
-                            "name": cat_item["name"],
-                            "price": cat_item["price"],
-                            "quantity": qty,
-                            "subtotal": round(cat_item["price"] * qty, 2),
-                            "image": cat_item.get("image", ""),
-                            "section_id": cat_item.get("section_id", ""),
-                            "kannadaName": cat_item.get("kannadaName"),
-                        })
-            elif action_type == "remove_from_cart":
-                rem_id = payload.get("id")
-                session_carts[session_id] = [
-                    i for i in session_carts[session_id]
-                    if i.get("id") != rem_id and i.get("item_id") != rem_id
-                ]
-            elif action_type == "set_quantity":
-                target_id = payload.get("id")
-                new_qty = int(payload.get("quantity", 1))
-                if new_qty <= 0:
-                    session_carts[session_id] = [
-                        i for i in session_carts[session_id]
-                        if i.get("id") != target_id and i.get("item_id") != target_id
-                    ]
-                else:
-                    for i in session_carts[session_id]:
-                        if i.get("id") == target_id or i.get("item_id") == target_id:
-                            i["quantity"] = new_qty
-                            i["subtotal"] = round(new_qty * i["price"], 2)
-                            break
-            elif action_type == "clear_cart":
-                session_carts[session_id] = []
+        # Keep tracked screen snapshot aligned if tool-driven navigation occurred
+        if response.screen and response.screen != "previous":
+            with perf_span("database", "persist_session_screen"):
+                t_sc0 = time.perf_counter()
+                with cart_lock:
+                    prev_seq = session_screens.get(session_id, {}).get("seq", 0)
+                    nav_extra = dict(screen_context)
+                    if response.screen in ("home", "categories"):
+                        for k in ("section_id", "section", "category_id", "category", "item_id"):
+                            nav_extra.pop(k, None)
+                    elif response.screen == "subcategories":
+                        for k in ("section_id", "section", "item_id"):
+                            nav_extra.pop(k, None)
+                    for key in ("section_id", "category_id", "item_id"):
+                        if response.data.get(key) is not None:
+                            nav_extra[key] = response.data[key]
+                    session_screens[session_id] = {
+                        "screen": response.screen,
+                        "seq": prev_seq,
+                        "extra": nav_extra,
+                        "updated_at": time.time(),
+                    }
+                if perf_rec is not None:
+                    perf_rec.record_db_query("persist_session_screen", (time.perf_counter() - t_sc0) * 1000.0, count=1)
 
-        # Synchronize latest cart state in response data
-        current_cart = list(session_carts[session_id])
-        item_count, total = _calculate_cart_totals(current_cart)
-        response.data["cart"] = current_cart
-        response.data["cart_count"] = item_count
-        response.data["cart_total"] = total
+        with perf_span("response_serialization", "serialize_kiosk_response") as ser_meta:
+            serialized_json = response.model_dump_json()
+            if ser_meta is not None:
+                ser_meta["response_bytes"] = len(serialized_json.encode("utf-8"))
 
-    return response
+        section_id = response.data.get("section_id")
+        options = response.data.get("options") or []
+        items_summary = [f"{it.get('name')} (₹{it.get('price', 0):.0f})" for it in options[:4] if isinstance(it, dict) and "name" in it]
+        items_str = f", menu_items={items_summary}" if items_summary else ""
+        logger.info(
+            "OUTGOING /message response: interaction=%s, provider=%s, model=%s, fallback_attempted=%s, intent=%s, screen=%s, section_id=%s, cart_count=%s, cart_total=%.0f, actions=%s%s, message='%s'",
+            (perf_rec.interaction_id if perf_rec else "-"),
+            response.data.get("provider"),
+            response.data.get("model"),
+            response.data.get("fallback_attempted", False),
+            response.intent,
+            response.screen,
+            section_id,
+            response.data.get("cart_count", 0),
+            float(response.data.get("cart_total", 0.0)),
+            response.actions,
+            items_str,
+            response.message,
+        )
+
+        if rebound_tok is not None and perf_rec is not None:
+            perf_logger.info("[PERF_REPORT]\n%s", perf_rec.format_table())
+        return Response(content=serialized_json, media_type="application/json")
+    finally:
+        end_perf_context(rebound_tok)
 
 
 # ==============================================================================
@@ -816,27 +1099,55 @@ def text_to_speech(request: Dict[str, Any], raw_req: Request = None):
     if not text:
         return Response(content=b"", media_type="audio/wav", status_code=400)
 
-    voice = request.get("voice") or os.getenv("KOKORO_VOICE", "af_heart")
+    voice = request.get("voice")
     speed = float(request.get("speed", 1.0))
-    logger.info("INCOMING /tts request: voice=%s, text='%s'", voice, text[:80])
+    logger.info("INCOMING /tts request: voice=%s, text='%s'", voice or "default", text[:80])
 
 
     try:
-        meta = kokoro_tts.synthesize_with_metadata(text, voice=voice, speed=speed)
-        audio_bytes = meta["audio_bytes"]
-        return Response(
-            content=audio_bytes,
-            media_type="audio/wav",
-            headers={
+        with perf_span("tts", "tts_synthesize_endpoint", meta={"voice": voice or "default", "text_chars": len(text)}):
+            meta = kokoro_tts.synthesize_with_metadata(text, voice=voice, speed=speed)
+        with perf_span("audio_delivery", "build_tts_http_response", meta={"audio_bytes": len(meta["audio_bytes"])}):
+            audio_bytes = meta["audio_bytes"]
+            media_type = meta.get("content_type", "audio/wav")
+            headers = {
                 "Content-Length": str(len(audio_bytes)),
                 "X-TTS-Engine": meta["engine"],
-                "X-TTS-Language": meta["lang"],
-                "X-Sample-Rate": "24000",
+                "X-TTS-Language": meta.get("lang", "en"),
+                "X-Sample-Rate": str(meta.get("sample_rate", 24000)),
+                "X-TTS-Fallback": "true" if meta.get("fallback_used") else "false",
                 "Cache-Control": "no-cache",
-            },
+            }
+            if "voice" in meta:
+                headers["X-TTS-Voice"] = str(meta["voice"])
+            logger.info(
+                "COMPLETED /tts synthesis: provider=%s, lang=%s, voice=%s, fallback=%s, audio_size=%d bytes",
+                meta.get("engine"), meta.get("lang"), meta.get("voice"),
+                meta.get("fallback_used", False), len(audio_bytes)
+            )
+            return Response(
+                content=audio_bytes,
+                media_type=media_type,
+                headers=headers,
+            )
+    except ElevenLabsAPIError as e:
+        logger.error("ElevenLabs TTS API error (HTTP %s): %s", e.status_code, e.message)
+        status_code = e.status_code if e.status_code in (400, 401, 402, 403, 404, 429, 503) else 502
+        return Response(
+            content=json.dumps({"error": f"ElevenLabs API error ({e.status_code}): {e.message}"}).encode(),
+            media_type="application/json",
+            status_code=status_code,
+        )
+    except GoogleCloudTTSAPIError as e:
+        logger.error("Google Cloud TTS API error (HTTP %s): %s", e.status_code, e.message)
+        status_code = e.status_code if e.status_code in (400, 401, 403, 404, 429, 500, 502, 503) else 502
+        return Response(
+            content=json.dumps({"error": f"Google Cloud TTS API error ({e.status_code}): {e.message}"}).encode(),
+            media_type="application/json",
+            status_code=status_code,
         )
     except Exception as e:
-        print("TTS GENERATION ERROR:", repr(e))
+        logger.error("TTS GENERATION ERROR: %s", repr(e), exc_info=True)
         return Response(
             content=f"TTS generation failed: {e}".encode(),
             media_type="text/plain",
@@ -847,7 +1158,14 @@ def text_to_speech(request: Dict[str, Any], raw_req: Request = None):
 @app.get("/tts/status")
 def tts_status():
     """Returns TTS dual-engine status and diagnostic information."""
-    return kokoro_tts.get_status()
+    status = kokoro_tts.get_status()
+    logger.info(
+        "INCOMING /tts/status -> active_engine=%s, primary=%s, kokoro_enabled=%s, elevenlabs_verified=%s, google_tts_ready=%s",
+        status.get("active_engine"), status.get("primary_provider"),
+        status.get("kokoro_enabled"), status.get("elevenlabs", {}).get("verification_status"),
+        status.get("google_tts", {}).get("available")
+    )
+    return status
 
 
 # ==============================================================================
@@ -886,10 +1204,12 @@ async def speech_to_text(file: UploadFile = File(...), language: Optional[str] =
             in_file.write_bytes(audio_bytes)
 
             # Convert uploaded audio to 16 kHz mono WAV
-            conv = subprocess.run([
-                ffmpeg_bin, "-y", "-i", str(in_file),
-                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_file)
-            ], capture_output=True, text=True, timeout=15)
+            t_stt0 = time.perf_counter()
+            with perf_span("stt", "ffmpeg_audio_convert", meta={"input_bytes": len(audio_bytes), "ext": orig_ext}):
+                conv = subprocess.run([
+                    ffmpeg_bin, "-y", "-i", str(in_file),
+                    "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_file)
+                ], capture_output=True, text=True, timeout=15)
 
             if conv.returncode != 0 or not wav_file.exists():
                 return {"success": False, "message": f"Audio conversion failed: {conv.stderr}"}
@@ -904,11 +1224,19 @@ async def speech_to_text(file: UploadFile = File(...), language: Optional[str] =
                 if language:
                     cmd.extend(["--language", language])
 
-                whisper_res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                with perf_span("stt", "whisper_cli_transcribe"):
+                    whisper_res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
                 txt_file = temp_path / "converted.txt"
                 if txt_file.exists():
                     transcript = txt_file.read_text().strip()
+                    perf_rec = get_current_perf_record()
+                    if perf_rec:
+                        perf_rec.record_stt({
+                            "duration_ms": round((time.perf_counter() - t_stt0) * 1000.0, 3),
+                            "audio_bytes": len(audio_bytes),
+                            "transcript_chars": len(transcript),
+                        })
                     return {"success": True, "text": transcript}
 
             return {"success": False, "message": "Whisper transcription engine not available."}

@@ -30,7 +30,14 @@ import {
 import {
   sendCustomerMessage,
   sendAudioForTranscription,
+  resolveUiScreenAndContext,
 } from "../services/voice/conversationService";
+import {
+  createInteractionId,
+  setActiveInteractionId,
+  markPerf,
+  finalizeInteractionPerf,
+} from "../utils/perfTracker";
 import "./VoiceAssistantModal.css";
 
 export function VoiceAssistantModal({ isOpen, onClose }) {
@@ -58,25 +65,25 @@ export function VoiceAssistantModal({ isOpen, onClose }) {
   const suggestions =
     language === "kn-IN"
       ? [
-          { label: "ದೋಸೆ ತೋರಿಸು", text: "ದೋಸೆ ತೋರಿಸು" },
-          { label: "2 ಮಸಾಲೆ ದೋಸೆ ಕೊಡು", text: "ಎರಡು ಮಸಾಲೆ ದೋಸೆ ಕೊಡು" },
-          { label: "ಇನ್ನೊಂದು ಸೇರಿಸು", text: "ಇನ್ನೂ ಒಂದು ಸೇರಿಸು" },
-          { label: "ಸಿಹಿ ಪದಾರ್ಥಗಳು", text: "ಸಿಹಿ ಪದಾರ್ಥಗಳು ತೋರಿಸು" },
-          { label: "ಪಾನೀಯಗಳು", text: "ಪಾನೀಯಗಳು ತೋರಿಸು" },
-          { label: "ಕಾರ್ಟ್ ತೋರಿಸು", text: "ಕಾರ್ಟ್ ತೋರಿಸು" },
-          { label: "ಹಿಂದಕ್ಕೆ ಹೋಗು", text: "ಹಿಂದಕ್ಕೆ ಹೋಗು" },
-          { label: "ಆರ್ಡರ್ ಖಚಿತಪಡಿಸು", text: "ಆರ್ಡರ್ ಖಚಿತಪಡಿಸು" },
-        ]
+        { label: "ದೋಸೆ ತೋರಿಸು", text: "ದೋಸೆ ತೋರಿಸು" },
+        { label: "2 ಮಸಾಲೆ ದೋಸೆ ಕೊಡು", text: "ಎರಡು ಮಸಾಲೆ ದೋಸೆ ಕೊಡು" },
+        { label: "ಇನ್ನೊಂದು ಸೇರಿಸು", text: "ಇನ್ನೂ ಒಂದು ಸೇರಿಸು" },
+        { label: "ಸಿಹಿ ಪದಾರ್ಥಗಳು", text: "ಸಿಹಿ ಪದಾರ್ಥಗಳು ತೋರಿಸು" },
+        { label: "ಪಾನೀಯಗಳು", text: "ಪಾನೀಯಗಳು ತೋರಿಸು" },
+        { label: "ಕಾರ್ಟ್ ತೋರಿಸು", text: "ಕಾರ್ಟ್ ತೋರಿಸು" },
+        { label: "ಹಿಂದಕ್ಕೆ ಹೋಗು", text: "ಹಿಂದಕ್ಕೆ ಹೋಗು" },
+        { label: "ಆರ್ಡರ್ ಖಚಿತಪಡಿಸು", text: "ಆರ್ಡರ್ ಖಚಿತಪಡಿಸು" },
+      ]
       : [
-          { label: "Add Masala Dosa", text: "Add 2 Ghee Roast Masala Dosa" },
-          { label: "Filter Coffee", text: "I want a Filter Coffee" },
-          { label: "Show Sweets", text: "Show sweets" },
-          { label: "Pure Veg Info", text: "Is everything pure vegetarian?" },
-          { label: "Check Tray", text: "What is in my cart?" },
-          { label: "Checkout", text: "Proceed to checkout" },
-          { label: "South Indian Breakfast", text: "Show me South Indian breakfast" },
-          { label: "Indian Breads", text: "I want Indian breads" },
-        ];
+        { label: "Add Masala Dosa", text: "Add 2 Ghee Roast Masala Dosa" },
+        { label: "Filter Coffee", text: "I want a Filter Coffee" },
+        { label: "Show Sweets", text: "Show sweets" },
+        { label: "Pure Veg Info", text: "Is everything pure vegetarian?" },
+        { label: "Check Tray", text: "What is in my cart?" },
+        { label: "Checkout", text: "Proceed to checkout" },
+        { label: "South Indian Breakfast", text: "Show me South Indian breakfast" },
+        { label: "Indian Breads", text: "I want Indian breads" },
+      ];
 
   const clearTimers = useCallback(() => {
     if (silenceTimerRef.current) {
@@ -218,6 +225,9 @@ export function VoiceAssistantModal({ isOpen, onClose }) {
     if (!text || !text.trim() || isDispatchingRef.current) return;
     isDispatchingRef.current = true;
 
+    const interactionId = createInteractionId("modal");
+    setActiveInteractionId(interactionId);
+
     unlockAudio();
     clearTimers();
     if (isRecording()) {
@@ -239,7 +249,18 @@ export function VoiceAssistantModal({ isOpen, onClose }) {
             localStorage.getItem("session_id"))) ||
         "default-kiosk-session";
 
-      const data = await sendCustomerMessage(text, sessionId);
+      const { screen: canonicalScreen, uiContext } = resolveUiScreenAndContext(location);
+      const data = await sendCustomerMessage(
+        text,
+        sessionId,
+        canonicalScreen,
+        language === "kn-IN" ? "kn" : "AUTO",
+        {
+          inputModality: "text",
+          uiContext,
+          interactionId,
+        }
+      );
       setLastResponse(data);
 
       // Authoritatively sync cart if returned by conversation backend
@@ -254,12 +275,14 @@ export function VoiceAssistantModal({ isOpen, onClose }) {
         navigate,
         location,
         executeUIAction,
+        interactionId,
       });
 
       // Voice output
       if (!isAudioMuted && data.message) {
         setState("speaking");
         speakText(data.message, {
+          interactionId,
           onComplete: () => {
             setState("idle");
           },
@@ -272,9 +295,12 @@ export function VoiceAssistantModal({ isOpen, onClose }) {
           },
         });
       } else {
+        finalizeInteractionPerf(interactionId, isAudioMuted ? "audio_muted" : "no_tts_message");
         setState("idle");
       }
     } catch (err) {
+      markPerf(interactionId, "modal_dispatch_error");
+      finalizeInteractionPerf(interactionId, "modal_dispatch_error");
       console.error("Failed to dispatch message:", err);
       setState("error");
       setErrorMessage("Could not connect to conversation service.");

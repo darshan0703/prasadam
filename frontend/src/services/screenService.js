@@ -3,6 +3,8 @@
  * Synchronizes the active screen, route, and section context with the backend.
  */
 
+import { getActiveInteractionId, recordAuxPerfCall } from "../utils/perfTracker";
+
 let screenSyncSeq = 0;
 let latestAcceptedSeq = 0;
 let lastKnownSessionId = null;
@@ -36,12 +38,14 @@ export function syncScreen(screen, extra = {}) {
   const requestSessionId = sessionId;
 
   const syncPromise = (async () => {
+    const t0 = typeof performance !== "undefined" ? performance.now() : 0;
+    const iid = getActiveInteractionId();
     try {
+      const headers = { "Content-Type": "application/json" };
+      if (iid) headers["X-Interaction-ID"] = iid;
       const response = await fetch("/screen", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers,
         body: JSON.stringify({
           screen,
           seq,
@@ -56,6 +60,9 @@ export function syncScreen(screen, extra = {}) {
       }
 
       const data = await response.json();
+      if (typeof performance !== "undefined") {
+        recordAuxPerfCall("syncScreen", performance.now() - t0, { screen, stale_ignored: Boolean(data?.stale_ignored) }, iid);
+      }
       if (data && data.success && !data.stale_ignored && requestSessionId === lastKnownSessionId) {
         latestAcceptedSeq = Math.max(latestAcceptedSeq, seq);
       }
@@ -68,7 +75,7 @@ export function syncScreen(screen, extra = {}) {
     }
   })();
 
-  syncPromise.catch(() => {});
+  syncPromise.catch(() => { });
   syncPromise.seq = seq;
   inFlightRequests.set(seq, { sessionId: requestSessionId, promise: syncPromise });
   return syncPromise;

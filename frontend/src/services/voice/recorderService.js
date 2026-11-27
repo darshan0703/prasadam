@@ -8,6 +8,17 @@ import { requestMicrophone, releaseMicrophone } from "./microphoneService";
 let mediaRecorder = null;
 let audioChunks = [];
 let activeRecognition = null;
+let lastRecordingStartedPerf = null;
+let lastFirstTranscriptPerf = null;
+let lastTranscriptResultPerf = null;
+
+export function getRecorderPerfSnapshot() {
+  return {
+    recordingStartedPerf: lastRecordingStartedPerf,
+    firstTranscriptPerf: lastFirstTranscriptPerf,
+    transcriptResultPerf: lastTranscriptResultPerf,
+  };
+}
 
 export function getSupportedMimeType() {
   if (typeof MediaRecorder === "undefined") {
@@ -56,6 +67,9 @@ export async function startRecording({ onLiveTranscript = null, onError = null, 
   }
 
   mediaRecorder.start(250); // Slice every 250ms for reliable chunking
+  lastRecordingStartedPerf = typeof performance !== "undefined" ? performance.now() : null;
+  lastFirstTranscriptPerf = null;
+  lastTranscriptResultPerf = null;
 
   // Optional Web Speech API for instant live feedback
   const SpeechRecognition =
@@ -70,11 +84,16 @@ export async function startRecording({ onLiveTranscript = null, onError = null, 
       activeRecognition.lang = lang || "kn-IN";
 
       activeRecognition.onresult = (event) => {
+        const now = typeof performance !== "undefined" ? performance.now() : null;
         let fullTranscript = "";
         for (let i = 0; i < event.results.length; i++) {
           fullTranscript += event.results[i][0].transcript;
         }
         if (fullTranscript.trim()) {
+          if (lastFirstTranscriptPerf === null) {
+            lastFirstTranscriptPerf = now;
+          }
+          lastTranscriptResultPerf = now;
           onLiveTranscript(fullTranscript.trim());
         }
       };

@@ -81,7 +81,7 @@ export function CartPage() {
 
   useEffect(() => {
     const handleVoiceAction = (event) => {
-      const { action, value } = event.detail || {};
+      const { action, value, backendCartSynced } = event.detail || {};
       if (!action) return;
 
       if (action === "go_back") {
@@ -97,6 +97,7 @@ export function CartPage() {
       } else if (action === "confirm_order") {
         handleCompleteOrder();
       } else if (action === "clear_cart") {
+        if (backendCartSynced || value?.backendCartSynced) return;
         clearCart();
       }
     };

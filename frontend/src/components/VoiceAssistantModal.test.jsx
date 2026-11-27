@@ -110,7 +110,13 @@ describe("Prasadam VoiceAssistantModal Component", () => {
     await waitFor(() => {
       expect(convService.sendCustomerMessage).toHaveBeenCalledWith(
         "Is everything pure vegetarian?",
-        expect.any(String)
+        expect.any(String),
+        "home",
+        "AUTO",
+        expect.objectContaining({
+          inputModality: "text",
+          uiContext: expect.any(Object),
+        })
       );
       expect(screen.getByText(/100% pure vegetarian/i)).toBeDefined();
     });

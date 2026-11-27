@@ -1,0 +1,654 @@
+"""
+End-to-End Performance Instrumentation for TheAtom Prasadam Backend.
+
+Provides low-overhead, toggleable correlation ID propagation (`interaction_id`),
+high-resolution `time.perf_counter()` span tracking, LLM/tool/DB/TTS breakdown
+accounting, structured logging (`prasadam.perf`), and readable interaction summaries.
+
+Strictly measurement-only:
+- Never modifies customer-facing messages, menu logic, cart logic, or TTS routing.
+- Never logs API keys, authorization headers, credentials, or sensitive payloads.
+- Easily disabled via PRASADAM_PERF_ENABLED=false.
+"""
+
+from __future__ import annotations
+
+import os
+import json
+import uuid
+import time
+import logging
+import threading
+import contextvars
+from collections import OrderedDict
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+perf_logger = logging.getLogger("prasadam.perf")
+
+_MAX_STORED_INTERACTIONS = 200
+
+
+def is_perf_enabled() -> bool:
+    """Returns True unless PRASADAM_PERF_ENABLED explicitly disables instrumentation."""
+    raw = os.getenv("PRASADAM_PERF_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off", "disabled"}
+
+
+def is_perf_verbose() -> bool:
+    """Controls per-span structured JSON log lines (enabled by default when perf is on)."""
+    if not is_perf_enabled():
+        return False
+    raw = os.getenv("PRASADAM_PERF_VERBOSE", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off", "disabled"}
+
+
+def generate_interaction_id() -> str:
+    return f"ix_{uuid.uuid4().hex[:10]}"
+
+
+def sanitize_interaction_id(raw_id: Optional[str]) -> str:
+    candidate = (raw_id or "").strip()
+    if not candidate or len(candidate) > 64:
+        return generate_interaction_id()
+    safe = "".join(ch for ch in candidate if ch.isalnum() or ch in "-_")
+    return safe or generate_interaction_id()
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+class InteractionPerfRecord:
+    """Aggregates backend spans across /message, /tts, /stt, /screen, /clarification/* for one interaction_id."""
+
+    def __init__(self, interaction_id: str, session_id: Optional[str] = None):
+        self.interaction_id = interaction_id
+        self.session_id = session_id or "default"
+        self.created_iso = _now_iso()
+        self.t0_perf = time.perf_counter()
+        self.endpoints: List[Dict[str, Any]] = []
+        self.spans: List[Dict[str, Any]] = []
+        self.llm_calls: List[Dict[str, Any]] = []
+        self.tool_calls: List[Dict[str, Any]] = []
+        self.db_queries: List[Dict[str, Any]] = []
+        self.product_match_calls: List[Dict[str, Any]] = []
+        self.cart_modifications: List[Dict[str, Any]] = []
+        self.tts_syntheses: List[Dict[str, Any]] = []
+        self.stt_calls: List[Dict[str, Any]] = []
+        self.stage_totals_ms: Dict[str, float] = {}
+        self.counters: Dict[str, int] = {}
+        self.notes: List[str] = []
+        self.turn_meta: Dict[str, Any] = {}
+        self.provider_provenance: Dict[str, Any] = {}
+        self._lock = threading.RLock()
+
+    def add_span(
+        self,
+        *,
+        stage: str,
+        operation: str,
+        duration_ms: float,
+        started_iso: Optional[str] = None,
+        offset_ms: Optional[float] = None,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        dur = round(float(duration_ms), 3)
+        entry = {
+            "interaction_id": self.interaction_id,
+            "ts": started_iso or _now_iso(),
+            "offset_ms": round(float(offset_ms if offset_ms is not None else ((time.perf_counter() - self.t0_perf) * 1000.0)), 3),
+            "stage": stage,
+            "operation": operation,
+            "duration_ms": dur,
+        }
+        if meta:
+            entry["meta"] = _sanitize_meta(meta)
+
+        with self._lock:
+            self.spans.append(entry)
+            self.stage_totals_ms[stage] = round(self.stage_totals_ms.get(stage, 0.0) + dur, 3)
+
+        if is_perf_verbose():
+            perf_logger.info("[PERF_SPAN] %s", json.dumps(entry, ensure_ascii=False))
+
+    def increment_counter(self, key: str, amount: int = 1) -> None:
+        with self._lock:
+            self.counters[key] = self.counters.get(key, 0) + amount
+
+    def record_llm_call(self, payload: Dict[str, Any]) -> None:
+        clean = _sanitize_meta(payload)
+        # Never fabricate or surface ttft_ms on non-streaming requests
+        if "ttft_ms" in clean and clean["ttft_ms"] is None:
+            clean.pop("ttft_ms", None)
+        with self._lock:
+            clean["call_index"] = len(self.llm_calls) + 1
+            self.llm_calls.append(clean)
+
+    def record_tool_call(self, payload: Dict[str, Any]) -> None:
+        clean = _sanitize_meta(payload)
+        with self._lock:
+            clean["call_index"] = len(self.tool_calls) + 1
+            self.tool_calls.append(clean)
+
+    def record_db_query(self, operation: str, duration_ms: float, count: int = 0) -> None:
+        with self._lock:
+            self.db_queries.append({
+                "operation": operation,
+                "duration_ms": round(float(duration_ms), 3),
+                "count": int(count),
+            })
+
+    def record_product_match(self, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            self.product_match_calls.append(_sanitize_meta(payload))
+
+    def record_cart_modification(self, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            self.cart_modifications.append(_sanitize_meta(payload))
+
+    def record_tts(self, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            self.tts_syntheses.append(_sanitize_meta(payload))
+
+    def record_stt(self, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            self.stt_calls.append(_sanitize_meta(payload))
+
+    def record_endpoint(self, path: str, method: str, status_code: int, duration_ms: float) -> None:
+        with self._lock:
+            self.endpoints.append({
+                "ts": _now_iso(),
+                "method": method,
+                "path": path,
+                "status_code": int(status_code),
+                "duration_ms": round(float(duration_ms), 3),
+            })
+
+    def add_note(self, note: str) -> None:
+        with self._lock:
+            if note not in self.notes:
+                self.notes.append(note)
+
+    def record_turn_meta(self, meta: Dict[str, Any]) -> None:
+        """Store turn-level metadata (e.g. tool_calling_rounds, provider provenance)."""
+        clean = _sanitize_meta(meta)
+        if not clean:
+            return
+        with self._lock:
+            self.turn_meta.update(clean)
+            for key in _PROVENANCE_KEYS:
+                if key in clean:
+                    self.provider_provenance[key] = clean[key]
+
+    def set_provider_provenance(
+        self,
+        provenance: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> None:
+        """Record explicit provider provenance (primary/actual provider, model, fallback details)."""
+        merged: Dict[str, Any] = {}
+        if provenance:
+            merged.update(provenance)
+        if kwargs:
+            merged.update(kwargs)
+        clean = _sanitize_meta(merged)
+        if not clean:
+            return
+        with self._lock:
+            self.provider_provenance.update(clean)
+
+    def _compute_round_counts(self) -> tuple[int, int]:
+        distinct_rounds = {c.get("round") for c in self.llm_calls if c.get("round") is not None}
+        unrounded_calls = sum(1 for c in self.llm_calls if c.get("round") is None)
+        computed_llm_rounds = len(distinct_rounds) + unrounded_calls
+
+        tool_rounds_with_label = {
+            c.get("round")
+            for c in self.llm_calls
+            if int(c.get("tool_count") or 0) > 0 and c.get("round") is not None
+        }
+        unrounded_tool_calls = sum(
+            1 for c in self.llm_calls
+            if int(c.get("tool_count") or 0) > 0 and c.get("round") is None
+        )
+        computed_tool_rounds = len(tool_rounds_with_label) + unrounded_tool_calls
+        if computed_tool_rounds == 0 and self.tool_calls:
+            distinct_tool_rounds = {t.get("round") for t in self.tool_calls if t.get("round") is not None}
+            computed_tool_rounds = len(distinct_tool_rounds) if distinct_tool_rounds else 1
+
+        llm_rounds = (
+            int(self.turn_meta["llm_rounds"])
+            if self.turn_meta.get("llm_rounds") is not None
+            else computed_llm_rounds
+        )
+        tool_calling_rounds = (
+            int(self.turn_meta["tool_calling_rounds"])
+            if self.turn_meta.get("tool_calling_rounds") is not None
+            else computed_tool_rounds
+        )
+        return llm_rounds, tool_calling_rounds
+
+    def _build_provider_provenance(self) -> Dict[str, Any]:
+        explicit = dict(self.provider_provenance)
+        seen_providers: List[str] = []
+        for c in self.llm_calls:
+            prov = c.get("provider")
+            if prov and str(prov) not in seen_providers:
+                seen_providers.append(str(prov))
+
+        first_call = self.llm_calls[0] if self.llm_calls else None
+        ok_calls = [c for c in self.llm_calls if c.get("ok") is not False]
+        ref_call = ok_calls[-1] if ok_calls else (self.llm_calls[-1] if self.llm_calls else None)
+
+        derived_primary = first_call.get("provider") if first_call else None
+        derived_actual = ref_call.get("provider") if ref_call else None
+        derived_model = ref_call.get("model") if ref_call else None
+
+        primary_provider = (
+            explicit["primary_provider"]
+            if explicit.get("primary_provider") is not None
+            else derived_primary
+        )
+        actual_provider = (
+            explicit["actual_provider"]
+            if explicit.get("actual_provider") is not None
+            else derived_actual
+        )
+        model = (
+            explicit["model"]
+            if explicit.get("model") is not None
+            else derived_model
+        )
+
+        derived_fallback_attempted = (
+            len(seen_providers) > 1
+            or (
+                primary_provider is not None
+                and actual_provider is not None
+                and primary_provider != actual_provider
+            )
+        )
+        fallback_attempted = (
+            bool(explicit["fallback_attempted"])
+            if explicit.get("fallback_attempted") is not None
+            else derived_fallback_attempted
+        )
+
+        if explicit.get("fallback_enabled") is not None:
+            fallback_enabled: Optional[bool] = bool(explicit["fallback_enabled"])
+        elif fallback_attempted:
+            fallback_enabled = True
+        else:
+            fallback_enabled = None
+
+        if "fallback_provider" in explicit:
+            fallback_provider = explicit["fallback_provider"]
+        elif fallback_attempted:
+            if actual_provider and actual_provider != primary_provider:
+                fallback_provider = actual_provider
+            elif len(seen_providers) > 1:
+                fallback_provider = seen_providers[-1]
+            else:
+                fallback_provider = None
+        else:
+            fallback_provider = None
+
+        provenance: Dict[str, Any] = {
+            "primary_provider": primary_provider,
+            "actual_provider": actual_provider,
+            "model": model,
+            "fallback_enabled": fallback_enabled,
+            "fallback_attempted": fallback_attempted,
+            "fallback_provider": fallback_provider,
+            "fallback_reason": explicit.get("fallback_reason"),
+        }
+        for k, v in explicit.items():
+            if k not in provenance:
+                provenance[k] = v
+        return provenance
+
+    def summarize(self) -> Dict[str, Any]:
+        with self._lock:
+            llm_total_ms = round(sum(float(c.get("duration_ms", 0.0)) for c in self.llm_calls), 3)
+            tool_total_ms = round(sum(float(c.get("duration_ms", 0.0)) for c in self.tool_calls), 3)
+            db_total_ms = round(sum(float(c.get("duration_ms", 0.0)) for c in self.db_queries), 3)
+            match_total_ms = round(sum(float(c.get("duration_ms", 0.0)) for c in self.product_match_calls), 3)
+            cart_total_ms = round(sum(float(c.get("duration_ms", 0.0)) for c in self.cart_modifications), 3)
+            tts_total_ms = round(sum(float(c.get("duration_ms", 0.0)) for c in self.tts_syntheses), 3)
+            stt_total_ms = round(sum(float(c.get("duration_ms", 0.0)) for c in self.stt_calls), 3)
+
+            context_load_ms = round(self.stage_totals_ms.get("context_load", 0.0), 3)
+            validation_ms = round(self.stage_totals_ms.get("request_validation", 0.0), 3)
+            response_gen_ms = round(self.stage_totals_ms.get("response_generation", 0.0), 3)
+            serialization_ms = round(self.stage_totals_ms.get("response_serialization", 0.0), 3)
+            audio_delivery_backend_ms = round(self.stage_totals_ms.get("audio_delivery", 0.0), 3)
+
+            message_ep_ms = round(
+                sum(float(e["duration_ms"]) for e in self.endpoints if e["path"] == "/message"),
+                3,
+            )
+            tts_ep_ms = round(
+                sum(float(e["duration_ms"]) for e in self.endpoints if e["path"] == "/tts"),
+                3,
+            )
+            total_backend_processing_ms = round(message_ep_ms + tts_ep_ms + stt_total_ms, 3)
+
+            # Identify slowest atomic operation across all recorded leaf spans (excluding aggregate wrappers)
+            leaf_candidates = [
+                s for s in self.spans
+                if s["stage"] not in {"api_endpoint", "turn_total"}
+            ]
+            slowest = max(leaf_candidates, key=lambda s: float(s.get("duration_ms", 0.0)), default=None)
+
+            models_used = sorted({
+                f"{c.get('provider')}:{c.get('model')}"
+                for c in self.llm_calls
+                if c.get("model")
+            })
+            prompt_tokens = sum(int(c.get("prompt_tokens") or 0) for c in self.llm_calls)
+            cached_tokens = sum(int(c.get("cached_tokens") or 0) for c in self.llm_calls)
+            output_tokens = sum(int(c.get("output_tokens") or 0) for c in self.llm_calls)
+            reasoning_tokens = sum(int(c.get("reasoning_tokens") or 0) for c in self.llm_calls)
+            total_tokens = sum(int(c.get("total_tokens") or 0) for c in self.llm_calls)
+            llm_rounds, tool_calling_rounds = self._compute_round_counts()
+            provider_provenance = self._build_provider_provenance()
+
+            return {
+                "interaction_id": self.interaction_id,
+                "session_id": self.session_id,
+                "created_at": self.created_iso,
+                "endpoints": list(self.endpoints),
+                "stages_ms": {
+                    "request_validation": validation_ms,
+                    "context_load": context_load_ms,
+                    "llm_processing": llm_total_ms,
+                    "tool_execution": tool_total_ms,
+                    "database_operations": db_total_ms,
+                    "product_matching": match_total_ms,
+                    "cart_modification": cart_total_ms,
+                    "response_generation": response_gen_ms,
+                    "response_serialization": serialization_ms,
+                    "tts_synthesis": tts_total_ms,
+                    "audio_delivery_backend": audio_delivery_backend_ms,
+                    "stt_backend": stt_total_ms,
+                    "message_endpoint_total": message_ep_ms,
+                    "tts_endpoint_total": tts_ep_ms,
+                    "total_backend_processing": total_backend_processing_ms,
+                },
+                "llm_calls": list(self.llm_calls),
+                "llm_call_count": len(self.llm_calls),
+                "llm_rounds": llm_rounds,
+                "tool_calling_rounds": tool_calling_rounds,
+                "llm_models": models_used,
+                "provider_provenance": provider_provenance,
+                "token_usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "cached_tokens": cached_tokens,
+                    "output_tokens": output_tokens,
+                    "reasoning_tokens": reasoning_tokens,
+                    "total_tokens": total_tokens,
+                },
+                "tool_calls": list(self.tool_calls),
+                "tool_call_count": len(self.tool_calls),
+                "db_queries": list(self.db_queries),
+                "product_match_calls": list(self.product_match_calls),
+                "cart_modifications": list(self.cart_modifications),
+                "tts_syntheses": list(self.tts_syntheses),
+                "slowest_operation": (
+                    {
+                        "stage": slowest["stage"],
+                        "operation": slowest["operation"],
+                        "duration_ms": slowest["duration_ms"],
+                        "meta": slowest.get("meta"),
+                    }
+                    if slowest
+                    else None
+                ),
+                "counters": dict(self.counters),
+                "notes": list(self.notes),
+                "turn_meta": dict(self.turn_meta),
+                "spans": list(self.spans),
+            }
+
+    def format_table(self) -> str:
+        s = self.summarize()
+        st = s["stages_ms"]
+        lines = [
+            f"INTERACTION: {self.interaction_id} (session={self.session_id})",
+            "| Backend Stage | Duration |",
+            "|---|---:|",
+            f"| Request validation | {st['request_validation']:.1f} ms |",
+            f"| Conversation context load | {st['context_load']:.1f} ms |",
+            f"| LLM processing ({s['llm_call_count']} calls) | {st['llm_processing']:.1f} ms |",
+            f"| Tool execution ({s['tool_call_count']} calls) | {st['tool_execution']:.1f} ms |",
+            f"| Database/catalog queries ({len(s['db_queries'])} ops) | {st['database_operations']:.1f} ms |",
+            f"| Product matching ({len(s['product_match_calls'])} ops) | {st['product_matching']:.1f} ms |",
+            f"| Cart modification ({len(s['cart_modifications'])} ops) | {st['cart_modification']:.1f} ms |",
+            f"| Response generation & validation | {st['response_generation']:.1f} ms |",
+            f"| Response serialization | {st['response_serialization']:.1f} ms |",
+            f"| TTS synthesis ({len(s['tts_syntheses'])} calls) | {st['tts_synthesis']:.1f} ms |",
+            f"| Total backend processing (/message + /tts) | {st['total_backend_processing']:.1f} ms |",
+        ]
+        slow = s["slowest_operation"]
+        if slow:
+            lines.append(f"Slowest backend op: {slow['stage']}:{slow['operation']} = {slow['duration_ms']:.1f} ms")
+        if s["llm_models"] or s["llm_call_count"]:
+            tu = s["token_usage"]
+            lines.append(
+                f"LLM models={s['llm_models']} tokens={tu} reasoning_tokens={tu.get('reasoning_tokens', 0)} "
+                f"llm_rounds={s['llm_rounds']} tool_calling_rounds={s['tool_calling_rounds']}"
+            )
+        prov = s["provider_provenance"]
+        if prov.get("primary_provider") or prov.get("actual_provider"):
+            lines.append(
+                f"Provider provenance: primary={prov.get('primary_provider')} "
+                f"actual={prov.get('actual_provider')} model={prov.get('model')} "
+                f"fallback_attempted={prov.get('fallback_attempted')} "
+                f"fallback_provider={prov.get('fallback_provider')}"
+            )
+        return "\n".join(lines)
+
+
+class _PerfStore:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._records: "OrderedDict[str, InteractionPerfRecord]" = OrderedDict()
+
+    def get_or_create(self, interaction_id: str, session_id: Optional[str] = None) -> InteractionPerfRecord:
+        iid = sanitize_interaction_id(interaction_id)
+        with self._lock:
+            rec = self._records.get(iid)
+            if rec is None:
+                rec = InteractionPerfRecord(iid, session_id=session_id)
+                self._records[iid] = rec
+                while len(self._records) > _MAX_STORED_INTERACTIONS:
+                    self._records.popitem(last=False)
+            elif session_id and rec.session_id in ("", "default"):
+                rec.session_id = session_id
+            return rec
+
+    def get(self, interaction_id: str) -> Optional[InteractionPerfRecord]:
+        with self._lock:
+            return self._records.get(interaction_id)
+
+    def recent(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._records.values())[-max(1, min(limit, 100)):]
+        return [rec.summarize() for rec in reversed(items)]
+
+
+perf_store = _PerfStore()
+_current_record: contextvars.ContextVar[Optional[InteractionPerfRecord]] = contextvars.ContextVar(
+    "prasadam_perf_record", default=None
+)
+
+
+_FORBIDDEN_META_KEYS = {
+    "api_key",
+    "authorization",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "secret",
+    "password",
+    "xi-api-key",
+    "bearer",
+    "key",
+    "reasoning_content",
+}
+
+_SAFE_TOKEN_KEYS = {
+    "prompt_tokens",
+    "cached_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+    "initial_input_tokens",
+}
+
+_PROVENANCE_KEYS = {
+    "primary_provider",
+    "actual_provider",
+    "primary_model",
+    "actual_model",
+    "model",
+    "adapter",
+    "fallback_enabled",
+    "fallback_attempted",
+    "fallback_provider",
+    "fallback_model",
+    "fallback_reason",
+    "fallback_succeeded",
+}
+
+
+def _sanitize_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in (meta or {}).items():
+        kl = str(k).lower()
+        if any(bad == kl or (bad in kl and kl not in _SAFE_TOKEN_KEYS) for bad in _FORBIDDEN_META_KEYS):
+            out[k] = "[REDACTED]"
+        elif isinstance(v, str) and len(v) > 220:
+            out[k] = v[:220] + "..."
+        else:
+            out[k] = v
+    return out
+
+
+def get_current_perf_record() -> Optional[InteractionPerfRecord]:
+    if not is_perf_enabled():
+        return None
+    return _current_record.get()
+
+
+def start_perf_context(
+    interaction_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Optional[tuple[InteractionPerfRecord, contextvars.Token]]:
+    if not is_perf_enabled():
+        return None
+    rec = perf_store.get_or_create(sanitize_interaction_id(interaction_id), session_id=session_id)
+    tok = _current_record.set(rec)
+    return rec, tok
+
+
+def end_perf_context(token: Optional[contextvars.Token]) -> None:
+    if token is not None:
+        try:
+            _current_record.reset(token)
+        except ValueError:
+            _current_record.set(None)
+
+
+@contextmanager
+def perf_span(stage: str, operation: str, *, meta: Optional[Dict[str, Any]] = None):
+    rec = get_current_perf_record()
+    if rec is None:
+        yield None
+        return
+    t0 = time.perf_counter()
+    started_iso = _now_iso()
+    offset_ms = (t0 - rec.t0_perf) * 1000.0
+    span_meta: Dict[str, Any] = dict(meta or {})
+    try:
+        yield span_meta
+    finally:
+        dur_ms = (time.perf_counter() - t0) * 1000.0
+        rec.add_span(
+            stage=stage,
+            operation=operation,
+            duration_ms=dur_ms,
+            started_iso=started_iso,
+            offset_ms=offset_ms,
+            meta=span_meta,
+        )
+
+
+def _compact_llm_call_entry(c: Dict[str, Any]) -> Dict[str, Any]:
+    item: Dict[str, Any] = {
+        "round": c.get("round"),
+        "adapter": c.get("adapter", "generate_content"),
+        "provider": c.get("provider"),
+        "model": c.get("model"),
+        "duration_ms": c.get("duration_ms"),
+        "http_ms": c.get("http_ms"),
+        "prompt_tokens": c.get("prompt_tokens"),
+        "cached_tokens": c.get("cached_tokens", 0),
+        "output_tokens": c.get("output_tokens"),
+        "reasoning_tokens": c.get("reasoning_tokens", 0),
+        "total_tokens": c.get("total_tokens"),
+        "prompt_chars": c.get("prompt_chars"),
+        "payload_bytes": c.get("payload_bytes"),
+        "system_instruction_bytes": c.get("system_instruction_bytes"),
+        "tool_schema_bytes": c.get("tool_schema_bytes"),
+        "contents_bytes": c.get("contents_bytes"),
+        "layer_a_hash": c.get("layer_a_hash"),
+        "interaction_api_id": c.get("interaction_api_id"),
+        "previous_interaction_id": c.get("previous_interaction_id"),
+    }
+    if c.get("ttft_ms") is not None:
+        item["ttft_ms"] = c.get("ttft_ms")
+    return item
+
+
+def build_compact_header_payload(rec: InteractionPerfRecord, endpoint_path: str) -> str:
+    """
+    Returns a compact JSON string safe for HTTP response headers (X-Perf-Backend).
+    Contains ONLY stage durations, counts, model names, and slowest op — zero payloads or secrets.
+    """
+    s = rec.summarize()
+    st = s["stages_ms"]
+    payload = {
+        "interaction_id": rec.interaction_id,
+        "endpoint": endpoint_path,
+        "stages_ms": st,
+        "llm_call_count": s["llm_call_count"],
+        "llm_rounds": s["llm_rounds"],
+        "tool_calling_rounds": s["tool_calling_rounds"],
+        "provider_provenance": s["provider_provenance"],
+        "llm_calls": [_compact_llm_call_entry(c) for c in s["llm_calls"]],
+        "tool_call_count": s["tool_call_count"],
+        "tool_calls": [
+            {"name": t.get("name"), "duration_ms": t.get("duration_ms")}
+            for t in s["tool_calls"]
+        ],
+        "tts": [
+            {
+                "engine": t.get("engine"),
+                "voice": t.get("voice"),
+                "lang": t.get("lang"),
+                "duration_ms": t.get("duration_ms"),
+                "cache_hit": t.get("cache_hit"),
+                "audio_bytes": t.get("audio_bytes"),
+                "provider_http_ms": t.get("provider_http_ms"),
+                "transcode_ms": t.get("transcode_ms"),
+            }
+            for t in s["tts_syntheses"]
+        ],
+        "token_usage": s["token_usage"],
+        "slowest_operation": s["slowest_operation"],
+        "notes": s["notes"],
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

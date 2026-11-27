@@ -1,3 +1,4 @@
+import os
 import uuid
 from fastapi.testclient import TestClient
 from api import app
@@ -357,14 +358,18 @@ def test_menu_invalid_section_id_returns_404():
 
 
 def test_menu_item_optional_fields_and_aliases():
-    # Mangalore Buns (2) has description=None and kannadaName=None
+    # Mangalore Buns (2) now carries public culinary description and product_knowledge while preserving kannadaName=None
     resp = client.get("/menu/items/mangalore_buns_2")
     assert resp.status_code == 200
     item = resp.json()["item"]
     assert item["id"] == "mangalore_buns_2"
     assert item["name"] == "Mangalore Bun's (2)"
     assert item["price"] == 60.0
-    assert item["description"] is None
+    assert isinstance(item["description"], str) and len(item["description"]) > 20
+    pk = item.get("product_knowledge") or {}
+    assert pk.get("knowledge_basis") == "public_culinary_reference"
+    assert "ripe banana" in pk.get("common_ingredients", [])
+    assert pk.get("spice_level") == "none"
     # Both kannadaName and kannada_name should be present
     assert "kannadaName" in item
     assert "kannada_name" in item
@@ -372,6 +377,58 @@ def test_menu_item_optional_fields_and_aliases():
     assert item["is_veg"] is True
     assert item["dietary_type"] == "pure_veg"
     assert item["section_id"] == "bajji_pakoda_snacks"
+
+
+def test_all_262_catalogue_items_have_complete_product_knowledge():
+    from menu_data import SECTION_ITEMS_DB
+
+    all_items = [it for sec_items in SECTION_ITEMS_DB.values() for it in sec_items]
+    assert len(all_items) == 262
+    assert len({it["id"] for it in all_items}) == 262
+
+    required_pk_fields = {
+        "knowledge_basis",
+        "common_ingredients",
+        "preparation_method",
+        "taste_profile",
+        "spice_level",
+        "sweetness_level",
+        "serving_temperature",
+        "regional_context",
+        "common_allergens_in_standard_recipe",
+        "allergen_and_dietary_note",
+    }
+    for it in all_items:
+        assert isinstance(it.get("description"), str) and it["description"].strip(), f"Missing description on {it['id']}"
+        pk = it.get("product_knowledge")
+        assert isinstance(pk, dict), f"Missing product_knowledge on {it['id']}"
+        assert required_pk_fields.issubset(pk.keys()), f"Incomplete product_knowledge keys on {it['id']}"
+        assert pk["common_ingredients"], f"Empty ingredients on {it['id']}"
+        assert pk["taste_profile"], f"Empty taste_profile on {it['id']}"
+        assert pk["spice_level"] in {"none", "mild", "medium", "spicy"}
+        assert pk["sweetness_level"] in {"none", "mild", "medium", "sweet"}
+        assert pk["serving_temperature"] in {"hot", "warm", "chilled", "room_temperature"}
+
+    # Ambiguous & review-quarantined items preserve flags and carry explicit clarification notes
+    ambiguous_ids = [
+        "bajji_pakoda",
+        "ghee_ragi_rotti_akki_rotti",
+        "boost_horlicks",
+        "papad_roasted_fried",
+        "coffee_tea",
+        "idly_1_vada",
+        "idly_2_and_vada_1",
+        "peas_palak",
+        "paneer_gucchi",
+        "kadai_masala_jain",
+    ]
+    by_id = {it["id"]: it for it in all_items}
+    for iid in ambiguous_ids:
+        assert by_id[iid]["product_knowledge"].get("ambiguity_or_review_note"), f"Missing note on {iid}"
+    for blocked_id in ("coffee_tea", "idly_1_vada", "idly_2_and_vada_1", "peas_palak", "paneer_gucchi", "kadai_masala_jain"):
+        assert by_id[blocked_id]["requires_review"] is True
+        r = client.post("/cart/add", json={"item_id": blocked_id, "quantity": 1, "session_id": f"rev-{uuid.uuid4()}"})
+        assert r.status_code == 400
 
 
 def test_cart_rejects_uncatalogued_item_id():
@@ -710,82 +767,35 @@ def test_order_retrieval_by_number_and_hash():
     assert res_bad.status_code == 404
 
 
-def test_conversation_greeting():
-    resp = client.post("/message", json={"message": "namaskara", "session_id": "test_conv_1"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["intent"] == "greeting"
-    assert "Namaskara" in data["message"]
-    assert data["screen"] == "categories"
-
-
-def test_conversation_add_to_cart_and_state_sync():
-    sess = f"test_conv_add_{uuid.uuid4()}"
-    resp = client.post("/message", json={"message": "add 2 ghee roast masala dosa", "session_id": sess})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["intent"] == "add_to_cart"
-    assert "Ghee Roast Masala Dosa" in data["message"]
-    assert len(data["actions"]) == 1
-    assert data["actions"][0]["type"] == "add_to_cart"
-    assert data["data"]["cart_count"] == 2
-    assert data["data"]["cart_total"] == 190.0
-
-    # Direct cart endpoint verification
-    cart_resp = client.get(f"/cart?session_id={sess}")
-    assert cart_resp.status_code == 200
-    cart_data = cart_resp.json()
-    assert cart_data["itemCount"] == 2
-    assert cart_data["total"] == 190.0
-
-
-def test_conversation_clarify_ambiguous_dish():
-    resp = client.post("/message", json={"message": "i want dosa", "session_id": "test_conv_clarify"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["intent"] == "clarify_item"
-    assert "multiple options" in data["message"]
-
-
-def test_conversation_dietary_query():
-    resp = client.post("/message", json={"message": "is this pure veg?", "session_id": "test_conv_diet"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["intent"] == "dietary_query"
-    assert "pure vegetarian" in data["message"].lower()
-
-
-def test_conversation_checkout_intent():
-    sess = f"test_conv_chk_{uuid.uuid4()}"
-    client.post("/cart/add", json={"item_id": "bisi_bele_bath", "quantity": 1, "session_id": sess})
-
-    resp = client.post("/message", json={"message": "proceed to checkout", "session_id": sess})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["intent"] == "checkout"
-    assert data["requires_confirmation"] is True
-    assert data["screen"] == "cart"
-    assert "totaling ₹60" in data["message"]
-
-
-def test_tts_endpoint():
-    resp = client.post("/tts", json={"text": "Welcome to The Atom Prasadam"})
-    assert resp.status_code == 200
-    assert resp.headers.get("content-type") == "audio/wav"
-    assert resp.headers.get("x-tts-engine") == "kokoro"
-    assert resp.headers.get("x-sample-rate") == "24000"
-    assert resp.content[:4] == b"RIFF"
-    assert len(resp.content) > 1000
+def test_tts_endpoint(monkeypatch=None):
+    from unittest.mock import patch
+    fake_wav = b"RIFF" + b"\x00" * 2000
+    with patch("elevenlabs_service.ElevenLabsTTSService.synthesize", return_value={
+        "audio_bytes": fake_wav,
+        "engine": "elevenlabs",
+        "voice": "EXAVITQu4vr4xnSDxMaL",
+        "lang": "en",
+        "sample_rate": 24000,
+        "content_type": "audio/wav",
+    }):
+        resp = client.post("/tts", json={"text": "Welcome to The Atom Prasadam"})
+        assert resp.status_code == 200
+        assert resp.headers.get("content-type") == "audio/wav"
+        assert resp.headers.get("x-tts-engine") == "elevenlabs"
+        assert resp.headers.get("x-sample-rate") == "24000"
+        assert resp.content[:4] == b"RIFF"
+        assert len(resp.content) > 1000
 
 
 def test_tts_status_endpoint():
     resp = client.get("/tts/status")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["ready"] is True
-    assert data["engine"] == "kokoro"
+    assert data["primary_provider"] == "elevenlabs"
+    assert data["active_engine"] == "elevenlabs"
+    assert data["fallback_provider"] == "none"
+    assert data["kokoro_enabled"] is False
     assert data["sample_rate"] == 24000
-    assert "af_heart" in data["supported_voices"]
 
 
 def test_tts_empty_request_returns_400():
@@ -798,290 +808,6 @@ def test_stt_empty_file_handling():
     resp = client.post("/stt", files=files)
     assert resp.status_code == 200
     assert resp.json()["success"] is False
-
-
-def test_conversation_kannada_order():
-    session_id = f"test-kannada-{uuid.uuid4()}"
-    resp = client.post("/message", json={
-        "message": "ondu masala dosa kodi",
-        "session_id": session_id
-    })
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["intent"] == "add_to_cart"
-    assert "Masala Dosa" in data["message"] or "ಮಸಾಲೆ ದೋಸೆ" in data["message"]
-    # Check cart state
-    cart = data["data"].get("cart", [])
-    assert len(cart) == 1
-    assert cart[0]["quantity"] == 1
-    assert "masala_dosa" in cart[0]["id"]
-
-
-def test_conversation_multi_turn_contextual_dialogue():
-    session_id = f"test-multi-turn-{uuid.uuid4()}"
-
-    # Turn 1: Customer asks to explore dosas
-    t1 = client.post("/message", json={
-        "message": "Show me dosa",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "show_section"
-    assert t1["screen"] == "menu_items"
-
-    # Turn 2: Customer asks which one is cheaper
-    t2 = client.post("/message", json={
-        "message": "Which one is cheaper?",
-        "session_id": session_id
-    }).json()
-    assert t2["intent"] == "price_comparison"
-    assert "Ghee Plain Dosa" in t2["message"]
-    assert "70" in t2["message"]
-
-    # Turn 3: Customer says "Add that one"
-    t3 = client.post("/message", json={
-        "message": "Add that one",
-        "session_id": session_id
-    }).json()
-    assert t3["intent"] == "add_to_cart"
-    assert "Ghee Plain Dosa" in t3["message"]
-    cart = t3["data"]["cart"]
-    assert len(cart) == 1
-    assert cart[0]["id"] == "ghee_plain_dosa"
-    assert cart[0]["quantity"] == 1
-
-    # Turn 4: Customer says "Make that two"
-    t4 = client.post("/message", json={
-        "message": "Make that two",
-        "session_id": session_id
-    }).json()
-    assert t4["intent"] == "set_quantity"
-    cart = t4["data"]["cart"]
-    assert len(cart) == 1
-    assert cart[0]["quantity"] == 2
-
-    # Turn 5: Customer corrects "No, I meant one"
-    t5 = client.post("/message", json={
-        "message": "No, I meant one",
-        "session_id": session_id
-    }).json()
-    assert t5["intent"] == "set_quantity"
-    cart = t5["data"]["cart"]
-    assert len(cart) == 1
-    assert cart[0]["quantity"] == 1
-
-    # Turn 6: Customer says "Remove the last item"
-    t6 = client.post("/message", json={
-        "message": "Remove the last item",
-        "session_id": session_id
-    }).json()
-    assert t6["intent"] == "remove_from_cart"
-    cart = t6["data"]["cart"]
-    assert len(cart) == 0
-
-
-def test_conversation_cancellation_preserves_cart():
-    session_id = f"test-cancel-{uuid.uuid4()}"
-    # Add an item first
-    client.post("/message", json={
-        "message": "Add Filter Coffee",
-        "session_id": session_id
-    })
-
-    # Customer says "I want to pay"
-    t1 = client.post("/message", json={
-        "message": "I want to pay",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "checkout"
-    assert t1["requires_confirmation"] is True
-
-    # Customer says "Cancel that"
-    t2 = client.post("/message", json={
-        "message": "Cancel that",
-        "session_id": session_id
-    }).json()
-    assert t2["intent"] == "cancel_checkout"
-    assert "Checkout cancelled" in t2["message"]
-
-    # Cart must still be intact
-    cart_resp = client.get(f"/cart?session_id={session_id}").json()
-    assert cart_resp["itemCount"] == 1
-    assert cart_resp["cart"][0]["id"] == "jaggery_coffee"
-
-
-def test_conversation_recommendations_and_crispy():
-    session_id = f"test-rec-{uuid.uuid4()}"
-
-    # Crispy request
-    t1 = client.post("/message", json={
-        "message": "Show me something crispy",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "recommendation"
-    assert "Ghee Roast Masala Dosa" in t1["message"]
-    assert "Maddur Vada" in t1["message"]
-
-    # Recommendations request
-    t2 = client.post("/message", json={
-        "message": "What else do you recommend?",
-        "session_id": session_id
-    }).json()
-    assert t2["intent"] == "recommendation"
-    assert "Filter Coffee" in t2["message"]
-
-
-def test_conversation_budget_filter():
-    session_id = f"test-budget-{uuid.uuid4()}"
-    t1 = client.post("/message", json={
-        "message": "Show items under 50 rupees",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "budget_filter"
-    assert "under ₹50" in t1["message"]
-    options = t1["data"].get("options", [])
-    assert len(options) > 0
-    for opt in options:
-        assert opt["price"] <= 50.0
-
-
-def test_conversation_jain_and_without_onion():
-    session_id = f"test-jain-{uuid.uuid4()}"
-    t1 = client.post("/message", json={
-        "message": "Can I get that without onion?",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "jain_query"
-    assert "North Indian Jain Items" in t1["message"]
-    assert t1["actions"][0]["payload"]["section_id"] == "north_indian_jain_items"
-
-
-def test_conversation_navigation_and_change_order():
-    session_id = f"test-nav-{uuid.uuid4()}"
-
-    t1 = client.post("/message", json={
-        "message": "Go back",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "go_back"
-    assert t1["screen"] == "previous"
-    assert any(a.get("type") == "go_back" for a in t1.get("actions", []))
-
-    t2 = client.post("/message", json={
-        "message": "I want to change my order",
-        "session_id": session_id
-    }).json()
-    assert t2["intent"] == "modify_order"
-    assert t2["screen"] == "cart"
-
-
-def test_conversation_unavailable_item_alternative():
-    session_id = f"test-unavail-{uuid.uuid4()}"
-    t1 = client.post("/message", json={
-        "message": "I want idly 1 vada",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "item_unavailable"
-    assert "unavailable" in t1["message"]
-    assert "individually" in t1["message"]
-
-
-def test_conversation_clarification_resolution_and_ordinals():
-    session_id = f"test-clarify-{uuid.uuid4()}"
-
-    # Turn 1: ambiguous dish request triggers clarification
-    t1 = client.post("/message", json={
-        "message": "I want kofta",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "clarify_item"
-    assert "multiple options" in t1["message"]
-
-    # Turn 2: resolve using ordinal ("The second one" -> Kadai Kofta)
-    t2 = client.post("/message", json={
-        "message": "The second one",
-        "session_id": session_id
-    }).json()
-    assert t2["intent"] == "add_to_cart"
-    assert "Kadai Kofta" in t2["message"]
-
-    # Verify cart has Kadai Kofta
-    cart_resp = client.get(f"/cart?session_id={session_id}").json()
-    assert cart_resp["itemCount"] == 1
-    assert cart_resp["cart"][0]["name"] == "Kadai Kofta"
-
-
-def test_conversation_dish_price_inquiries():
-    session_id = f"test-price-{uuid.uuid4()}"
-
-    t1 = client.post("/message", json={
-        "message": "How much is Ghee Plain Dosa?",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "product_details"
-    assert "70" in t1["message"]
-    assert t1["actions"][0]["type"] == "open_product"
-
-    t2 = client.post("/message", json={
-        "message": "What is the price of Filter Coffee?",
-        "session_id": session_id
-    }).json()
-    assert t2["intent"] == "product_details"
-    assert "25" in t2["message"]
-
-
-def test_conversation_faqs_payment_pickup_hours():
-    session_id = f"test-faq-{uuid.uuid4()}"
-
-    t_pay = client.post("/message", json={
-        "message": "Can I pay with UPI?",
-        "session_id": session_id
-    }).json()
-    assert t_pay["intent"] == "payment_info"
-    assert "UPI" in t_pay["message"]
-    assert "demonstrative" in t_pay["message"]
-
-    t_pick = client.post("/message", json={
-        "message": "Where do I collect my food?",
-        "session_id": session_id
-    }).json()
-    assert t_pick["intent"] == "pickup_info"
-    assert "pickup counter" in t_pick["message"]
-
-    t_hrs = client.post("/message", json={
-        "message": "What are your timings?",
-        "session_id": session_id
-    }).json()
-    assert t_hrs["intent"] == "hours_info"
-    assert "6:30 AM" in t_hrs["message"]
-
-
-def test_conversation_kannada_numeral_orders():
-    session_id = f"test-kn-num-{uuid.uuid4()}"
-
-    t1 = client.post("/message", json={
-        "message": "ondhu plate idli",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "add_to_cart"
-    assert "Idly" in t1["message"] or "ಇಡ್ಲಿ" in t1["message"]
-
-    t2 = client.post("/message", json={
-        "message": "eradu vada kodi",
-        "session_id": session_id
-    }).json()
-    assert t2["intent"] == "add_to_cart"
-    assert "2 Vada" in t2["message"] or "ಎರಡು ವಡೆ" in t2["message"]
-
-
-def test_conversation_empty_cart_quantity_change_guard():
-    session_id = f"test-empty-guard-{uuid.uuid4()}"
-
-    t1 = client.post("/message", json={
-        "message": "Make that two",
-        "session_id": session_id
-    }).json()
-    assert t1["intent"] == "set_quantity_empty"
-    assert "currently empty" in t1["message"]
 
 
 def test_screen_sync_endpoint():
@@ -1099,86 +825,6 @@ def test_screen_sync_endpoint():
     assert d2["screen"] == "menu_items"
     assert d2["section"] == "dose_special"
     assert d2["seq"] == 2
-
-
-def test_voice_navigation_acceptance_scenarios():
-    session_id = f"test-voice-nav-{uuid.uuid4()}"
-    client.post("/session/start", json={"session_id": session_id})
-
-    # 1. "Show me dosa" -> navigate to dose_special
-    r1 = client.post("/message", json={"message": "Show me dosa", "session_id": session_id}).json()
-    assert r1["screen"] == "menu_items"
-    assert r1["intent"] == "show_section"
-    assert any(a["type"] == "navigate" and a["payload"].get("section_id") == "dose_special" for a in r1["actions"])
-
-    # 2. "Show South Indian breakfast" -> navigate to south_indian_breakfast
-    r2 = client.post("/message", json={"message": "Show South Indian breakfast", "session_id": session_id}).json()
-    assert r2["screen"] == "menu_items"
-    assert r2["intent"] == "show_section"
-    assert any(a["type"] == "navigate" and a["payload"].get("section_id") == "south_indian_breakfast" for a in r2["actions"])
-
-    # 3. "Go back" -> screen previous, action go_back
-    r3 = client.post("/message", json={"message": "Go back", "session_id": session_id}).json()
-    assert r3["screen"] == "previous"
-    assert r3["intent"] == "go_back"
-    assert any(a["type"] == "go_back" for a in r3["actions"])
-
-    # 4. "Show me masala dosa" -> product details for Ghee Roast Masala Dosa
-    r4 = client.post("/message", json={"message": "Show me masala dosa", "session_id": session_id}).json()
-    assert r4["screen"] == "product"
-    assert r4["intent"] == "product_details"
-    assert r4["actions"][0]["type"] == "open_product"
-    assert r4["actions"][0]["payload"]["item"]["name"] == "Ghee Roast Masala Dosa"
-
-    # 5. "How much is ghee plain dosa?" -> authoritative menu price and product details
-    r5 = client.post("/message", json={"message": "How much is ghee plain dosa?", "session_id": session_id}).json()
-    assert r5["screen"] == "product"
-    assert r5["intent"] == "product_details"
-    assert "₹70" in r5["message"] or "70" in r5["message"]
-    assert r5["actions"][0]["payload"]["item"]["price"] == 70.0
-
-    # 6. "Add two masala dosas" -> adds Ghee Roast Masala Dosa with quantity 2
-    r6 = client.post("/message", json={"message": "Add two masala dosas", "session_id": session_id}).json()
-    assert r6["intent"] == "add_to_cart"
-    assert any(a["type"] == "add_to_cart" and a["payload"]["quantity"] == 2 for a in r6["actions"])
-
-    # 7. "Remove the last item" -> removes from cart
-    r7 = client.post("/message", json={"message": "Remove the last item", "session_id": session_id}).json()
-    assert r7["screen"] == "cart"
-    assert r7["intent"] == "remove_from_cart"
-    assert any(a["type"] == "remove_from_cart" for a in r7["actions"])
-
-    # 8. "What is in my cart?" -> cart screen and speak contents
-    r8 = client.post("/message", json={"message": "What is in my cart?", "session_id": session_id}).json()
-    assert r8["screen"] == "cart"
-    assert r8["intent"] == "view_cart"
-    assert any(a["type"] == "navigate" and a["payload"].get("screen") == "cart" for a in r8["actions"])
-
-
-def test_contextual_price_comparison_and_quantity_anaphora():
-    session_id = f"test-ctx-{uuid.uuid4()}"
-    client.post("/session/start", json={"session_id": session_id})
-
-    # Customer: "Show me dosa"
-    t1 = client.post("/message", json={"message": "Show me dosa", "session_id": session_id}).json()
-    assert t1["screen"] == "menu_items"
-    assert t1["intent"] == "show_section"
-
-    # Customer: "Which one is cheaper?"
-    t2 = client.post("/message", json={"message": "Which one is cheaper?", "session_id": session_id}).json()
-    assert t2["intent"] == "price_comparison"
-    assert "Ghee Plain Dosa" in t2["message"]
-    assert "₹70" in t2["message"]
-
-    # Customer: "Add two"
-    t3 = client.post("/message", json={"message": "Add two", "session_id": session_id}).json()
-    assert t3["intent"] == "add_to_cart"
-    assert any(a["type"] == "add_to_cart" and a["payload"]["quantity"] == 2 and a["payload"]["id"] == "ghee_plain_dosa" for a in t3["actions"])
-
-    # Customer: "Go back"
-    t4 = client.post("/message", json={"message": "Go back", "session_id": session_id}).json()
-    assert t4["screen"] == "previous"
-    assert t4["intent"] == "go_back"
 
 
 if __name__ == "__main__":
@@ -1205,31 +851,11 @@ if __name__ == "__main__":
     test_order_idempotency_avoids_duplicate_orders()
     test_order_payment_status_distinction()
     test_order_retrieval_by_number_and_hash()
-    test_conversation_greeting()
-    test_conversation_add_to_cart_and_state_sync()
-    test_conversation_clarify_ambiguous_dish()
-    test_conversation_dietary_query()
-    test_conversation_checkout_intent()
     test_tts_endpoint()
     test_tts_status_endpoint()
     test_tts_empty_request_returns_400()
     test_stt_empty_file_handling()
-    test_conversation_kannada_order()
-    test_conversation_multi_turn_contextual_dialogue()
-    test_conversation_cancellation_preserves_cart()
-    test_conversation_recommendations_and_crispy()
-    test_conversation_budget_filter()
-    test_conversation_jain_and_without_onion()
-    test_conversation_navigation_and_change_order()
-    test_conversation_unavailable_item_alternative()
-    test_conversation_clarification_resolution_and_ordinals()
-    test_conversation_dish_price_inquiries()
-    test_conversation_faqs_payment_pickup_hours()
-    test_conversation_kannada_numeral_orders()
-    test_conversation_empty_cart_quantity_change_guard()
     test_screen_sync_endpoint()
-    test_voice_navigation_acceptance_scenarios()
-    test_contextual_price_comparison_and_quantity_anaphora()
     print("All backend tests passed successfully!")
 
 

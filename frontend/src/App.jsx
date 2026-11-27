@@ -5,6 +5,7 @@ import Home from "./Pages/Home";
 import Categories from "./Pages/Categories";
 import MenuItems from "./Pages/MenuItems";
 import ProductPage from "./Pages/ProductPage";
+import ClarificationPage from "./Pages/ClarificationPage";
 import CartPage from "./Pages/CartPage";
 import OrderCompletePage from "./Pages/OrderCompletePage";
 
@@ -23,6 +24,7 @@ function App() {
                 <Route path="/Categories" element={<Categories />} />
                 <Route path="/menu-items" element={<MenuItems />} />
                 <Route path="/product" element={<ProductPage />} />
+                <Route path="/clarification" element={<ClarificationPage />} />
                 <Route path="/cart" element={<CartPage />} />
                 <Route path="/order-complete" element={<OrderCompletePage />} />
               </Routes>

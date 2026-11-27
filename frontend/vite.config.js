@@ -18,11 +18,15 @@ export default defineConfig({
         target: backendTarget,
         changeOrigin: true,
       },
-      "/menu": {
+      "^/menu/": {
         target: backendTarget,
         changeOrigin: true,
       },
       "/cart": {
+        target: backendTarget,
+        changeOrigin: true,
+      },
+      "/clarification": {
         target: backendTarget,
         changeOrigin: true,
       },

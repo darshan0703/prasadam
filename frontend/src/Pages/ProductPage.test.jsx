@@ -321,4 +321,37 @@ describe("Prasadam Product Details Page", () => {
     expect(addBtn.hasAttribute("disabled")).toBe(true);
     expect(screen.getByText(/SOLD OUT • UNAVAILABLE/i)).toBeTruthy();
   });
+
+  it("does not duplicate POST /cart/add when kiosk-ui-action carries backendCartSynced", async () => {
+    const fetchSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ cart: [], total: 0, item_count: 0 }),
+    });
+    global.fetch = fetchSpy;
+
+    renderProductPage({
+      initialState: {
+        item: mockItemWithAllFields,
+        origin: "/menu-items?section=dose_special",
+      },
+    });
+
+    fetchSpy.mockClear();
+
+    window.dispatchEvent(
+      new CustomEvent("kiosk-ui-action", {
+        detail: {
+          action: "add_to_cart",
+          value: { id: "ghee_roast_masala_dosa", quantity: 1 },
+          backendCartSynced: true,
+        },
+      })
+    );
+
+    await waitFor(() => {
+      const addCalls = fetchSpy.mock.calls.filter(([url]) => url === "/cart/add");
+      expect(addCalls).toHaveLength(0);
+    });
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
 });

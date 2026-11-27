@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { AlertCircle, RefreshCw, Loader2, Sparkles } from "lucide-react";
 import { useCart } from "../context/CartContext";
 import { useVoiceConversation } from "../context/VoiceConversationProvider";
+import { preloadGreetingAudio } from "../services/voice/voiceService";
 import { startSession } from "../services/api";
 import { syncScreen } from "../services/screenService";
 import heroFoodImage from "../assets/images/prasadam_hero.jpg";
@@ -11,7 +12,13 @@ import "./Home.css";
 export function Home() {
   const navigate = useNavigate();
   const { clearCart } = useCart();
-  const { startVoiceConversation, stopVoiceConversation } = useVoiceConversation();
+  const {
+    playStartupGreeting,
+    flushPendingAudio,
+    syncGreetingToSession,
+    startVoiceConversation,
+    stopVoiceConversation,
+  } = useVoiceConversation();
 
   const [starting, setStarting] = useState(false);
   const [errorMessage, setErrorMessage] = useState(null);
@@ -19,7 +26,14 @@ export function Home() {
 
   useEffect(() => {
     syncScreen("home");
-  }, []);
+    // Preload welcome greeting audio and attempt immediate Kannada startup greeting
+    if (typeof preloadGreetingAudio === "function") {
+      preloadGreetingAudio();
+    }
+    if (typeof playStartupGreeting === "function") {
+      playStartupGreeting();
+    }
+  }, [playStartupGreeting]);
 
   const handleStart = async () => {
     // Prevent repeated activations while startup is in progress
@@ -29,37 +43,45 @@ export function Home() {
     setErrorMessage(null);
 
     try {
-      // Step 1: Immediately cancel any existing voice session and stop active audio playback
-      if (typeof stopVoiceConversation === "function") {
-        stopVoiceConversation();
+      // Unlock audio and play any autoplay-blocked startup greeting synchronously inside this user tap
+      if (typeof flushPendingAudio === "function") {
+        flushPendingAudio();
       }
 
-      // Step 2: Clear client-side cart
+      // Step 1: Clear client-side cart
       clearCart();
 
-      // Step 5: Call backend session start endpoint
+      // Step 2: Initialize isolated backend session first so session_id is known cleanly
       const session = await startSession();
 
-      // Step 6: Verify valid session identifier
+      // Step 3: Verify valid session identifier
       if (!session || !session.session_id) {
         throw new Error("Invalid session response received from kiosk server.");
       }
 
-      // Step 7: Store session identifier in localStorage and sessionStorage
+      // Step 4: Store session identifier in localStorage and sessionStorage
       localStorage.setItem("session_id", session.session_id);
       sessionStorage.setItem("session_id", session.session_id);
 
-      // Step 8: Initialize Voice Conversation & Greeting on touch
+      // Preserve already-played / currently-playing startup greeting across session handoff
+      if (typeof syncGreetingToSession === "function") {
+        syncGreetingToSession(session.session_id);
+      }
+
+      // Step 5: Activate ambient voice session (skips duplicate greeting if already started on Home)
       try {
         startVoiceConversation();
       } catch (voiceErr) {
         console.warn("Could not start ambient voice:", voiceErr);
       }
 
-      // Step 9: Navigate to Categories
+      // Step 6: Navigate to Categories immediately
       navigate("/Categories");
     } catch (err) {
-      // Step 9: If session creation fails, remain on welcome page and allow retry
+      if (typeof stopVoiceConversation === "function") {
+        stopVoiceConversation();
+      }
+      // If session creation fails, remain on welcome page and allow retry
       console.error("Session initialization failed:", err);
       setErrorMessage(
         err.message || "Unable to connect to kiosk server. Please touch to retry."

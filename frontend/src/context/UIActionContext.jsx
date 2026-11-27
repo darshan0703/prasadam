@@ -1,4 +1,5 @@
 import { createContext, useContext, useCallback } from "react";
+import { recordAuxPerfCall } from "../utils/perfTracker";
 
 const UIActionContext = createContext(null);
 
@@ -6,6 +7,7 @@ export function UIActionProvider({ children }) {
   const executeUIAction = useCallback((action, value, extra) => {
     if (typeof window === "undefined") return;
 
+    const t0 = typeof performance !== "undefined" ? performance.now() : 0;
     console.log("EXECUTING KIOSK UI ACTION:", action, value);
 
     window.dispatchEvent(
@@ -18,6 +20,9 @@ export function UIActionProvider({ children }) {
         },
       })
     );
+    if (typeof performance !== "undefined") {
+      recordAuxPerfCall("executeUIAction", performance.now() - t0, { action });
+    }
   }, []);
 
   return (

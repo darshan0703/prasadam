@@ -149,9 +149,12 @@ class CashierResponseGenerator:
                         return False
 
         # 4. Validate explicitly cited dish prices against authoritative menu catalogue
+        # Check longest dish names first and ignore substring overlaps (e.g. 'Paneer Fried Rice' inside 'Schezwan Paneer Fried Rice')
         items_to_check = list(ALL_ITEMS.values())
         if expected_items:
             items_to_check.extend(expected_items)
+        items_to_check.sort(key=lambda it: len(str(it.get("name") or "")), reverse=True)
+        matched_spans: List[tuple[int, int]] = []
 
         for item in items_to_check:
             if "name" not in item or "price" not in item:
@@ -159,9 +162,14 @@ class CashierResponseGenerator:
             name_lower = item["name"].lower()
             if name_lower in spoken_lower:
                 actual_price = int(round(float(item["price"])))
-                pat = re.escape(name_lower) + r"([^0-9.!?]{0,25})(?:(?:₹|rs\.?|inr)\s*(\d+)|(?:costs?|priced?\s+at|price\s+is)\s*(?:₹|rs\.?|inr)?\s*(\d+)|(\d+)\s*(?:rupees|rs\b))"
+                pat = r"(?<![a-z0-9])" + re.escape(name_lower) + r"(?![a-z0-9])([^0-9.!?]{0,25})(?:(?:₹|rs\.?|inr)\s*(\d+)|(?:costs?|priced?\s+at|price\s+is)\s*(?:₹|rs\.?|inr)?\s*(\d+)|(\d+)\s*(?:rupees|rs\b))"
                 m = re.search(pat, spoken_lower)
                 if m:
+                    name_start = m.start()
+                    name_end = name_start + len(name_lower)
+                    if any(s <= name_start and name_end <= e for s, e in matched_spans):
+                        continue
+                    matched_spans.append((name_start, name_end))
                     between_text = m.group(1) or ""
                     if any(marker in between_text for marker in ("total", "cart", "bill", "tray", "subtotal", "ಒಟ್ಟು")):
                         continue

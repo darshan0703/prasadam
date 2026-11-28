@@ -452,6 +452,17 @@ class PrasadamConversationEngine:
                     "cart_items_count": len(effective_cart),
                 })
 
+        perf_rec = get_current_perf_record()
+        history_bytes = len(json.dumps(history_messages or [], ensure_ascii=False).encode("utf-8"))
+        system_prompt_bytes = len((system_prompt or "").encode("utf-8"))
+        live_context_bytes = len((current_user_content or "").encode("utf-8"))
+        if perf_rec:
+            perf_rec.record_turn_meta({
+                "prompt_variant": prompt_variant,
+                "system_prompt_bytes": system_prompt_bytes,
+                "history_bytes": history_bytes,
+                "live_context_bytes": live_context_bytes,
+            })
         messages: List[Dict[str, Any]] = history_messages + [
             {"role": "user", "content": current_user_content}
         ]
@@ -467,6 +478,17 @@ class PrasadamConversationEngine:
             )
             else "generate_content"
         )
+        stable_tool_cache = self._use_stable_tool_schema_cache(primary_provider_cfg, active_adapter)
+        if stable_tool_cache:
+            history_messages = self._build_layer_b_history_messages(
+                memory=memory,
+                variant=prompt_variant,
+                stable_cache=True,
+            )
+            history_bytes = len(json.dumps(history_messages or [], ensure_ascii=False).encode("utf-8"))
+            if perf_rec:
+                perf_rec.record_turn_meta({"history_bytes": history_bytes})
+            messages = history_messages + [{"role": "user", "content": current_user_content}]
         turn_prev_interaction_id: Optional[str] = (
             memory.gemini_interaction_id if active_adapter == "interactions" else None
         )
@@ -481,7 +503,6 @@ class PrasadamConversationEngine:
         total_tool_calls = 0
         fact_correction_attempted = False
         fact_correction_pending = False
-        perf_rec = get_current_perf_record()
 
         for round_idx in range(self.MAX_TOOL_ROUNDS):
             cur_cart_count, cur_cart_total = calculate_cart_totals(exec_ctx.cart)
@@ -496,6 +517,7 @@ class PrasadamConversationEngine:
             is_verbalization_only = (len(selected_tools) == 0 and round_idx >= 1 and not fact_correction_pending)
             fact_correction_pending = False
 
+            call_messages = messages
             llm_call_start_idx = len(perf_rec.llm_calls) if perf_rec else 0
             if active_adapter == "interactions":
                 if self.interactions_adapter is None:
@@ -578,22 +600,48 @@ class PrasadamConversationEngine:
                             "Provide your concise natural response to the customer now without calling any tools."
                         ),
                     }]
+                elif stable_tool_cache and round_idx >= 1 and selected_tools:
+                    allowed_csv = ", ".join(t["name"] for t in selected_tools)
+                    call_messages = messages + [{
+                        "role": "user",
+                        "content": f"[SYSTEM]: Allowed tools for this step: {allowed_csv}. Or reply concisely now.",
+                    }]
+
+                llm_tools = list(TOOL_DECLARATIONS) if stable_tool_cache else selected_tools
+                llm_tool_choice = "auto" if stable_tool_cache else selected_tool_choice
 
                 llm_res = self.model_adapter.generate_with_tools(
                     system_prompt=system_prompt,
                     messages=call_messages,
-                    tools=selected_tools,
+                    tools=llm_tools,
                     temperature=0.1,
                     max_tokens=512,
-                    tool_choice=selected_tool_choice,
+                    tool_choice=llm_tool_choice,
                     retry_transient=True,
                 )
 
             if perf_rec:
                 exposed_names = [t["name"] for t in selected_tools]
+                tool_results_bytes = sum(
+                    len(str(m.get("content") or "").encode("utf-8"))
+                    for m in call_messages
+                    if m.get("role") == "tool"
+                )
                 for call_entry in perf_rec.llm_calls[llm_call_start_idx:]:
                     call_entry["round"] = round_idx + 1
                     call_entry["exposed_tools"] = exposed_names
+                    call_entry["system_prompt_bytes"] = system_prompt_bytes
+                    call_entry["history_bytes"] = history_bytes
+                    call_entry["live_context_bytes"] = live_context_bytes
+                    call_entry["tool_results_bytes"] = tool_results_bytes
+                    p_tok = int(call_entry.get("prompt_tokens") or 0)
+                    ts_bytes = int(call_entry.get("tool_schema_bytes") or 0)
+                    total_part_bytes = max(1, system_prompt_bytes + history_bytes + live_context_bytes + ts_bytes + tool_results_bytes)
+                    if p_tok > 0:
+                        call_entry["system_prompt_tokens_est"] = round(p_tok * (system_prompt_bytes / total_part_bytes))
+                        call_entry["history_tokens_est"] = round(p_tok * (history_bytes / total_part_bytes))
+                        call_entry["tool_schema_tokens_est"] = round(p_tok * (ts_bytes / total_part_bytes))
+                        call_entry["dynamic_context_tokens_est"] = round(p_tok * ((live_context_bytes + tool_results_bytes) / total_part_bytes))
 
             if llm_res.get("fallback_attempted"):
                 fallback_attempted = True
@@ -632,6 +680,7 @@ class PrasadamConversationEngine:
                 )
             tool_calls = llm_res.get("tool_calls") or []
             candidate_text = (llm_res.get("content") or "").strip()
+            allowed_names = {t["name"] for t in selected_tools}
 
             # Enforce capability boundary: never execute tools when this round exposed none
             if tool_calls and not selected_tools:
@@ -648,28 +697,53 @@ class PrasadamConversationEngine:
                     "provider_opaque": llm_res.get("provider_opaque") or {},
                 })
                 for tc in tool_calls:
-                    if total_tool_calls >= self.MAX_CALLS_PER_TURN:
+                    tc_name = tc.get("name", "")
+                    if stable_tool_cache and tc_name not in allowed_names:
+                        logger.warning("Blocked disallowed tool call '%s' (allowed=%s)", tc_name, sorted(allowed_names))
+                        tool_out = {
+                            "success": False,
+                            "error": f"Tool '{tc_name}' is not allowed right now; use {sorted(allowed_names)} or summarize verified state.",
+                        }
+                        exec_ctx.record_external_tool_outcome(tc_name, tc.get("arguments"), tool_out)
+                    elif total_tool_calls >= self.MAX_CALLS_PER_TURN:
                         tool_out = {
                             "success": False,
                             "error": "Per-turn tool call budget reached. Summarize verified results concisely now.",
                         }
-                        exec_ctx.record_external_tool_outcome(tc.get("name", ""), tc.get("arguments"), tool_out)
+                        exec_ctx.record_external_tool_outcome(tc_name, tc.get("arguments"), tool_out)
                     elif tc.get("argument_error"):
                         tool_out = {
                             "success": False,
-                            "error": f"Tool call argument error for {tc.get('name')}: {tc['argument_error']}",
+                            "error": f"Tool call argument error for {tc_name}: {tc['argument_error']}",
                         }
-                        exec_ctx.record_external_tool_outcome(tc.get("name", ""), tc.get("arguments"), tool_out)
+                        exec_ctx.record_external_tool_outcome(tc_name, tc.get("arguments"), tool_out)
                     else:
                         total_tool_calls += 1
-                        tool_out = exec_ctx.execute_tool(tc["name"], tc.get("arguments") or {})
+                        tool_out = exec_ctx.execute_tool(tc_name, tc.get("arguments") or {})
 
+                    llm_tool_out = tool_out
+                    if isinstance(tool_out, dict) and (tool_out.get("browse_selection") or tool_out.get("clarification")) and "items" in tool_out:
+                        llm_tool_out = {k: v for k, v in tool_out.items() if k != "items"}
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc["id"],
-                        "name": tc["name"],
-                        "content": json.dumps(tool_out, ensure_ascii=False),
+                        "name": tc_name,
+                        "content": json.dumps(llm_tool_out, ensure_ascii=False),
                     })
+                fast_reply = self._try_build_fast_post_tool_reply(
+                    exec_ctx=exec_ctx,
+                    memory=memory,
+                    raw_msg=raw_msg,
+                    language_preference=language_preference or "AUTO",
+                    starting_screen=starting_screen,
+                    starting_category=starting_category,
+                    starting_section=starting_section,
+                )
+                if fast_reply:
+                    if perf_rec:
+                        perf_rec.add_note("fast_post_tool_reply")
+                    final_text = fast_reply
+                    break
                 continue
 
             # No tool calls -> validate final text against factual catalog/cart invariants
@@ -697,6 +771,7 @@ class PrasadamConversationEngine:
 
         # If model hit MAX_TOOL_ROUNDS still requesting tools, perform one synthesis pass (no tools)
         if not provider_outage and final_text is None:
+            call_messages = messages
             llm_call_start_idx = len(perf_rec.llm_calls) if perf_rec else 0
             if active_adapter == "interactions":
                 if self.interactions_adapter is None:
@@ -924,9 +999,9 @@ class PrasadamConversationEngine:
                 "1. Call POS tools BEFORE quoting dish prices, availability, menu lists, totals, policies, or orders, and before any cart/navigation/checkout change.\n"
                 "2. Never invent items, prices, availability, order numbers, exact recipes/suppliers, or allergen-free/vegan/dairy-free/gluten-free guarantees; distinguish general culinary knowledge from kitchen safety and advise counter confirmation for allergies. Keep full 'Ghee' dish names; never offer unavailable/non-menu items (Filter Coffee, Coffee / Tea, Idly (1) Vada, Idly (2) & Vada (1), Mysore Pak, burgers, non-veg).\n"
                 "3. Category vs subset vs order:\n"
-                "   - Broad category/section ask: call `browse_or_search_menu(mode='browse', query='')` + `navigate_kiosk(menu_items/subcategories)` using the matching `section_id`/`category_id` from `CATALOGUE DIRECTORY` (prefer active `CURRENTLY DISPLAYED OPTIONS` unless customer switches domain; leave `serving_temperature` unset unless asked for hot vs cold drinks outside section names).\n"
-                "   - Narrowed subset filter ('only Paneer Curries', 'only spicy curries', 'only spicy items', 'Paneer Dosas', 'only tea'): call `browse_or_search_menu(mode='browse')` ONCE passing matching/active `section_id`/`category_id` from `CATALOGUE DIRECTORY` whenever a section or category is named or currently viewed. Do NOT call `navigate_kiosk(menu_items)` or `navigate_kiosk(clarification)` on browse results, and do NOT add to cart.\n"
-                "   - Specific order (EN/KN/Kanglish): call `find_and_order_items` directly in ONE call. Never open clarification for a single unambiguous dish.\n"
+                "   - Broad category/section ask: call `browse_or_search_menu(mode='browse', query='')` + `navigate_kiosk(menu_items/subcategories)` using the matching `section_id`/`category_id` from `CATALOGUE DIRECTORY` (prefer active `CURRENTLY DISPLAYED OPTIONS` unless customer names another category/domain; leave `serving_temperature` unset unless asked for hot vs cold drinks).\n"
+                "   - Narrowed subset filter ('only Paneer Curries', 'only spicy curries', 'only spicy items', 'Paneer Dosas', 'only tea'): call `browse_or_search_menu(mode='browse')` ONCE using the `section_id`/`category_id` matching the requested food domain in `CATALOGUE DIRECTORY` (only use active `section_id` when the customer hasn't named a different food category). Do NOT call `navigate_kiosk` on browse results and do NOT add to cart.\n"
+                "   - Specific order or quantity+dish phrase (English, Kannada script, or mixed speech, even without a verb or while viewing another category/browse screen): ALWAYS call `find_and_order_items` directly in ONE call (never call `browse_or_search_menu` or `get_item_details`).\n"
                 "   - Active `pending_clarification`: `browse_or_search_menu(mode='browse')` for alternatives, `resolve_clarification(select|cancel)` to complete/cancel, or `navigate_kiosk` only if switching screens.\n"
                 "4. Cart & checkout: use `modify_cart` for add/remove/qty/`op='replace'` (browse first if replacement ID isn't visible). Call `request_clear_cart` + get confirmation before `confirm_clear_cart`. Call `initiate_checkout` and ask customer to tap payment on screen (never claim payment completed).\n"
                 "5. Language & truth: reply in English for English (incl. 'dose special'); reply in clean Kannada Unicode (ಕನ್ನಡ, never Romanized Kannada) for Kannada/Kanglish unless `LANGUAGE PREFERENCE` overrides. Trust ONLY `LIVE KIOSK CONTEXT` + POS tool results as current truth.\n\n"
@@ -971,13 +1046,28 @@ class PrasadamConversationEngine:
         )
 
     @staticmethod
+    def _use_stable_tool_schema_cache(provider_name: str, active_adapter: str) -> bool:
+        """Keeps canonical tool declarations constant across rounds for local KV-cached runtimes."""
+        if active_adapter != "generate_content" or provider_name not in ("lm_studio", "llama_server"):
+            return False
+        raw = os.getenv("PRASADAM_STABLE_TOOL_SCHEMA_CACHE", "true").strip().lower()
+        return raw not in {"0", "false", "no", "off", "disabled"}
+
+    @staticmethod
     def _build_layer_b_history_messages(
         *,
         memory: SessionConversationMemory,
         variant: str = "A",
+        stable_cache: bool = False,
     ) -> List[Dict[str, Any]]:
         """Builds Layer B — chronological user/assistant conversation history for `contents[]`."""
-        max_hist = 6 if variant == "A" else 4
+        if stable_cache:
+            try:
+                max_hist = max(4, int(os.getenv("PRASADAM_MAX_HISTORY_TURNS", "12") or 12))
+            except ValueError:
+                max_hist = 12
+        else:
+            max_hist = 6 if variant == "A" else 4
         return memory.build_history_messages(max_turns=max_hist)
 
     @staticmethod
@@ -1137,6 +1227,132 @@ class PrasadamConversationEngine:
         if has_kannada_script(final_text) or has_kannada_script(raw_msg):
             return "kn"
         return "en"
+
+    def _try_build_fast_post_tool_reply(
+        self,
+        *,
+        exec_ctx: TurnExecutionContext,
+        memory: SessionConversationMemory,
+        raw_msg: str,
+        language_preference: str,
+        starting_screen: Optional[str],
+        starting_category: Optional[str],
+        starting_section: Optional[str],
+    ) -> Optional[str]:
+        """
+        Deterministically formats a concise, verified cashier reply after Round 1+
+        when PRASADAM_FAST_POST_TOOL_REPLY=true and backend tools already produced
+        complete authoritative state without partial failures or knowledge queries.
+        """
+        raw_flag = os.getenv("PRASADAM_FAST_POST_TOOL_REPLY", "false").strip().lower()
+        if raw_flag not in {"1", "true", "yes", "on"}:
+            return None
+        if not exec_ctx.round_tool_outcomes:
+            return None
+        last_round = exec_ctx.round_tool_outcomes[-1]
+        if not last_round or any(not t.get("ok") for t in last_round):
+            return None
+
+        called_names = {t.get("name") for t in exec_ctx.tool_trace}
+        if called_names & {"get_item_details", "get_restaurant_policy_or_order", "get_cart_and_compare"}:
+            return None
+
+        # Never skip Round 2 if partial/ambiguous/unavailable rejections happened alongside an order/cart op
+        for t in last_round:
+            s = str(t.get("summary") or "")
+            for marker in ("ambig=", "unavail=", "not_found=", "rejected="):
+                if marker in s and f"{marker}0" not in s and exec_ctx.last_intent != "clarify_item":
+                    return None
+            if "not_found" in s and t.get("name") == "browse_or_search_menu":
+                return None
+
+        prefer_kn = self._prefer_kannada_fallback(raw_msg, language_preference)
+        cnt, tot = calculate_cart_totals(exec_ctx.cart)
+
+        def _fmt_price(v: Any) -> str:
+            fv = float(v or 0.0)
+            return f"₹{int(round(fv))}" if fv.is_integer() else f"₹{fv:.2f}"
+
+        cand: Optional[str] = None
+        clar_payload = exec_ctx.response_data_extras.get("clarification")
+        clar_opts = (clar_payload.get("options") if isinstance(clar_payload, dict) else None) or []
+
+        if exec_ctx.last_intent == "clarify_item" and clar_opts:
+            sample = ", ".join(f"{o['name']} ({_fmt_price(o.get('price'))})" for o in clar_opts[:3] if o.get("name"))
+            q = str(clar_payload.get("question") or "").strip()
+            if prefer_kn:
+                cand = f"{q or 'ಯಾವ ಆಯ್ಕೆ ಬೇಕು?'} ನಮ್ಮಲ್ಲಿ {sample} ಲಭ್ಯವಿದೆ — ದಯವಿಟ್ಟು ನಿಮ್ಮ ಆಯ್ಕೆ ತಿಳಿಸಿ."
+            else:
+                cand = f"{q or 'Which option would you like?'} We have {sample} — which one should I add?"
+
+        elif exec_ctx.last_intent == "checkout" and exec_ctx.target_screen == "cart" and cnt > 0:
+            if prefer_kn:
+                cand = f"ನಿಮ್ಮ ಕಾರ್ಟ್‌ನಲ್ಲಿ {cnt} ಐಟಂಗಳು ಇವೆ, ಒಟ್ಟು {_fmt_price(tot)}. ಮುಂದುವರಿಯಲು ಪರದೆಯ ಮೇಲೆ ಪಾವತಿ ಬಟನ್ ಟ್ಯಾಪ್ ಮಾಡಿ."
+            else:
+                cand = f"Your cart has {cnt} item(s) totaling {_fmt_price(tot)}. Please tap payment on the screen to complete your order."
+
+        elif exec_ctx.cart_mutated_in_turn and not memory.get_clarification_state():
+            added_parts = []
+            for act in exec_ctx.ui_actions:
+                atype = act.get("type")
+                pl = act.get("payload") or {}
+                if atype in ("add_to_cart", "set_quantity") and pl.get("name"):
+                    qty = pl.get("quantity")
+                    name = pl["name"]
+                    if atype == "add_to_cart" and qty:
+                        added_parts.append(f"{qty}x {name} ({_fmt_price(pl.get('price'))})")
+                    elif atype == "set_quantity" and qty is not None:
+                        added_parts.append(f"{name} x{qty}")
+            if added_parts:
+                items_txt = ", ".join(added_parts[:3])
+                if prefer_kn:
+                    cand = f"{items_txt} ನಿಮ್ಮ ಆರ್ಡರ್‌ಗೆ ಸೇರಿಸಲಾಗಿದೆ. ಒಟ್ಟು ಮೊತ್ತ {_fmt_price(tot)} ({cnt} ಐಟಂ). ಇನ್ನೇನಾದರೂ ಬೇಕೇ?"
+                else:
+                    cand = f"Added {items_txt} to your order — cart total is {_fmt_price(tot)} ({cnt} item(s)). Anything else?"
+            else:
+                if prefer_kn:
+                    cand = f"ನಿಮ್ಮ ಕಾರ್ಟ್ ನವೀಕರಿಸಲಾಗಿದೆ ({cnt} ಐಟಂ, ಒಟ್ಟು {_fmt_price(tot)}). ಇನ್ನೇನಾದರೂ ಬೇಕೇ?"
+                else:
+                    cand = f"Updated your cart ({cnt} item(s), total {_fmt_price(tot)}). Would you like anything else?"
+
+        elif "browse_or_search_menu" in called_names or exec_ctx.last_intent in {
+            "show_section", "show_categories", "menu_query", "view_cart", "show_home", "show_product", "navigate"
+        }:
+            # Never skip Round 2 if browse_or_search_menu was called with mode='order'
+            # and resolved an unambiguous or ambiguous item awaiting modify_cart / clarify nav.
+            for t in last_round:
+                if t.get("name") == "browse_or_search_menu":
+                    b_mode = (t.get("args") or {}).get("mode", "order")
+                    r_status = (t.get("result") or {}).get("resolution_status")
+                    if b_mode == "order" and r_status in {"unambiguous", "ambiguous", "pack_ambiguity"}:
+                        return None
+            browse_fast = os.getenv("PRASADAM_FAST_BROWSE_REPLY", "true").strip().lower() in {"1", "true", "yes", "on"}
+            if not browse_fast:
+                return None
+            exec_ctx.maybe_apply_browse_fallback_navigation(
+                starting_screen=starting_screen,
+                starting_category=starting_category,
+                starting_section=starting_section,
+            )
+            opts = clar_opts or list(exec_ctx.last_browse_options or [])
+            if opts:
+                top = ", ".join(f"{o['name']} ({_fmt_price(o.get('price'))})" for o in opts[:4] if o.get("name"))
+                more = f" and {len(opts) - 4} more" if len(opts) > 4 else ""
+                if prefer_kn:
+                    cand = f"ಇಲ್ಲಿ ಲಭ್ಯವಿರುವ ಆಯ್ಕೆಗಳು: {top}. ಯಾವುದನ್ನು ಆರ್ಡರ್ ಮಾಡಲು ಬಯಸುತ್ತೀರಿ?"
+                else:
+                    cand = f"Here are our available options: {top}{more}. Which one would you like?"
+            elif exec_ctx.target_screen == "cart":
+                cand = (
+                    f"ನಿಮ್ಮ ಕಾರ್ಟ್‌ನಲ್ಲಿ {cnt} ಐಟಂಗಳು ಇವೆ, ಒಟ್ಟು {_fmt_price(tot)}."
+                    if prefer_kn
+                    else f"Here is your cart with {cnt} item(s), total {_fmt_price(tot)}."
+                )
+
+        if not cand:
+            return None
+        ok_facts, _ = self._verify_response_facts(cand, exec_ctx)
+        return cand if ok_facts else None
 
     @staticmethod
     def _format_verified_outcome_summary(exec_ctx: TurnExecutionContext, *, prefer_kn: bool) -> str:

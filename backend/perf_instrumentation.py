@@ -18,6 +18,9 @@ import json
 import uuid
 import time
 import logging
+import resource
+import subprocess
+import sys
 import threading
 import contextvars
 from collections import OrderedDict
@@ -54,6 +57,48 @@ def sanitize_interaction_id(raw_id: Optional[str]) -> str:
         return generate_interaction_id()
     safe = "".join(ch for ch in candidate if ch.isalnum() or ch in "-_")
     return safe or generate_interaction_id()
+
+
+def _sample_memory_mb() -> Dict[str, Optional[float]]:
+    """Samples backend RSS (in MB) cleanly, plus optional local inference engine RSS."""
+    out: Dict[str, Optional[float]] = {}
+    try:
+        maxrss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        # macOS reports ru_maxrss in bytes; Linux reports KiB.
+        out["backend_rss_mb"] = round(maxrss / (1024.0 * 1024.0) if sys.platform == "darwin" else maxrss / 1024.0, 2)
+    except Exception:
+        out["backend_rss_mb"] = None
+
+    raw_mem = os.getenv("PRASADAM_PERF_MEMORY", "false").strip().lower()
+    if raw_mem in {"1", "true", "yes", "on"}:
+        try:
+            ps_out = subprocess.check_output(
+                ["ps", "-axo", "rss=,comm="],
+                text=True,
+                timeout=1.5,
+            )
+            llama_kb = 0.0
+            lmstudio_kb = 0.0
+            for line in ps_out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) != 2:
+                    continue
+                try:
+                    kb = float(parts[0])
+                except ValueError:
+                    continue
+                comm = parts[1].lower()
+                if "llama-server" in comm:
+                    llama_kb += kb
+                elif "lm studio" in comm or "llm_engine" in comm:
+                    lmstudio_kb += kb
+            if llama_kb > 0:
+                out["llama_server_rss_mb"] = round(llama_kb / 1024.0, 1)
+            if lmstudio_kb > 0:
+                out["lm_studio_rss_mb"] = round(lmstudio_kb / 1024.0, 1)
+        except Exception:
+            pass
+    return out
 
 
 def _now_iso() -> str:
@@ -352,8 +397,38 @@ class InteractionPerfRecord:
             output_tokens = sum(int(c.get("output_tokens") or 0) for c in self.llm_calls)
             reasoning_tokens = sum(int(c.get("reasoning_tokens") or 0) for c in self.llm_calls)
             total_tokens = sum(int(c.get("total_tokens") or 0) for c in self.llm_calls)
+            llm_prep_ms = round(sum(float(c.get("prep_ms") or 0.0) for c in self.llm_calls), 3)
+            ttft_vals = [float(c["ttft_ms"]) for c in self.llm_calls if c.get("ttft_ms") is not None]
+            prefill_vals = [float(c["prefill_ms"]) for c in self.llm_calls if c.get("prefill_ms") is not None]
+            decode_vals = [float(c["decode_ms"]) for c in self.llm_calls if c.get("decode_ms") is not None]
+            prompt_tps_vals = [float(c["prompt_tok_per_s"]) for c in self.llm_calls if c.get("prompt_tok_per_s") is not None]
+            gen_tps_vals = [float(c["gen_tok_per_s"]) for c in self.llm_calls if c.get("gen_tok_per_s") is not None]
+            first_ttft_ms = round(ttft_vals[0], 3) if ttft_vals else None
+            total_prefill_ms = round(sum(prefill_vals), 3) if prefill_vals else None
+            total_decode_ms = round(sum(decode_vals), 3) if decode_vals else None
+            uncached_prompt_tokens = max(0, prompt_tokens - cached_tokens)
+            avg_prompt_tps = (
+                round(sum(prompt_tps_vals) / len(prompt_tps_vals), 2)
+                if prompt_tps_vals
+                else (
+                    round(uncached_prompt_tokens / (total_prefill_ms / 1000.0), 2)
+                    if total_prefill_ms and total_prefill_ms > 0 and uncached_prompt_tokens > 0
+                    else None
+                )
+            )
+            avg_gen_tps = (
+                round(sum(gen_tps_vals) / len(gen_tps_vals), 2)
+                if gen_tps_vals
+                else (
+                    round(output_tokens / (total_decode_ms / 1000.0), 2)
+                    if total_decode_ms and total_decode_ms > 0 and output_tokens > 0
+                    else None
+                )
+            )
+            request_prep_ms = round(validation_ms + context_load_ms + llm_prep_ms, 3)
             llm_rounds, tool_calling_rounds = self._compute_round_counts()
             provider_provenance = self._build_provider_provenance()
+            memory_mb = _sample_memory_mb()
 
             return {
                 "interaction_id": self.interaction_id,
@@ -363,7 +438,11 @@ class InteractionPerfRecord:
                 "stages_ms": {
                     "request_validation": validation_ms,
                     "context_load": context_load_ms,
+                    "request_prep": request_prep_ms,
                     "llm_processing": llm_total_ms,
+                    "llm_prefill": total_prefill_ms,
+                    "llm_decode": total_decode_ms,
+                    "ttft_first_call": first_ttft_ms,
                     "tool_execution": tool_total_ms,
                     "database_operations": db_total_ms,
                     "product_matching": match_total_ms,
@@ -386,10 +465,17 @@ class InteractionPerfRecord:
                 "token_usage": {
                     "prompt_tokens": prompt_tokens,
                     "cached_tokens": cached_tokens,
+                    "uncached_prompt_tokens": uncached_prompt_tokens,
                     "output_tokens": output_tokens,
                     "reasoning_tokens": reasoning_tokens,
                     "total_tokens": total_tokens,
                 },
+                "throughput": {
+                    "prompt_tok_per_s": avg_prompt_tps,
+                    "gen_tok_per_s": avg_gen_tps,
+                    "cache_hit_ratio": round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0,
+                },
+                "memory_mb": memory_mb,
                 "tool_calls": list(self.tool_calls),
                 "tool_call_count": len(self.tool_calls),
                 "db_queries": list(self.db_queries),
@@ -593,7 +679,12 @@ def _compact_llm_call_entry(c: Dict[str, Any]) -> Dict[str, Any]:
         "provider": c.get("provider"),
         "model": c.get("model"),
         "duration_ms": c.get("duration_ms"),
+        "prep_ms": c.get("prep_ms"),
         "http_ms": c.get("http_ms"),
+        "prefill_ms": c.get("prefill_ms"),
+        "decode_ms": c.get("decode_ms"),
+        "prompt_tok_per_s": c.get("prompt_tok_per_s"),
+        "gen_tok_per_s": c.get("gen_tok_per_s"),
         "prompt_tokens": c.get("prompt_tokens"),
         "cached_tokens": c.get("cached_tokens", 0),
         "output_tokens": c.get("output_tokens"),
@@ -610,6 +701,8 @@ def _compact_llm_call_entry(c: Dict[str, Any]) -> Dict[str, Any]:
     }
     if c.get("ttft_ms") is not None:
         item["ttft_ms"] = c.get("ttft_ms")
+    if c.get("exposed_tools") is not None:
+        item["exposed_tools"] = c.get("exposed_tools")
     return item
 
 

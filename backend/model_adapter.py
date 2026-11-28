@@ -36,9 +36,11 @@ class ModelAdapter:
     DEFAULT_LM_STUDIO_BASE_URL = "http://127.0.0.1:1234/v1"
     DEFAULT_LM_STUDIO_MODEL = "qwen3.5-4b"
     DEFAULT_LM_STUDIO_TIMEOUT = 30.0
+    DEFAULT_LLAMA_SERVER_BASE_URL = "http://127.0.0.1:11234/v1"
+    DEFAULT_LLAMA_SERVER_MODEL = "qwen3.5-4b"
     DEFAULT_LLM_PROVIDER = "lm_studio"
     DEFAULT_FALLBACK_PROVIDER = "gemini"
-    SUPPORTED_PROVIDERS = ("lm_studio", "gemini", "groq")
+    SUPPORTED_PROVIDERS = ("lm_studio", "llama_server", "gemini", "groq")
     GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 
     def __init__(self):
@@ -53,6 +55,12 @@ class ModelAdapter:
             os.getenv("LM_STUDIO_MODEL") or self.DEFAULT_LM_STUDIO_MODEL
         ).strip()
         self.lm_studio_api_key = (os.getenv("LM_STUDIO_API_KEY") or "").strip()
+        self.llama_server_base_url = (
+            os.getenv("LLAMA_SERVER_BASE_URL") or self.DEFAULT_LLAMA_SERVER_BASE_URL
+        ).strip().rstrip("/")
+        self.llama_server_model = (
+            os.getenv("LLAMA_SERVER_MODEL") or self.DEFAULT_LLAMA_SERVER_MODEL
+        ).strip()
 
         self.llm_provider = self._normalize_provider(
             os.getenv("LLM_PROVIDER"), self.DEFAULT_LLM_PROVIDER
@@ -67,6 +75,7 @@ class ModelAdapter:
         self._gemini_rate_limited_until = 0.0
         self._groq_failed_until = 0.0
         self._lm_studio_failed_until = 0.0
+        self._llama_server_failed_until = 0.0
         self.last_provider_used: Optional[str] = None
         self.last_error: Optional[str] = None
 
@@ -133,6 +142,19 @@ class ModelAdapter:
     def _get_lm_studio_api_key(self) -> str:
         return (os.getenv("LM_STUDIO_API_KEY") or self.lm_studio_api_key or "").strip()
 
+    def _get_llama_server_base_url(self) -> str:
+        raw = os.getenv("LLAMA_SERVER_BASE_URL") or getattr(self, "llama_server_base_url", self.DEFAULT_LLAMA_SERVER_BASE_URL)
+        return raw.strip().rstrip("/")
+
+    def _get_llama_server_model(self) -> str:
+        return (os.getenv("LLAMA_SERVER_MODEL") or getattr(self, "llama_server_model", self.DEFAULT_LLAMA_SERVER_MODEL)).strip()
+
+    def _should_stream_openai_compat(self) -> bool:
+        raw = os.getenv("LM_STUDIO_STREAM")
+        if raw is None or not raw.strip():
+            return True
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+
     def _get_lm_studio_reasoning_effort(self) -> Optional[str]:
         raw = os.getenv("LM_STUDIO_REASONING_EFFORT")
         val = "none" if raw is None else raw.strip().lower()
@@ -184,6 +206,8 @@ class ModelAdapter:
     def _is_provider_configured(self, provider: str) -> bool:
         if provider == "lm_studio":
             return bool(self._get_lm_studio_base_url() and self._get_lm_studio_model())
+        if provider == "llama_server":
+            return bool(self._get_llama_server_base_url() and self._get_llama_server_model())
         if provider == "gemini":
             return self._has_valid_key(self._get_gemini_key())
         if provider == "groq":
@@ -194,6 +218,8 @@ class ModelAdapter:
         ts = time.time() if now is None else now
         if provider == "lm_studio":
             return ts < self._lm_studio_failed_until
+        if provider == "llama_server":
+            return ts < self._llama_server_failed_until
         if provider == "gemini":
             return ts < self._gemini_rate_limited_until
         if provider == "groq":
@@ -372,38 +398,47 @@ class ModelAdapter:
         attempt: int = 0,
         attempts: int = 1,
         payload: Optional[Dict[str, Any]] = None,
+        provider_name: str = "lm_studio",
     ) -> Tuple[bool, str]:
-        """Normalizes LM Studio local/HTTP errors with short recovery backoff (10-15s).
+        """Normalizes LM Studio / llama-server local HTTP errors with short recovery backoff (10-15s).
         Returns (should_retry, sanitized_error)."""
-        # HTTPError is a subclass of URLError, so handle HTTP responses first.
+        label = "llama-server" if provider_name == "llama_server" else "LM Studio"
+
+        def _set_backoff(secs: float) -> None:
+            until = time.time() + secs
+            if provider_name == "llama_server":
+                self._llama_server_failed_until = until
+            else:
+                self._lm_studio_failed_until = until
+
         if isinstance(exc, urllib.error.HTTPError):
             detail = self._extract_http_error_detail(exc)
-            err_str = self._sanitize_error(f"LM Studio HTTP {exc.code}: {detail}")
+            err_str = self._sanitize_error(f"{label} HTTP {exc.code}: {detail}")
             self.last_error = err_str
             if exc.code == 400:
                 if payload is not None and "response_format" in payload and attempt + 1 < attempts:
-                    logger.warning("LM Studio rejected response_format (HTTP 400); retrying without response_format.")
+                    logger.warning("%s rejected response_format (HTTP 400); retrying without response_format.", label)
                     payload.pop("response_format", None)
                     return True, err_str
-                logger.warning("LM Studio request error (HTTP 400): %s", err_str)
+                logger.warning("%s request error (HTTP 400): %s", label, err_str)
                 return False, err_str
             if exc.code in (401, 403):
-                self._lm_studio_failed_until = time.time() + 15.0
-                logger.warning("LM Studio auth error (%s). Backing off for 15s.", exc.code)
+                _set_backoff(15.0)
+                logger.warning("%s auth error (%s). Backing off for 15s.", label, exc.code)
                 return False, err_str
             if exc.code == 404:
-                self._lm_studio_failed_until = time.time() + 12.0
-                logger.warning("LM Studio model '%s' not loaded or endpoint missing (404). Backing off for 12s.", model)
+                _set_backoff(12.0)
+                logger.warning("%s model '%s' not loaded or endpoint missing (404). Backing off for 12s.", label, model)
                 return False, err_str
             if exc.code == 429 or exc.code >= 500:
                 if attempt + 1 < attempts:
-                    logger.warning("LM Studio HTTP %s transient error; retrying once.", exc.code)
+                    logger.warning("%s HTTP %s transient error; retrying once.", label, exc.code)
                     time.sleep(0.15)
                     return True, err_str
-                self._lm_studio_failed_until = time.time() + 12.0
-                logger.warning("LM Studio HTTP %s error. Backing off for 12s.", exc.code)
+                _set_backoff(12.0)
+                logger.warning("%s HTTP %s error. Backing off for 12s.", label, exc.code)
                 return False, err_str
-            logger.warning("LM Studio API HTTP error: %s", err_str)
+            logger.warning("%s API HTTP error: %s", label, err_str)
             return False, err_str
 
         if isinstance(exc, urllib.error.URLError):
@@ -411,9 +446,9 @@ class ModelAdapter:
             reason_str = self._sanitize_error(reason)
             reason_lower = reason_str.lower()
             if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in reason_lower:
-                err_str = "LM Studio request timed out"
+                err_str = f"{label} request timed out"
                 self.last_error = err_str
-                self._lm_studio_failed_until = time.time() + 15.0
+                _set_backoff(15.0)
                 logger.warning("%s. Backing off for 15s.", err_str)
                 return False, err_str
             if (
@@ -421,9 +456,9 @@ class ModelAdapter:
                 or "connection refused" in reason_lower
                 or getattr(reason, "errno", None) in (61, 111)
             ):
-                err_str = "LM Studio connection refused"
+                err_str = f"{label} connection refused"
                 self.last_error = err_str
-                self._lm_studio_failed_until = time.time() + 12.0
+                _set_backoff(12.0)
                 logger.warning("%s. Backing off for 12s.", err_str)
                 return False, err_str
             if (
@@ -431,17 +466,17 @@ class ModelAdapter:
                 or "connection reset" in reason_lower
                 or "remotedisconnected" in reason_lower
             ):
-                err_str = f"LM Studio connection reset: {reason_str}" if reason_str else "LM Studio connection reset"
+                err_str = f"{label} connection reset: {reason_str}" if reason_str else f"{label} connection reset"
                 self.last_error = err_str
                 if attempt + 1 < attempts:
-                    logger.warning("LM Studio connection reset; retrying once.")
+                    logger.warning("%s connection reset; retrying once.", label)
                     return True, err_str
-                self._lm_studio_failed_until = time.time() + 10.0
+                _set_backoff(10.0)
                 logger.warning("%s. Backing off for 10s.", err_str)
                 return False, err_str
-            err_str = f"LM Studio connection error: {reason_str}" if reason_str else "LM Studio connection error"
+            err_str = f"{label} connection error: {reason_str}" if reason_str else f"{label} connection error"
             self.last_error = err_str
-            self._lm_studio_failed_until = time.time() + 12.0
+            _set_backoff(12.0)
             logger.warning("%s. Backing off for 12s.", err_str)
             return False, err_str
 
@@ -703,6 +738,12 @@ class ModelAdapter:
             eff_timeout = self._resolve_lm_studio_timeout(timeout)
             return url, headers, model, eff_timeout
 
+        if provider_name == "llama_server":
+            url = f"{self._get_llama_server_base_url()}/chat/completions"
+            model = self._get_llama_server_model()
+            eff_timeout = self._resolve_lm_studio_timeout(timeout)
+            return url, headers, model, eff_timeout
+
         if provider_name == "groq":
             url = self.GROQ_CHAT_COMPLETIONS_URL
             api_key = self._get_groq_key()
@@ -767,8 +808,9 @@ class ModelAdapter:
         tool_choice: str,
         retry_transient: bool,
     ) -> Dict[str, Any]:
-        if provider_name == "lm_studio":
-            return self._generate_lm_studio_with_tools(
+        if provider_name in ("lm_studio", "llama_server"):
+            return self._generate_openai_compat_with_tools(
+                provider_name=provider_name,
                 system_prompt=system_prompt,
                 messages=messages,
                 tools=tools,
@@ -1186,6 +1228,143 @@ class ModelAdapter:
             "error": last_err or "Gemini tool request failed",
         }
 
+    @staticmethod
+    def _consume_openai_sse_stream(
+        resp: Any,
+        t_call0: float,
+    ) -> Tuple[Dict[str, Any], Optional[float], int]:
+        """Consumes either an OpenAI SSE stream or a raw JSON response body safely."""
+        headers_obj = getattr(resp, "headers", None)
+        content_type = ""
+        if headers_obj is not None:
+            try:
+                content_type = str(headers_obj.get("Content-Type") or headers_obj.get("content-type") or "").lower()
+            except Exception:
+                content_type = ""
+
+        # If unit test mock or non-streaming JSON endpoint, read single JSON payload cleanly
+        if "text/event-stream" not in content_type and not hasattr(resp, "readline"):
+            raw_bytes = resp.read()
+            return json.loads(raw_bytes.decode("utf-8")), None, len(raw_bytes)
+
+        if "text/event-stream" not in content_type:
+            raw_bytes = resp.read()
+            raw_text = raw_bytes.decode("utf-8", errors="replace").lstrip()
+            if not raw_text.startswith("data:"):
+                return json.loads(raw_text), None, len(raw_bytes)
+            lines_iter = raw_text.splitlines()
+        else:
+            lines_iter = None
+
+        content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tool_calls_acc: Dict[int, Dict[str, Any]] = {}
+        finish_reason = ""
+        model_name = None
+        usage: Dict[str, Any] = {}
+        timings: Optional[Dict[str, Any]] = None
+        stats: Optional[Dict[str, Any]] = None
+        ttft_ms: Optional[float] = None
+        total_bytes = 0
+
+        def _handle_sse_line(raw_line: Any) -> bool:
+            nonlocal finish_reason, model_name, usage, timings, stats, ttft_ms, total_bytes
+            if isinstance(raw_line, (bytes, bytearray)):
+                total_bytes += len(raw_line)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+            else:
+                line = str(raw_line).strip()
+                total_bytes += len(line.encode("utf-8"))
+            if not line or not line.startswith("data:"):
+                return False
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                return True
+            ev = json.loads(data_str)
+            if ev.get("model") and not model_name:
+                model_name = ev.get("model")
+            if isinstance(ev.get("usage"), dict) and ev["usage"]:
+                usage = ev["usage"]
+            if isinstance(ev.get("timings"), dict):
+                timings = ev["timings"]
+            if isinstance(ev.get("stats"), dict):
+                stats = ev["stats"]
+            choices = ev.get("choices") or []
+            if choices:
+                ch0 = choices[0] or {}
+                if ch0.get("finish_reason"):
+                    finish_reason = str(ch0["finish_reason"])
+                delta = ch0.get("delta")
+                if isinstance(delta, dict):
+                    d_txt = delta.get("content")
+                    d_rc = delta.get("reasoning_content") or delta.get("reasoning")
+                    d_tc = delta.get("tool_calls")
+                    if ttft_ms is None and (d_txt or d_rc or d_tc):
+                        ttft_ms = (time.perf_counter() - t_call0) * 1000.0
+                    if d_txt:
+                        content_parts.append(str(d_txt))
+                    if d_rc:
+                        reasoning_parts.append(str(d_rc))
+                    if isinstance(d_tc, list):
+                        for tc_delta in d_tc:
+                            if not isinstance(tc_delta, dict):
+                                continue
+                            idx = int(tc_delta.get("index") or 0)
+                            slot = tool_calls_acc.setdefault(
+                                idx,
+                                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tc_delta.get("id"):
+                                slot["id"] = str(tc_delta["id"])
+                            if tc_delta.get("type"):
+                                slot["type"] = str(tc_delta["type"])
+                            fn = tc_delta.get("function") or {}
+                            if fn.get("name"):
+                                slot["function"]["name"] += str(fn["name"])
+                            if fn.get("arguments") is not None:
+                                slot["function"]["arguments"] += str(fn["arguments"])
+                elif isinstance(ch0.get("message"), dict):
+                    msg_obj = ch0["message"]
+                    if msg_obj.get("content"):
+                        content_parts.append(str(msg_obj["content"]))
+                    if msg_obj.get("tool_calls"):
+                        for idx, tc_full in enumerate(msg_obj["tool_calls"]):
+                            tool_calls_acc[idx] = tc_full
+            return False
+
+        if lines_iter is not None:
+            for ln in lines_iter:
+                if _handle_sse_line(ln):
+                    break
+        else:
+            while True:
+                raw_ln = resp.readline()
+                if not raw_ln:
+                    break
+                if _handle_sse_line(raw_ln):
+                    break
+
+        ordered_tools = [tool_calls_acc[i] for i in sorted(tool_calls_acc.keys())]
+        assembled_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(content_parts) if content_parts else None,
+        }
+        if reasoning_parts:
+            assembled_msg["reasoning_content"] = "".join(reasoning_parts)
+        if ordered_tools:
+            assembled_msg["tool_calls"] = ordered_tools
+
+        out_obj: Dict[str, Any] = {
+            "model": model_name,
+            "choices": [{"finish_reason": finish_reason, "message": assembled_msg}],
+            "usage": usage,
+        }
+        if timings is not None:
+            out_obj["timings"] = timings
+        if stats is not None:
+            out_obj["stats"] = stats
+        return out_obj, ttft_ms, total_bytes
+
     def _generate_openai_compat_with_tools(
         self,
         *,
@@ -1207,8 +1386,12 @@ class ModelAdapter:
         openai_messages = self._build_openai_messages(system_prompt, messages)
         eff_max_tokens = (
             self._resolve_lm_studio_max_tokens(max_tokens)
-            if provider_name == "lm_studio"
+            if provider_name in ("lm_studio", "llama_server")
             else max_tokens
+        )
+        use_stream = (
+            provider_name in ("lm_studio", "llama_server")
+            and self._should_stream_openai_compat()
         )
         payload: Dict[str, Any] = {
             "model": model,
@@ -1216,7 +1399,12 @@ class ModelAdapter:
             "temperature": temperature,
             "max_tokens": eff_max_tokens,
         }
-        if provider_name == "lm_studio":
+        if use_stream:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
+        if provider_name == "llama_server":
+            payload["cache_prompt"] = True
+        if provider_name in ("lm_studio", "llama_server"):
             eff_reasoning = self._get_lm_studio_reasoning_effort()
             if eff_reasoning is not None:
                 payload["reasoning_effort"] = eff_reasoning
@@ -1229,12 +1417,15 @@ class ModelAdapter:
 
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         prep_ms = (time.perf_counter() - t_prep0) * 1000.0
+        sys_bytes = len((system_prompt or "").encode("utf-8"))
+        contents_bytes = len(json.dumps(messages or [], ensure_ascii=False).encode("utf-8"))
+        layer_a_hash = hashlib.sha256((system_prompt or "").encode("utf-8")).hexdigest()[:12]
         prompt_chars = len(system_prompt or "") + sum(len(str(m.get("content") or "")) for m in (messages or []))
         payload_bytes = len(body_bytes)
         tool_schema_bytes = len(json.dumps(openai_tools, ensure_ascii=False).encode("utf-8")) if openai_tools else 0
         perf_rec = get_current_perf_record()
 
-        provider_label = "LM Studio" if provider_name == "lm_studio" else "Groq"
+        provider_label = "llama-server" if provider_name == "llama_server" else ("LM Studio" if provider_name == "lm_studio" else "Groq")
         attempts = 2 if retry_transient else 1
         last_err = ""
 
@@ -1254,16 +1445,60 @@ class ModelAdapter:
                     },
                 ) as span_meta:
                     with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-                        raw_bytes = resp.read()
+                        data, ttft_ms, resp_bytes_len = self._consume_openai_sse_stream(resp, t_call0)
                     http_ms = (time.perf_counter() - t_call0) * 1000.0
-                    data = json.loads(raw_bytes.decode("utf-8"))
                     usage = data.get("usage") or {}
+                    timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
+                    stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
                     p_tok = int(usage.get("prompt_tokens") or 0)
                     o_tok = int(usage.get("completion_tokens") or 0)
                     t_tok = int(usage.get("total_tokens") or (p_tok + o_tok))
+                    prompt_details = usage.get("prompt_tokens_details")
+                    cached_tokens = int(
+                        (prompt_details if isinstance(prompt_details, dict) else {}).get("cached_tokens")
+                        or timings.get("cache_n")
+                        or 0
+                    )
                     comp_details = usage.get("completion_tokens_details")
                     reasoning_tokens = int(
                         (comp_details if isinstance(comp_details, dict) else {}).get("reasoning_tokens") or 0
+                    )
+                    prefill_ms = (
+                        float(timings["prompt_ms"])
+                        if timings.get("prompt_ms") is not None
+                        else (round(ttft_ms, 3) if ttft_ms is not None else None)
+                    )
+                    decode_ms = (
+                        float(timings["predicted_ms"])
+                        if timings.get("predicted_ms") is not None
+                        else (
+                            float(stats["generation_time"]) * 1000.0
+                            if stats.get("generation_time") is not None
+                            else (round(max(0.0, http_ms - ttft_ms), 3) if ttft_ms is not None else None)
+                        )
+                    )
+                    uncached_tok = max(0, p_tok - cached_tokens)
+                    prompt_tok_per_s = (
+                        float(timings["prompt_per_second"])
+                        if timings.get("prompt_per_second") is not None
+                        else (
+                            round(uncached_tok / (prefill_ms / 1000.0), 2)
+                            if prefill_ms and prefill_ms > 0 and uncached_tok > 0
+                            else None
+                        )
+                    )
+                    gen_tok_per_s = (
+                        float(timings["predicted_per_second"])
+                        if timings.get("predicted_per_second") is not None
+                        else (
+                            float(stats["tokens_per_second"])
+                            if stats.get("tokens_per_second") is not None
+                            else (
+                                round(o_tok / (decode_ms / 1000.0), 2)
+                                if decode_ms and decode_ms > 0 and o_tok > 0
+                                else None
+                            )
+                        )
                     )
 
                     choices = data.get("choices", [])
@@ -1277,6 +1512,7 @@ class ModelAdapter:
                                 "http_ms": round(http_ms, 3),
                                 "prep_ms": round(prep_ms, 3),
                                 "prompt_tokens": p_tok,
+                                "cached_tokens": cached_tokens,
                                 "output_tokens": o_tok,
                                 "reasoning_tokens": reasoning_tokens,
                                 "total_tokens": t_tok,
@@ -1289,13 +1525,22 @@ class ModelAdapter:
                                 "prep_ms": round(prep_ms, 3),
                                 "http_ms": round(http_ms, 3),
                                 "duration_ms": round(prep_ms + http_ms, 3),
+                                **({"ttft_ms": round(ttft_ms, 3)} if ttft_ms is not None else {}),
+                                **({"prefill_ms": round(prefill_ms, 3)} if prefill_ms is not None else {}),
+                                **({"decode_ms": round(decode_ms, 3)} if decode_ms is not None else {}),
+                                **({"prompt_tok_per_s": round(prompt_tok_per_s, 2)} if prompt_tok_per_s is not None else {}),
+                                **({"gen_tok_per_s": round(gen_tok_per_s, 2)} if gen_tok_per_s is not None else {}),
                                 "prompt_tokens": p_tok,
+                                "cached_tokens": cached_tokens,
                                 "output_tokens": o_tok,
                                 "reasoning_tokens": reasoning_tokens,
                                 "total_tokens": t_tok,
                                 "prompt_chars": prompt_chars,
                                 "payload_bytes": payload_bytes,
+                                "system_instruction_bytes": sys_bytes,
                                 "tool_schema_bytes": tool_schema_bytes,
+                                "contents_bytes": contents_bytes,
+                                "layer_a_hash": layer_a_hash,
                                 "tool_count": 0,
                                 "ok": False,
                                 "finish_reason": "NO_CHOICES",
@@ -1351,11 +1596,12 @@ class ModelAdapter:
                                 "http_ms": round(http_ms, 3),
                                 "prep_ms": round(prep_ms, 3),
                                 "prompt_tokens": p_tok,
+                                "cached_tokens": cached_tokens,
                                 "output_tokens": o_tok,
                                 "reasoning_tokens": reasoning_tokens,
                                 "total_tokens": t_tok,
                                 "tool_count": 0,
-                                "response_bytes": len(raw_bytes),
+                                "response_bytes": resp_bytes_len,
                             })
                         if perf_rec:
                             perf_rec.record_llm_call({
@@ -1365,14 +1611,23 @@ class ModelAdapter:
                                 "prep_ms": round(prep_ms, 3),
                                 "http_ms": round(http_ms, 3),
                                 "duration_ms": round(total_call_ms, 3),
+                                **({"ttft_ms": round(ttft_ms, 3)} if ttft_ms is not None else {}),
+                                **({"prefill_ms": round(prefill_ms, 3)} if prefill_ms is not None else {}),
+                                **({"decode_ms": round(decode_ms, 3)} if decode_ms is not None else {}),
+                                **({"prompt_tok_per_s": round(prompt_tok_per_s, 2)} if prompt_tok_per_s is not None else {}),
+                                **({"gen_tok_per_s": round(gen_tok_per_s, 2)} if gen_tok_per_s is not None else {}),
                                 "prompt_tokens": p_tok,
+                                "cached_tokens": cached_tokens,
                                 "output_tokens": o_tok,
                                 "reasoning_tokens": reasoning_tokens,
                                 "total_tokens": t_tok,
                                 "prompt_chars": prompt_chars,
                                 "payload_bytes": payload_bytes,
+                                "system_instruction_bytes": sys_bytes,
                                 "tool_schema_bytes": tool_schema_bytes,
-                                "response_bytes": len(raw_bytes),
+                                "contents_bytes": contents_bytes,
+                                "layer_a_hash": layer_a_hash,
+                                "response_bytes": resp_bytes_len,
                                 "tool_count": 0,
                                 "ok": False,
                                 "finish_reason": fail_reason,
@@ -1387,6 +1642,7 @@ class ModelAdapter:
                             "provider_opaque": {},
                             "usage": {
                                 "prompt_tokens": p_tok,
+                                "cached_tokens": cached_tokens,
                                 "output_tokens": o_tok,
                                 "reasoning_tokens": reasoning_tokens,
                                 "total_tokens": t_tok,
@@ -1400,12 +1656,18 @@ class ModelAdapter:
                             "finish_reason": finish_reason,
                             "http_ms": round(http_ms, 3),
                             "prep_ms": round(prep_ms, 3),
+                            **({"ttft_ms": round(ttft_ms, 3)} if ttft_ms is not None else {}),
+                            **({"prefill_ms": round(prefill_ms, 3)} if prefill_ms is not None else {}),
+                            **({"decode_ms": round(decode_ms, 3)} if decode_ms is not None else {}),
+                            **({"prompt_tok_per_s": round(prompt_tok_per_s, 2)} if prompt_tok_per_s is not None else {}),
+                            **({"gen_tok_per_s": round(gen_tok_per_s, 2)} if gen_tok_per_s is not None else {}),
                             "prompt_tokens": p_tok,
+                            "cached_tokens": cached_tokens,
                             "output_tokens": o_tok,
                             "reasoning_tokens": reasoning_tokens,
                             "total_tokens": t_tok,
                             "tool_count": len(tool_calls),
-                            "response_bytes": len(raw_bytes),
+                            "response_bytes": resp_bytes_len,
                         })
                     if perf_rec:
                         perf_rec.record_llm_call({
@@ -1415,14 +1677,23 @@ class ModelAdapter:
                             "prep_ms": round(prep_ms, 3),
                             "http_ms": round(http_ms, 3),
                             "duration_ms": round(total_call_ms, 3),
+                            **({"ttft_ms": round(ttft_ms, 3)} if ttft_ms is not None else {}),
+                            **({"prefill_ms": round(prefill_ms, 3)} if prefill_ms is not None else {}),
+                            **({"decode_ms": round(decode_ms, 3)} if decode_ms is not None else {}),
+                            **({"prompt_tok_per_s": round(prompt_tok_per_s, 2)} if prompt_tok_per_s is not None else {}),
+                            **({"gen_tok_per_s": round(gen_tok_per_s, 2)} if gen_tok_per_s is not None else {}),
                             "prompt_tokens": p_tok,
+                            "cached_tokens": cached_tokens,
                             "output_tokens": o_tok,
                             "reasoning_tokens": reasoning_tokens,
                             "total_tokens": t_tok,
                             "prompt_chars": prompt_chars,
                             "payload_bytes": payload_bytes,
+                            "system_instruction_bytes": sys_bytes,
                             "tool_schema_bytes": tool_schema_bytes,
-                            "response_bytes": len(raw_bytes),
+                            "contents_bytes": contents_bytes,
+                            "layer_a_hash": layer_a_hash,
+                            "response_bytes": resp_bytes_len,
                             "tool_count": len(tool_calls),
                             "ok": True,
                             "finish_reason": finish_reason,
@@ -1443,6 +1714,7 @@ class ModelAdapter:
                         "provider_opaque": {f"{provider_name}_message": sanitized_msg},
                         "usage": {
                             "prompt_tokens": p_tok,
+                            "cached_tokens": cached_tokens,
                             "output_tokens": o_tok,
                             "reasoning_tokens": reasoning_tokens,
                             "total_tokens": t_tok,
@@ -1450,9 +1722,9 @@ class ModelAdapter:
                         "error": None,
                     }
             except Exception as e:
-                if provider_name == "lm_studio":
+                if provider_name in ("lm_studio", "llama_server"):
                     should_retry, last_err = self._handle_lm_studio_error(
-                        e, model, attempt=attempt, attempts=attempts
+                        e, model, attempt=attempt, attempts=attempts, provider_name=provider_name
                     )
                 else:
                     should_retry, last_err = self._handle_groq_error(
@@ -1467,7 +1739,10 @@ class ModelAdapter:
                         "duration_ms": round((time.perf_counter() - t_call0) * 1000.0, 3),
                         "prompt_chars": prompt_chars,
                         "payload_bytes": payload_bytes,
+                        "system_instruction_bytes": sys_bytes,
                         "tool_schema_bytes": tool_schema_bytes,
+                        "contents_bytes": contents_bytes,
+                        "layer_a_hash": layer_a_hash,
                         "tool_count": 0,
                         "ok": False,
                         "finish_reason": "ERROR",

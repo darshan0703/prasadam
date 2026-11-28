@@ -158,7 +158,8 @@ def test_provider_outage_preserves_cart_and_never_uses_phrase_fallback():
         assert "ಟಚ್ ಸ್ಕ್ರೀನ್" in resp_kn["message"]
 
 
-def test_mid_turn_outage_after_tool_mutation_never_repeats_mutation():
+def test_mid_turn_outage_after_tool_mutation_never_repeats_mutation(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
     engine = PrasadamConversationEngine(ALL_ITEMS_BY_ID, MENU_STRUCTURE)
     sid = f"outage-mid-{uuid.uuid4()}"
 
@@ -766,8 +767,9 @@ def test_phase1_state_aware_tool_capability_registry_and_final_round_zero_tools(
     assert any(t["name"] == "browse_or_search_menu" for t in rec_tools)
 
 
-def test_phase1_loop_passes_filtered_tools_and_omits_on_final_round():
+def test_phase1_loop_passes_filtered_tools_and_omits_on_final_round(monkeypatch):
     """Verifies _process_message_inner forwards state-filtered tools on R1/R2 and [] on final verbalization round."""
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
     sid = f"p1-loop-{uuid.uuid4()}"
     observed_calls = []
 
@@ -2537,5 +2539,202 @@ def test_prompt_variant_d_compact_layer_c_and_lm_studio_reasoning_effort(monkeyp
         r2 = adapter.generate_with_tools("sys", [{"role": "user", "content": "Hi"}], TOOL_DECLARATIONS)
         assert r2["ok"] is True and r2["error"] is None
         assert "reasoning_effort" not in captured_payloads[-1]
+
+
+def test_spoken_fact_validator_longest_match_overlap():
+    """
+    Longer item names (e.g. 'Schezwan Paneer Fried Rice') must not be falsely
+    rejected by shorter substring items ('Paneer Fried Rice') during price checks.
+    """
+    from cashier_response_generator import CashierResponseGenerator
+
+    catalog = [
+        {"id": "paneer_fried_rice", "name": "Paneer Fried Rice", "price": 185},
+        {"id": "schezwan_paneer_fried_rice", "name": "Schezwan Paneer Fried Rice", "price": 195},
+    ]
+    res_ok = CashierResponseGenerator._validate_spoken_menu_facts_impl(
+        spoken="We have Schezwan Paneer Fried Rice (₹195) available.",
+        expected_items=catalog,
+    )
+    assert res_ok is True
+
+    res_bad = CashierResponseGenerator._validate_spoken_menu_facts_impl(
+        spoken="We have Schezwan Paneer Fried Rice (₹99) available.",
+        expected_items=catalog,
+    )
+    assert res_bad is False
+
+
+def test_stable_tool_schema_cache_enforces_capability_gate(monkeypatch, caplog):
+    """
+    When PRASADAM_STABLE_TOOL_SCHEMA_CACHE=true keeps all 9 TOOL_DECLARATIONS
+    constant for LM Studio / llama-server KV cache reuse, the backend still blocks
+    any tool call not permitted by the current screen's ToolCapabilityRegistry.
+    """
+    sid = f"test_cap_gate_{uuid.uuid4().hex[:8]}"
+    session_carts[sid] = []
+    client.post("/screen", json={"screen": "home", "session_id": sid})
+
+    monkeypatch.setenv("LLM_PROVIDER", "llama_server")
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
+    monkeypatch.setenv("PRASADAM_STABLE_TOOL_SCHEMA_CACHE", "true")
+    monkeypatch.setattr(conversation_engine.model_adapter, "primary_provider", "llama_server", raising=False)
+
+    executed = []
+
+    def _fake_generate(**kwargs):
+        # Request must receive full stable 9 tools for prefix caching
+        assert len(kwargs.get("tools") or []) == len(TOOL_DECLARATIONS)
+        if len(executed) == 0:
+            executed.append("round1")
+            return {
+                "ok": True,
+                "error": None,
+                "provider": "llama_server",
+                "model": "qwen3.5-4b",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_bad",
+                        "name": "checkout_control",
+                        "arguments": {"action": "proceed_to_checkout"},
+                    }
+                ],
+                "assistant_message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_bad",
+                            "type": "function",
+                            "function": {"name": "checkout_control", "arguments": '{"action":"proceed_to_checkout"}'},
+                        }
+                    ],
+                },
+                "metrics": {},
+            }
+        return {
+            "ok": True,
+            "error": None,
+            "provider": "llama_server",
+            "model": "qwen3.5-4b",
+            "content": "Your cart is currently empty — please pick an item first!",
+            "tool_calls": [],
+            "assistant_message": {"role": "assistant", "content": "Your cart is currently empty — please pick an item first!"},
+            "metrics": {},
+        }
+
+    with caplog.at_level("WARNING"), patch.object(conversation_engine.model_adapter, "generate_with_tools", side_effect=_fake_generate):
+        resp = client.post("/message", json={"message": "Checkout now", "session_id": sid}).json()
+
+    assert session_carts[sid] == []
+    assert "Blocked disallowed tool call 'checkout_control'" in caplog.text
+    assert resp.get("action") != "proceed_to_checkout"
+
+
+def test_fast_post_tool_reply_smoke(monkeypatch):
+    """
+    PRASADAM_FAST_POST_TOOL_REPLY=true produces verified concise EN/KN replies
+    for unambiguous orders & clarifications and refuses to bypass Round 2 on partial failures.
+    """
+    from conversation_memory import SessionConversationMemory
+
+    monkeypatch.setenv("PRASADAM_FAST_POST_TOOL_REPLY", "true")
+    monkeypatch.setenv("PRASADAM_FAST_BROWSE_REPLY", "true")
+    mem = SessionConversationMemory(session_id="fast_reply_smoke")
+
+    cart_items = [
+        {"id": "black_coffee", "name": "Black Coffee", "price": 25.0, "quantity": 1, "selected_customizations": {}}
+    ]
+    # 1. Kannada unambiguous cart mutation
+    ctx_kn = TurnExecutionContext(
+        session_id="fast_reply_smoke",
+        all_items=ALL_ITEMS_BY_ID,
+        menu_structure=MENU_STRUCTURE,
+        section_items_db={},
+        initial_cart=list(cart_items),
+        cart_mutator=None,
+        orders_store=order_records,
+        memory=mem,
+        state={"screen": "menu", "cart": list(cart_items)},
+    )
+    ctx_kn.cart_mutated_in_turn = True
+    ctx_kn.ui_actions.append(
+        {"type": "add_to_cart", "payload": {"id": "black_coffee", "name": "Black Coffee", "price": 25.0, "quantity": 1}}
+    )
+    ctx_kn.round_tool_outcomes.append([{"name": "find_and_order_items", "ok": True, "summary": "order added=1 ambig=0 unavail=0 not_found=0 total=25"}])
+    reply_kn = conversation_engine._try_build_fast_post_tool_reply(
+        exec_ctx=ctx_kn,
+        memory=mem,
+        raw_msg="ಒಂದು Black Coffee ಕೊಡಿ",
+        language_preference="kn",
+        starting_screen="menu",
+        starting_category=None,
+        starting_section=None,
+    )
+    assert reply_kn is not None and "Black Coffee" in reply_kn and "₹25" in reply_kn
+
+    # 2. Partial failure (not_found=1) must return None so Round 2 handles explanation
+    ctx_partial = TurnExecutionContext(
+        session_id="fast_reply_smoke",
+        all_items=ALL_ITEMS_BY_ID,
+        menu_structure=MENU_STRUCTURE,
+        section_items_db={},
+        initial_cart=list(cart_items),
+        cart_mutator=None,
+        orders_store=order_records,
+        memory=mem,
+        state={"screen": "menu", "cart": list(cart_items)},
+    )
+    ctx_partial.cart_mutated_in_turn = True
+    ctx_partial.round_tool_outcomes.append([{"name": "find_and_order_items", "ok": True, "summary": "order added=1 ambig=0 unavail=0 not_found=1 total=25"}])
+    assert (
+        conversation_engine._try_build_fast_post_tool_reply(
+            exec_ctx=ctx_partial,
+            memory=mem,
+            raw_msg="One black coffee and one pizza",
+            language_preference="en",
+            starting_screen="menu",
+            starting_category=None,
+            starting_section=None,
+        )
+        is None
+    )
+
+    # 3. browse_or_search_menu(mode='order') resolving unambiguous must return None so Round 2 completes modify_cart
+    ctx_browse_ord = TurnExecutionContext(
+        session_id="fast_reply_smoke",
+        all_items=ALL_ITEMS_BY_ID,
+        menu_structure=MENU_STRUCTURE,
+        section_items_db={},
+        initial_cart=[],
+        cart_mutator=None,
+        orders_store=order_records,
+        memory=mem,
+        state={"screen": "home", "cart": []},
+    )
+    ctx_browse_ord.last_intent = "menu_query"
+    ctx_browse_ord.round_tool_outcomes.append([
+        {
+            "name": "browse_or_search_menu",
+            "args": {"query": "Black Coffee", "mode": "order", "intended_quantity": 2},
+            "ok": True,
+            "summary": "q=Black Coffee -> 1 items (unambiguous)",
+            "result": {"success": True, "resolution_status": "unambiguous", "exact_item_id": "black_coffee"},
+        }
+    ])
+    assert (
+        conversation_engine._try_build_fast_post_tool_reply(
+            exec_ctx=ctx_browse_ord,
+            memory=mem,
+            raw_msg="Two Black Coffee",
+            language_preference="en",
+            starting_screen="home",
+            starting_category=None,
+            starting_section=None,
+        )
+        is None
+    )
+
 
 

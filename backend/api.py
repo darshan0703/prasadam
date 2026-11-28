@@ -14,7 +14,7 @@ from typing import List, Optional, Dict, Any
 from dotenv import load_dotenv
 
 # Authoritatively load environment variables before initializing adapters
-load_dotenv(Path(__file__).parent / ".env", override=True)
+load_dotenv(Path(__file__).parent / ".env", override=False)
 
 logging.basicConfig(
     level=logging.INFO,

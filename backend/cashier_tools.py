@@ -11,6 +11,7 @@ import time
 import json
 import difflib
 import logging
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
@@ -395,11 +396,37 @@ class FindAndOrderItemsArgs(BaseModel):
 
 TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     {
+        "name": "find_and_order_items",
+        "description": (
+            "Order or add one or more requested dishes or beverages directly to the cart in ONE step: "
+            "adds unambiguous items immediately and opens clarification automatically for genuinely ambiguous or pack-uncertain items."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Dish or drink name in English/menu form (e.g. 'Paneer Masala Dosa', 'Masala Dosa', 'Black Coffee')."},
+                            "quantity": {"type": "integer", "description": "Quantity (1-99, default 1)."},
+                            "dietary_filter": {"type": "string", "enum": ["jain", "pure_veg"]},
+                            "spice_level": {"type": "string", "enum": ["none", "mild", "medium", "spicy"]},
+                            "serving_temperature": {"type": "string", "enum": ["hot", "warm", "chilled", "room_temperature"]},
+                        },
+                        "required": ["query"],
+                    },
+                }
+            },
+            "required": ["items"],
+        },
+    },
+    {
         "name": "browse_or_search_menu",
         "description": (
-            "Search or browse the authoritative vegetarian menu by query (name, ingredients, taste, prep), "
-            "category_id, section_id, dietary_filter, spice_level, serving_temperature, max_price, or sort_by. "
-            "Returns canonical item IDs, names, INR prices, availability, and attributes."
+            "Browse or filter menu categories/dishes when customer asks what exists or filters attributes "
+            "(NOT for ordering a named dish). Returns canonical item IDs, names, INR prices, and attributes."
         ),
         "parameters": {
             "type": "object",
@@ -416,7 +443,7 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 "mode": {
                     "type": "string",
                     "enum": ["order", "browse"],
-                    "description": "'browse' when viewing/asking options; 'order' when adding an item.",
+                    "description": "'browse' when viewing categories, exploring options, or filtering; use find_and_order_items instead when ordering dishes or drinks.",
                 },
                 "intended_quantity": {"type": "integer", "description": "Requested quantity (default 1) when mode='order'."},
                 "limit": {"type": "integer", "description": "Max results (1-35, default 25)."},
@@ -425,7 +452,7 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "get_item_details",
-        "description": "Fetch full details (price, availability, ingredients, taste, spice, allergens, dietary type) for one item by item_id or item_name.",
+        "description": "Answer a question about a dish's ingredients, allergens, spice, or description ONLY (never use to order or add food).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -562,33 +589,6 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 }
             },
             "required": ["action"],
-        },
-    },
-    {
-        "name": "find_and_order_items",
-        "description": (
-            "Search the catalogue and order requested dishes in one call: adds unambiguous items directly "
-            "and opens clarification automatically for genuinely ambiguous or pack-uncertain items."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "items": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "Dish name in English/menu form (e.g. 'Paneer Masala Dosa', 'Masala Dosa')."},
-                            "quantity": {"type": "integer", "description": "Quantity (1-99, default 1)."},
-                            "dietary_filter": {"type": "string", "enum": ["jain", "pure_veg"]},
-                            "spice_level": {"type": "string", "enum": ["none", "mild", "medium", "spicy"]},
-                            "serving_temperature": {"type": "string", "enum": ["hot", "warm", "chilled", "room_temperature"]},
-                        },
-                        "required": ["query"],
-                    },
-                }
-            },
-            "required": ["items"],
         },
     },
 ]
@@ -864,6 +864,10 @@ def _extract_pack_info(name: str) -> Tuple[str, Optional[int]]:
     return raw, None
 
 
+_VOWEL_RE = re.compile(r"[aeiouy]+")
+
+
+@lru_cache(maxsize=16384)
 def _word_similarity(a: str, b: str, *, allow_translit: bool = True) -> float:
     if not a or not b:
         return 0.0
@@ -889,8 +893,8 @@ def _word_similarity(a: str, b: str, *, allow_translit: bool = True) -> float:
     )
     if allow_translit:
         # Bounded boost for vowel transliteration differences (dosa/dose, dosas/dose, idli/idly, vada/vade)
-        cons_a = re.sub(r"[aeiouy]+", "", a_sing)
-        cons_b = re.sub(r"[aeiouy]+", "", b_sing)
+        cons_a = _VOWEL_RE.sub("", a_sing)
+        cons_b = _VOWEL_RE.sub("", b_sing)
         if cons_a and cons_a == cons_b and a_sing[0] == b_sing[0] and ratio >= 0.72:
             ratio = max(ratio, 0.90)
     return ratio

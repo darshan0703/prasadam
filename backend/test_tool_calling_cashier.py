@@ -40,6 +40,12 @@ from model_adapter import ModelAdapter
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_fast_reply_env(monkeypatch):
+    """Keep legacy multi-round scripted tests independent of local .env PRASADAM_FAST_POST_TOOL_REPLY."""
+    monkeypatch.setenv("PRASADAM_FAST_POST_TOOL_REPLY", "false")
+
+
 # ==============================================================================
 # Stage 1 & Stage 8 Unit Tests: ModelAdapter Tool Calling, Failover & Outages
 # ==============================================================================
@@ -2735,6 +2741,697 @@ def test_fast_post_tool_reply_smoke(monkeypatch):
         )
         is None
     )
+
+
+def _seed_four_item_cart(sid: str):
+    """Seeds cart with 2x Ghee Roast Masala Dosa (190), 1x Black Coffee (25), 1x Badam Milk (25) = 240."""
+    from cashier_tools import _make_cart_line
+
+    session_carts[sid] = [
+        _make_cart_line(ALL_ITEMS_BY_ID["ghee_roast_masala_dosa"], 2),
+        _make_cart_line(ALL_ITEMS_BY_ID["black_coffee"], 1),
+        _make_cart_line(ALL_ITEMS_BY_ID["badam_milk"], 1),
+    ]
+    return session_carts[sid]
+
+
+def test_modify_cart_remove_single_unit_from_four_item_cart():
+    """Tests A & B: Removing Black Coffee from 4-item cart (₹240) leaves 3 items (₹215) preserving dosas and Badam Milk."""
+    from conversation_memory import SessionConversationMemory
+
+    sid = f"rem_single_{uuid.uuid4().hex[:8]}"
+    initial = _seed_four_item_cart(sid)
+    cnt0, tot0 = calculate_cart_totals(initial)
+    assert cnt0 == 4 and tot0 == 240.0
+
+    mem = SessionConversationMemory(session_id=sid)
+    ctx = TurnExecutionContext(
+        session_id=sid,
+        all_items=ALL_ITEMS_BY_ID,
+        menu_structure=MENU_STRUCTURE,
+        section_items_db={},
+        initial_cart=initial,
+        cart_mutator=None,
+        orders_store=order_records,
+        memory=mem,
+        state={"screen": "menu_items", "cart": list(initial)},
+    )
+    res = ctx.execute_tool("modify_cart", {"operations": [{"op": "remove", "item_id": "black_coffee"}]})
+    assert res["success"] is True
+    assert res["cart_count"] == 3
+    assert res["cart_total"] == 215.0
+    remaining = {it["id"]: it["quantity"] for it in res["cart"]}
+    assert remaining == {"ghee_roast_masala_dosa": 2, "badam_milk": 1}
+
+
+def test_modify_cart_reduce_multi_unit_item_preserves_remaining():
+    """Test C: Reducing 2x Black Coffee via set_quantity=1 removes only one unit and keeps 1 remaining."""
+    from cashier_tools import _make_cart_line
+    from conversation_memory import SessionConversationMemory
+
+    sid = f"dec_qty_{uuid.uuid4().hex[:8]}"
+    initial = [_make_cart_line(ALL_ITEMS_BY_ID["black_coffee"], 2)]
+    mem = SessionConversationMemory(session_id=sid)
+    ctx = TurnExecutionContext(
+        session_id=sid,
+        all_items=ALL_ITEMS_BY_ID,
+        menu_structure=MENU_STRUCTURE,
+        section_items_db={},
+        initial_cart=initial,
+        cart_mutator=None,
+        orders_store=order_records,
+        memory=mem,
+        state={"screen": "cart", "cart": list(initial)},
+    )
+    res = ctx.execute_tool("modify_cart", {"operations": [{"op": "set_quantity", "item_id": "black_coffee", "quantity": 1}]})
+    assert res["success"] is True
+    assert res["cart_count"] == 1
+    assert res["cart_total"] == 25.0
+    assert res["cart"][0]["id"] == "black_coffee"
+    assert res["cart"][0]["quantity"] == 1
+
+
+def test_fast_post_tool_reply_removal_and_quantity_reduction_accuracy(monkeypatch):
+    """
+    Test D: Fast post-tool reply accurately confirms Kannada/EN removals and quantity reductions
+    and NEVER emits addition wording ('Added' / 'ಸೇರಿಸಲಾಗಿದೆ') for removals or reductions.
+    """
+    from cashier_tools import _make_cart_line
+    from conversation_memory import SessionConversationMemory
+
+    monkeypatch.setenv("PRASADAM_FAST_POST_TOOL_REPLY", "true")
+    monkeypatch.setenv("PRASADAM_FAST_BROWSE_REPLY", "true")
+    mem = SessionConversationMemory(session_id="fast_rem_test")
+
+    # 1. Kannada full removal via modify_cart(op='remove') -> must say ತೆಗೆದುಹಾಕಲಾಗಿದೆ, never ಸೇರಿಸಲಾಗಿದೆ
+    remaining_3 = [
+        _make_cart_line(ALL_ITEMS_BY_ID["ghee_roast_masala_dosa"], 2),
+        _make_cart_line(ALL_ITEMS_BY_ID["badam_milk"], 1),
+    ]
+    ctx_rem_kn = TurnExecutionContext(
+        session_id="fast_rem_test",
+        all_items=ALL_ITEMS_BY_ID,
+        menu_structure=MENU_STRUCTURE,
+        section_items_db={},
+        initial_cart=remaining_3,
+        cart_mutator=None,
+        orders_store=order_records,
+        memory=mem,
+        state={"screen": "menu_items", "cart": list(remaining_3)},
+    )
+    ctx_rem_kn.cart_mutated_in_turn = True
+    ctx_rem_kn.last_intent = "remove_from_cart"
+    ctx_rem_kn.ui_actions.append({"type": "remove_from_cart", "payload": {"id": "black_coffee"}})
+    ctx_rem_kn.round_tool_outcomes.append([{"name": "modify_cart", "ok": True, "summary": "cart_ops=1 total=215"}])
+    reply_kn = conversation_engine._try_build_fast_post_tool_reply(
+        exec_ctx=ctx_rem_kn,
+        memory=mem,
+        raw_msg="ರಿಮೂವ್ ಒಂದ್ ಬ್ಲಾಕ್ ಕಾಫಿ",
+        language_preference="AUTO",
+        starting_screen="menu_items",
+        starting_category=None,
+        starting_section=None,
+    )
+    assert reply_kn is not None
+    assert "Black Coffee" in reply_kn and "ತೆಗೆದುಹಾಕಲಾಗಿದೆ" in reply_kn
+    assert "₹215" in reply_kn and "3" in reply_kn
+    assert "ಸೇರಿಸಲಾಗಿದೆ" not in reply_kn and "Added" not in reply_kn
+
+    # 2. Quantity reduction (2 -> 1) via set_quantity -> reports 1 remaining, never addition
+    remaining_1 = [_make_cart_line(ALL_ITEMS_BY_ID["black_coffee"], 1)]
+    for lang_pref, msg_txt, forbid in (
+        ("en", "Remove one Black Coffee", ("Added", "ಸೇರಿಸಲಾಗಿದೆ")),
+        ("kn", "ಒಂದು Black Coffee ಕಡಿಮೆ ಮಾಡಿ", ("Added", "ಸೇರಿಸಲಾಗಿದೆ")),
+    ):
+        ctx_red = TurnExecutionContext(
+            session_id="fast_rem_test",
+            all_items=ALL_ITEMS_BY_ID,
+            menu_structure=MENU_STRUCTURE,
+            section_items_db={},
+            initial_cart=remaining_1,
+            cart_mutator=None,
+            orders_store=order_records,
+            memory=mem,
+            state={"screen": "cart", "cart": list(remaining_1)},
+        )
+        ctx_red.cart_mutated_in_turn = True
+        ctx_red.last_intent = "set_quantity"
+        ctx_red.ui_actions.append({"type": "set_quantity", "payload": {"id": "black_coffee", "quantity": 1}})
+        ctx_red.round_tool_outcomes.append([{"name": "modify_cart", "ok": True, "summary": "cart_ops=1 total=25"}])
+        r = conversation_engine._try_build_fast_post_tool_reply(
+            exec_ctx=ctx_red,
+            memory=mem,
+            raw_msg=msg_txt,
+            language_preference=lang_pref,
+            starting_screen="cart",
+            starting_category=None,
+            starting_section=None,
+        )
+        assert r is not None
+        assert "Black Coffee x1" in r
+        for bad in forbid:
+            assert bad not in r
+
+    # 3. set_quantity=0 behaves as removal, never addition
+    ctx_zero = TurnExecutionContext(
+        session_id="fast_rem_test",
+        all_items=ALL_ITEMS_BY_ID,
+        menu_structure=MENU_STRUCTURE,
+        section_items_db={},
+        initial_cart=[],
+        cart_mutator=None,
+        orders_store=order_records,
+        memory=mem,
+        state={"screen": "cart", "cart": []},
+    )
+    ctx_zero.cart_mutated_in_turn = True
+    ctx_zero.ui_actions.append({"type": "set_quantity", "payload": {"id": "black_coffee", "quantity": 0}})
+    ctx_zero.round_tool_outcomes.append([{"name": "modify_cart", "ok": True, "summary": "cart_ops=1 total=0"}])
+    r_zero = conversation_engine._try_build_fast_post_tool_reply(
+        exec_ctx=ctx_zero,
+        memory=mem,
+        raw_msg="Remove Black Coffee",
+        language_preference="en",
+        starting_screen="cart",
+        starting_category=None,
+        starting_section=None,
+    )
+    assert r_zero is not None and "Removed Black Coffee" in r_zero and "Added" not in r_zero
+
+
+@pytest.mark.parametrize(
+    "utterance,expect_kn",
+    [
+        ("ರಿಮೂವ್ ಒಂದ್ ಬ್ಲಾಕ್ ಕಾಫಿ", True),
+        ("ಬ್ಲಾಕ್ ಕಾಫಿ ಬೇಡ", True),
+        ("Remove one Black Coffee", False),
+    ],
+)
+def test_removal_tool_selection_contract_multilingual(monkeypatch, utterance, expect_kn):
+    """
+    Test E: Deterministic mocked model contract test verifying prompt Variant D & tool schemas
+    carry explicit ADD-ONLY vs modify_cart removal boundaries, capability registry exposes modify_cart,
+    and fast post-tool reply produces non-addition removal confirmations reducing 4 items (₹240) -> 3 (₹215).
+    """
+    monkeypatch.setenv("LLM_PROVIDER", "lm_studio")
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
+    monkeypatch.setenv("PRASADAM_PROMPT_VARIANT", "D")
+    monkeypatch.setenv("PRASADAM_STABLE_TOOL_SCHEMA_CACHE", "true")
+    monkeypatch.setenv("PRASADAM_FAST_POST_TOOL_REPLY", "true")
+    monkeypatch.setattr(conversation_engine.model_adapter, "llm_provider", "lm_studio", raising=False)
+    monkeypatch.setattr(conversation_engine.model_adapter, "provider", "lm_studio", raising=False)
+
+    sid = f"rem_contract_{uuid.uuid4().hex[:8]}"
+    _seed_four_item_cart(sid)
+    client.post("/screen", json={"screen": "menu_items", "section_id": "hot_beverages", "session_id": sid})
+
+    def _mock_model_modify_cart(**kwargs):
+        sys_prompt = kwargs.get("system_prompt") or ""
+        assert "EXCLUDING remove, cancel, delete" in sys_prompt
+        assert "NEVER `find_and_order_items`" in sys_prompt
+        assert "LIVE KIOSK CONTEXT" in sys_prompt
+        tools = kwargs.get("tools") or []
+        by_name = {t["name"]: t for t in tools}
+        assert "ADD-ONLY" in by_name["find_and_order_items"]["description"]
+        assert "NEVER use it to remove, cancel, delete or reduce quantities" in by_name["find_and_order_items"]["description"]
+        assert "op='remove'" in by_name["modify_cart"]["description"] and "op='set_quantity'" in by_name["modify_cart"]["description"]
+
+        args = {"operations": [{"op": "remove", "item_id": "black_coffee"}]}
+        return {
+            "ok": True,
+            "error": None,
+            "provider": "lm_studio",
+            "model": "qwen3.5-4b",
+            "content": "",
+            "tool_calls": [{"id": "call_rem_1", "name": "modify_cart", "arguments": args}],
+            "assistant_message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_rem_1", "type": "function", "function": {"name": "modify_cart", "arguments": json.dumps(args)}}
+                ],
+            },
+            "metrics": {},
+        }
+
+    with patch.object(conversation_engine.model_adapter, "generate_with_tools", side_effect=_mock_model_modify_cart):
+        resp = client.post("/message", json={"message": utterance, "session_id": sid}).json()
+
+    assert resp["intent"] == "remove_from_cart"
+    assert resp["data"]["cart_count"] == 3
+    assert resp["data"]["cart_total"] == 215.0
+    remaining = {it["id"]: it["quantity"] for it in resp["data"]["cart"]}
+    assert remaining == {"ghee_roast_masala_dosa": 2, "badam_milk": 1}
+    if expect_kn:
+        assert "ತೆಗೆದುಹಾಕಲಾಗಿದೆ" in resp["message"]
+        assert "ಸೇರಿಸಲಾಗಿದೆ" not in resp["message"]
+    else:
+        assert "Removed Black Coffee" in resp["message"]
+        assert "Added" not in resp["message"]
+
+
+def test_stable_tool_cache_closes_tools_on_verbalization_and_fact_correction_rounds(monkeypatch, caplog):
+    """
+    When PRASADAM_STABLE_TOOL_SCHEMA_CACHE=true, all 9 tool declarations remain cached
+    for prefix stability, but closed rounds (selected_tools=[] / tool_choice='none' in
+    verbalization-only and fact-correction rounds) MUST pass tool_choice='none' so the
+    model cannot emit blocked tool calls or empty responses, while normal rounds retain 'auto'.
+    """
+    sid = f"test_cap_close_{uuid.uuid4().hex[:8]}"
+    session_carts[sid] = []
+    client.post("/screen", json={"screen": "categories", "session_id": sid})
+
+    monkeypatch.setenv("LLM_PROVIDER", "lm_studio")
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
+    monkeypatch.setenv("PRASADAM_STABLE_TOOL_SCHEMA_CACHE", "true")
+    monkeypatch.setenv("PRASADAM_FAST_POST_TOOL_REPLY", "false")
+    monkeypatch.setattr(conversation_engine.model_adapter, "primary_provider", "lm_studio", raising=False)
+    monkeypatch.setattr(conversation_engine.model_adapter, "llm_provider", "lm_studio", raising=False)
+
+    observed_rounds = []
+
+    def _fake_generate(**kwargs):
+        observed_rounds.append({
+            "tools_count": len(kwargs.get("tools") or []),
+            "tool_choice": kwargs.get("tool_choice"),
+            "last_msg": (kwargs.get("messages") or [])[-1].get("content", ""),
+        })
+        idx = len(observed_rounds)
+        if idx == 1:
+            # Round 1: normal open round calls terminal detail lookup
+            assert kwargs.get("tool_choice") == "auto"
+            assert len(kwargs.get("tools") or []) == len(TOOL_DECLARATIONS)
+            args = {"item_id": "black_coffee"}
+            return {
+                "ok": True,
+                "error": None,
+                "provider": "lm_studio",
+                "model": "qwen3.5-4b",
+                "content": "",
+                "tool_calls": [{"id": "c_det_1", "name": "get_item_details", "arguments": args}],
+                "finish_reason": "tool_calls",
+            }
+        if idx == 2:
+            # Round 2: verbalization-only (selected_tools=[] -> must force tool_choice='none')
+            assert kwargs.get("tool_choice") == "none"
+            assert len(kwargs.get("tools") or []) == len(TOOL_DECLARATIONS)
+            # Trigger fact check failure on purpose (non-menu item) to exercise Round 3 fact-correction closure
+            return {
+                "ok": True,
+                "error": None,
+                "provider": "lm_studio",
+                "model": "qwen3.5-4b",
+                "content": "We also have Filter Coffee along with Black Coffee.",
+                "tool_calls": [],
+                "finish_reason": "stop",
+            }
+        # Round 3: fact-correction round (selected_tools=[] -> must also force tool_choice='none')
+        assert kwargs.get("tool_choice") == "none"
+        assert len(kwargs.get("tools") or []) == len(TOOL_DECLARATIONS)
+        assert "without calling any tools" in ((kwargs.get("messages") or [])[-1].get("content") or "")
+        return {
+            "ok": True,
+            "error": None,
+            "provider": "lm_studio",
+            "model": "qwen3.5-4b",
+            "content": "Black Coffee is brewed black without milk and costs ₹25.",
+            "tool_calls": [],
+            "finish_reason": "stop",
+        }
+
+    with caplog.at_level("WARNING"), patch.object(conversation_engine.model_adapter, "generate_with_tools", side_effect=_fake_generate):
+        resp = client.post("/message", json={"message": "Tell me about Black Coffee", "session_id": sid}).json()
+
+    assert len(observed_rounds) == 3
+    assert [r["tool_choice"] for r in observed_rounds] == ["auto", "none", "none"]
+    assert all(r["tools_count"] == len(TOOL_DECLARATIONS) for r in observed_rounds)
+    assert "Blocked" not in caplog.text
+    assert resp["message"] == "Black Coffee is brewed black without milk and costs ₹25."
+
+
+def test_stable_tool_cache_keeps_auto_for_open_round_and_none_for_direct_verbalization(monkeypatch):
+    """
+    Verifies both open follow-up rounds (when Round 1 browse leaves open tools or needs follow-up)
+    retain tool_choice='auto', and terminal post-tool verbalization closes with tool_choice='none'.
+    """
+    sid = f"test_cap_mixed_{uuid.uuid4().hex[:8]}"
+    session_carts[sid] = []
+    client.post("/screen", json={"screen": "categories", "session_id": sid})
+
+    monkeypatch.setenv("LLM_PROVIDER", "lm_studio")
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
+    monkeypatch.setenv("PRASADAM_STABLE_TOOL_SCHEMA_CACHE", "true")
+    monkeypatch.setenv("PRASADAM_FAST_POST_TOOL_REPLY", "false")
+    monkeypatch.setattr(conversation_engine.model_adapter, "primary_provider", "lm_studio", raising=False)
+    monkeypatch.setattr(conversation_engine.model_adapter, "llm_provider", "lm_studio", raising=False)
+
+    observed_choices = []
+
+    def _fake_generate(**kwargs):
+        observed_choices.append((len(kwargs.get("tools") or []), kwargs.get("tool_choice")))
+        idx = len(observed_choices)
+        if idx == 1:
+            return {
+                "ok": True,
+                "error": None,
+                "provider": "lm_studio",
+                "model": "qwen3.5-4b",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "b1",
+                        "name": "browse_or_search_menu",
+                        "arguments": {"mode": "browse", "section_id": "hot_beverages", "query": ""},
+                    }
+                ],
+                "finish_reason": "tool_calls",
+            }
+        if idx == 2:
+            # browse_discovery_needs_nav keeps navigate_kiosk open -> still 'auto'
+            return {
+                "ok": True,
+                "error": None,
+                "provider": "lm_studio",
+                "model": "qwen3.5-4b",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "n1",
+                        "name": "navigate_kiosk",
+                        "arguments": {"target_screen": "menu_items", "section_id": "hot_beverages"},
+                    }
+                ],
+                "finish_reason": "tool_calls",
+            }
+        return {
+            "ok": True,
+            "error": None,
+            "provider": "lm_studio",
+            "model": "qwen3.5-4b",
+            "content": "Here are our Hot Beverages, including Jaggery Coffee and Black Coffee.",
+            "tool_calls": [],
+            "finish_reason": "stop",
+        }
+
+    with patch.object(conversation_engine.model_adapter, "generate_with_tools", side_effect=_fake_generate):
+        resp = client.post("/message", json={"message": "Show hot beverages", "session_id": sid}).json()
+
+    assert observed_choices == [
+        (len(TOOL_DECLARATIONS), "auto"),
+        (len(TOOL_DECLARATIONS), "auto"),
+        (len(TOOL_DECLARATIONS), "none"),
+    ]
+    assert resp["screen"] == "menu_items"
+    assert "Jaggery Coffee" in resp["message"]
+
+
+def test_new_customer_session_start_isolates_history_cart_and_personal_context(monkeypatch):
+    """
+    Verifies Customer A -> Customer B isolation across /session/start:
+    Customer A introduces personal context ('My name is Alex') + adds an item to cart.
+    Customer B starts a new session via POST /session/start and asks 'What did I tell you my name was?'
+    -> B must have empty cart, empty Layer B history, zero 'Alex' in LLM prompt/context, and A stays intact.
+    """
+    monkeypatch.setenv("LLM_PROVIDER", "lm_studio")
+    monkeypatch.setenv("LLM_FALLBACK_ENABLED", "false")
+    monkeypatch.setattr(conversation_engine.model_adapter, "primary_provider", "lm_studio", raising=False)
+    monkeypatch.setattr(conversation_engine.model_adapter, "llm_provider", "lm_studio", raising=False)
+
+    sid_a = client.post("/session/start").json()["session_id"]
+    captured_calls = []
+
+    def _fake_lm_studio(**kwargs):
+        captured_calls.append({
+            "system_prompt": kwargs.get("system_prompt") or "",
+            "messages": list(kwargs.get("messages") or []),
+        })
+        last_user = (kwargs.get("messages") or [{}])[-1].get("content", "")
+        if "CUSTOMER MESSAGE:\nMy name is Alex." in last_user:
+            return {
+                "ok": True,
+                "provider": "lm_studio",
+                "model": "qwen3.5-4b",
+                "content": "Nice to meet you, Alex! What can I get for you today?",
+                "tool_calls": [],
+                "finish_reason": "stop",
+            }
+        if "CUSTOMER MESSAGE:\nAdd one Black Coffee." in last_user:
+            return {
+                "ok": True,
+                "provider": "lm_studio",
+                "model": "qwen3.5-4b",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "ca_1",
+                        "name": "find_and_order_items",
+                        "arguments": {"items": [{"query": "Black Coffee", "quantity": 1}]},
+                    }
+                ],
+                "finish_reason": "tool_calls",
+            }
+        # Customer B asks what name was given earlier: answer strictly from supplied messages
+        joined_history = json.dumps(kwargs.get("messages") or [], ensure_ascii=False)
+        if "Alex" in joined_history:
+            return {
+                "ok": True,
+                "provider": "lm_studio",
+                "model": "qwen3.5-4b",
+                "content": "You told me your name is Alex.",
+                "tool_calls": [],
+                "finish_reason": "stop",
+            }
+        return {
+            "ok": True,
+            "provider": "lm_studio",
+            "model": "qwen3.5-4b",
+            "content": "We are starting a fresh order, so you haven't shared your name yet. How can I help you today?",
+            "tool_calls": [],
+            "finish_reason": "stop",
+        }
+
+    with patch.object(conversation_engine.model_adapter, "generate_with_tools", side_effect=_fake_lm_studio):
+        ra1 = client.post("/message", json={"message": "My name is Alex.", "session_id": sid_a}).json()
+        ra2 = client.post("/message", json={"message": "Add one Black Coffee.", "session_id": sid_a}).json()
+
+    assert "Alex" in ra1["message"]
+    assert ra2["data"]["cart_count"] == 1
+    assert len(conversation_engine.memory_manager.get_memory(sid_a).build_history_messages(max_turns=12)) >= 4
+
+    # Customer B presses Touch to Start -> GET / POST /session/start
+    sid_b = client.post("/session/start").json()["session_id"]
+    assert sid_b != sid_a
+    cart_b = client.get(f"/cart?session_id={sid_b}").json()
+    assert cart_b["itemCount"] == 0 and cart_b["cart"] == []
+    assert conversation_engine.memory_manager.get_memory(sid_b).build_history_messages(max_turns=12) == []
+
+    captured_calls.clear()
+    with patch.object(conversation_engine.model_adapter, "generate_with_tools", side_effect=_fake_lm_studio):
+        rb = client.post("/message", json={"message": "What did I tell you my name was?", "session_id": sid_b}).json()
+
+    assert len(captured_calls) == 1
+    b_payload_str = json.dumps(captured_calls[0], ensure_ascii=False)
+    assert "Alex" not in b_payload_str
+    assert "Black Coffee" not in json.dumps(captured_calls[0]["messages"], ensure_ascii=False)
+    assert len(captured_calls[0]["messages"]) == 1  # Zero Layer B history turns from A
+    assert "LIVE AUTHORITATIVE CART:empty" in captured_calls[0]["messages"][0]["content"]
+    assert rb["data"]["cart_count"] == 0
+    assert "Alex" not in rb["message"]
+    # Session A remains isolated and intact
+    assert client.get(f"/cart?session_id={sid_a}").json()["itemCount"] == 1
+
+
+def test_menu_navigation_depth_direct_section_vs_subcategories(monkeypatch):
+    """
+    Verifies taxonomy-driven navigation depth across Meals, Sweets, Curries, Beverages,
+    single-section Breads collapse, genuine multi-section Starters subcategories, and specific items.
+    """
+    monkeypatch.setenv("PRASADAM_FAST_POST_TOOL_REPLY", "true")
+    monkeypatch.setenv("PRASADAM_FAST_BROWSE_REPLY", "true")
+
+    # 1. Section requests that overlap macro-group names must land directly on menu_items
+    #    even if the LLM passes target_screen='subcategories' after browsing the query,
+    #    or relies on browse fallback navigation.
+    section_cases = [
+        ("What do you have in meals?", "meals", "meals_and_rice", "meals", "South Meals"),
+        ("What do you have in sweets?", "sweets", "beverages_and_sweets", "sweet_items", "Jamoon"),
+        ("Show me the curries.", "curries", "curries_and_main_course", "indian_curries", "Curry"),
+        ("Show me the beverages.", "beverages", "beverages_and_sweets", "hot_beverages", "Coffee"),
+    ]
+
+    for idx, (utterance, query_txt, parent_cat, expected_sec, expected_spoken_token) in enumerate(section_cases):
+        # Pattern A: browse_or_search_menu(query=...) + navigate_kiosk(subcategories, parent_cat)
+        sid_a = client.post("/session/start").json()["session_id"]
+        scripted_a = [
+            {
+                "ok": True,
+                "provider": "gemini",
+                "model": "mock",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"b_{idx}",
+                        "name": "browse_or_search_menu",
+                        "arguments": {"mode": "browse", "query": query_txt, "category_id": parent_cat},
+                    },
+                    {
+                        "id": f"n_{idx}",
+                        "name": "navigate_kiosk",
+                        "arguments": {"target_screen": "subcategories", "category_id": parent_cat},
+                    },
+                ],
+                "provider_opaque": {},
+                "finish_reason": "STOP",
+                "error": None,
+            }
+        ]
+        with patch.object(conversation_engine.model_adapter, "generate_with_tools", side_effect=scripted_a):
+            res_a = client.post("/message", json={"message": utterance, "session_id": sid_a, "screen": "categories"}).json()
+
+        assert res_a["screen"] == "menu_items", f"{utterance} -> {res_a}"
+        assert res_a["intent"] == "show_section"
+        assert res_a["data"]["section_id"] == expected_sec
+        assert res_a["data"]["category_id"] == parent_cat
+        assert res_a["actions"] == [
+            {
+                "type": "navigate",
+                "payload": {
+                    "screen": "menu_items",
+                    "section_id": expected_sec,
+                    "category_id": parent_cat,
+                },
+            }
+        ]
+        assert expected_spoken_token.lower() in res_a["message"].lower()
+
+        # Pattern B: browse_or_search_menu(query=...) only (fallback navigation)
+        sid_b = client.post("/session/start").json()["session_id"]
+        scripted_b = [
+            {
+                "ok": True,
+                "provider": "gemini",
+                "model": "mock",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"fb_{idx}",
+                        "name": "browse_or_search_menu",
+                        "arguments": {"mode": "browse", "query": query_txt},
+                    }
+                ],
+                "provider_opaque": {},
+                "finish_reason": "STOP",
+                "error": None,
+            }
+        ]
+        with patch.object(conversation_engine.model_adapter, "generate_with_tools", side_effect=scripted_b):
+            res_b = client.post("/message", json={"message": utterance, "session_id": sid_b, "screen": "categories"}).json()
+
+        assert res_b["screen"] == "menu_items"
+        assert res_b["intent"] == "show_section"
+        assert res_b["data"]["section_id"] == expected_sec
+        assert res_b["actions"][0]["payload"]["section_id"] == expected_sec
+
+    # 2. Single-section macro-group ('indian_breads' -> 'indian_breads_roti') collapses automatically
+    sid_bread = client.post("/session/start").json()["session_id"]
+    with patch.object(
+        conversation_engine.model_adapter,
+        "generate_with_tools",
+        return_value={
+            "ok": True,
+            "provider": "gemini",
+            "model": "mock",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "br_1",
+                    "name": "navigate_kiosk",
+                    "arguments": {"target_screen": "subcategories", "category_id": "indian_breads"},
+                }
+            ],
+            "provider_opaque": {},
+            "finish_reason": "STOP",
+            "error": None,
+        },
+    ):
+        res_bread = client.post("/message", json={"message": "Show me Indian breads.", "session_id": sid_bread, "screen": "categories"}).json()
+    assert res_bread["screen"] == "menu_items"
+    assert res_bread["intent"] == "show_section"
+    assert res_bread["data"]["section_id"] == "indian_breads_roti"
+    assert "Indian Breads" in res_bread["message"] or "Roti" in res_bread["message"]
+
+    # 3. Genuine multi-section macro-group ('starters_and_sides') preserves subcategories
+    #    and speaks the subsections rather than unrelated individual dishes.
+    sid_starters = client.post("/session/start").json()["session_id"]
+    with patch.object(
+        conversation_engine.model_adapter,
+        "generate_with_tools",
+        return_value={
+            "ok": True,
+            "provider": "gemini",
+            "model": "mock",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "st_1",
+                    "name": "browse_or_search_menu",
+                    "arguments": {"mode": "browse", "query": "starters", "category_id": "starters_and_sides"},
+                },
+                {
+                    "id": "st_2",
+                    "name": "navigate_kiosk",
+                    "arguments": {"target_screen": "subcategories", "category_id": "starters_and_sides"},
+                },
+            ],
+            "provider_opaque": {},
+            "finish_reason": "STOP",
+            "error": None,
+        },
+    ):
+        res_starters = client.post("/message", json={"message": "What starters do you have?", "session_id": sid_starters, "screen": "categories"}).json()
+
+    assert res_starters["screen"] == "subcategories"
+    assert res_starters["intent"] == "show_category"
+    assert res_starters["data"]["category_id"] == "starters_and_sides"
+    assert "section_id" not in res_starters["data"]
+    assert res_starters["actions"] == [
+        {"type": "navigate", "payload": {"screen": "subcategories", "category_id": "starters_and_sides"}}
+    ]
+    assert "Chinese Starters" in res_starters["message"]
+    assert "Indian Starters" in res_starters["message"]
+    assert "₹" not in res_starters["message"]
+
+    # 4. Specific item request still adds directly or navigates to product details without disruption
+    sid_item = client.post("/session/start").json()["session_id"]
+    with patch.object(
+        conversation_engine.model_adapter,
+        "generate_with_tools",
+        return_value={
+            "ok": True,
+            "provider": "gemini",
+            "model": "mock",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "it_1",
+                    "name": "find_and_order_items",
+                    "arguments": {"items": [{"query": "Ghee Roast Masala Dosa", "quantity": 1}]},
+                }
+            ],
+            "provider_opaque": {},
+            "finish_reason": "STOP",
+            "error": None,
+        },
+    ):
+        res_item = client.post("/message", json={"message": "Give me one Ghee Roast Masala Dosa.", "session_id": sid_item, "screen": "categories"}).json()
+
+    assert res_item["intent"] == "add_to_cart"
+    assert res_item["data"]["cart_count"] == 1
+    assert res_item["data"]["cart"][0]["id"] == "ghee_roast_masala_dosa"
+
+
+
+
 
 
 

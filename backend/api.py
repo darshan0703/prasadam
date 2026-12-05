@@ -3,11 +3,17 @@ import re
 import json
 import uuid
 import time
+import queue
+import base64
 import shutil
+import asyncio
 import tempfile
 import subprocess
 import threading
+import contextvars
 import logging
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
@@ -25,6 +31,7 @@ logger = logging.getLogger("prasadam.api")
 
 from fastapi import FastAPI, HTTPException, Header, Query, Request, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -32,10 +39,12 @@ from conversation_service import (
     PrasadamConversationEngine,
     MessageRequest,
     KioskResponse,
+    TurnCancelledError,
     calculate_cart_totals,
     apply_cart_actions,
 )
-from tts_service import kokoro_tts, ElevenLabsAPIError, GoogleCloudTTSAPIError
+from tts_service import kokoro_tts, KokoroTTSAPIError, GoogleCloudTTSAPIError
+from multilingual_stt_service import multilingual_stt_service
 from perf_instrumentation import (
     is_perf_enabled,
     perf_logger,
@@ -46,18 +55,21 @@ from perf_instrumentation import (
     get_current_perf_record,
     sanitize_interaction_id,
     build_compact_header_payload,
+    log_sla_breach_if_needed,
 )
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Startup/shutdown lifecycle: pre-warms Google Cloud Kannada greeting cache asynchronously."""
+    """Startup/shutdown lifecycle: pre-warms Kokoro English TTS, Google Cloud TTS, Whisper, and LLM prefix cache."""
     def _warm():
+        kokoro_tts.warm_up()
+        logger.info("Pre-warmed Kokoro English TTS (%s) and greeting audio caches.", kokoro_tts.default_voice)
+        multilingual_stt_service.warm_up_english_model()
         try:
-            kokoro_tts.synthesize_with_metadata("ನಮಸ್ಕಾರ! ಪ್ರಸಾದಂಗೆ ಸ್ವಾಗತ. ನಿಮಗೆ ಏನು ಬೇಕು?")
-            logger.info("Pre-warmed Google Cloud TTS welcome greeting cache successfully.")
+            conversation_engine.warm_prefix_cache()
         except Exception as e:
-            logger.warning("Greeting cache pre-warm notice: %s", e)
+            logger.warning("LLM prefix cache warmup notice: %s", e)
 
     threading.Thread(target=_warm, daemon=True).start()
     yield
@@ -1020,11 +1032,18 @@ def handle_conversation_message(request: MessageRequest, raw_req: Request = None
             cart_items=cart_items,
             orders_store=order_records,
             language_preference=request.language_preference,
+            detected_language=request.detected_language,
+            stt_metadata=request.stt_metadata,
             screen_context=screen_context,
             cart_mutator=_mutate_session_cart,
             input_modality=request.input_modality,
             ui_context=merged_ui_ctx,
             interaction_id=perf_rec.interaction_id if perf_rec else request.interaction_id,
+            interrupted_assistant_context=(
+                request.interrupted_assistant_context.model_dump()
+                if request.interrupted_assistant_context is not None
+                else None
+            ),
         )
 
         # Keep tracked screen snapshot aligned if tool-driven navigation occurred
@@ -1084,6 +1103,300 @@ def handle_conversation_message(request: MessageRequest, raw_req: Request = None
         end_perf_context(rebound_tok)
 
 
+def _persist_session_screen_for_response(
+    *,
+    session_id: str,
+    response: KioskResponse,
+    screen_context: Dict[str, Any],
+    perf_rec: Optional[Any] = None,
+) -> None:
+    if response.screen and response.screen != "previous":
+        with perf_span("database", "persist_session_screen"):
+            t_sc0 = time.perf_counter()
+            with cart_lock:
+                prev_seq = session_screens.get(session_id, {}).get("seq", 0)
+                nav_extra = dict(screen_context)
+                if response.screen in ("home", "categories"):
+                    for k in ("section_id", "section", "category_id", "category", "item_id"):
+                        nav_extra.pop(k, None)
+                elif response.screen == "subcategories":
+                    for k in ("section_id", "section", "item_id"):
+                        nav_extra.pop(k, None)
+                for key in ("section_id", "category_id", "item_id"):
+                    if response.data.get(key) is not None:
+                        nav_extra[key] = response.data[key]
+                session_screens[session_id] = {
+                    "screen": response.screen,
+                    "seq": prev_seq,
+                    "extra": nav_extra,
+                    "updated_at": time.time(),
+                }
+            if perf_rec is not None:
+                perf_rec.record_db_query("persist_session_screen", (time.perf_counter() - t_sc0) * 1000.0, count=1)
+
+
+@app.post("/message/stream")
+def handle_conversation_message_stream(request: MessageRequest, raw_req: Request = None):
+    """
+    Streaming NDJSON conversational endpoint for sub-3s customer-perceived response.
+    Emits:
+      - {"type": "pos_state", ...} immediately when deterministic POS tools complete
+      - {"type": "waiting_ack", ...} optional neutral filler if slow > threshold before first audio
+      - {"type": "audio_chunk", ...} base64 WAV audio per verified speech clause as ready
+      - {"type": "tts_reset"} if factual repair rewrote text after an earlier non-numeric clause
+      - {"type": "complete", "response": ..., "perf": ...}
+    """
+    t_stream_start = time.perf_counter()
+    raw_iid = (
+        request.interaction_id
+        or (raw_req.headers.get("x-interaction-id") if raw_req else None)
+    )
+    session_id = _resolve_session_id(
+        body_session_id=request.session_id,
+        header_session_id=raw_req.headers.get("x-session-id") if raw_req else None,
+    )
+    started = start_perf_context(
+        interaction_id=sanitize_interaction_id(raw_iid) if raw_iid else None,
+        session_id=session_id,
+    )
+    perf_rec = started[0] if started is not None else get_current_perf_record()
+    stream_tok = started[1] if started is not None else None
+    if perf_rec is not None:
+        perf_rec.session_id = session_id
+
+    tracked_entry = session_screens.get(session_id, {})
+    tracked_screen = tracked_entry.get("screen") or "home"
+    screen_context = tracked_entry.get("extra") or {}
+    req_screen = request.screen if (request.screen and not str(request.screen).startswith("/")) else None
+    current_screen = req_screen or tracked_screen
+    merged_ui_ctx = {**screen_context, **(request.ui_context or {})}
+
+    with cart_lock:
+        if request.cart_items is not None and not session_carts.get(session_id):
+            session_carts[session_id] = list(request.cart_items)
+        if session_id not in session_carts:
+            session_carts[session_id] = []
+        cart_items = list(request.cart_items) if request.cart_items is not None else list(session_carts[session_id])
+
+    def _mutate_session_cart(actions: List[Dict[str, Any]]) -> Dict[str, Any]:
+        with cart_lock:
+            if request.cart_items is not None and not session_carts.get(session_id):
+                session_carts[session_id] = list(request.cart_items)
+            if session_id not in session_carts:
+                session_carts[session_id] = []
+            snapshot = apply_cart_actions(session_carts[session_id], actions, ALL_ITEMS_BY_ID)
+            session_carts[session_id] = list(snapshot["cart"])
+            return snapshot
+
+    ev_q: "queue.Queue[Optional[tuple[str, Dict[str, Any]]]]" = queue.Queue()
+    abort_event = threading.Event()
+
+    def _emit_event(ev_type: str, payload: Dict[str, Any]) -> None:
+        if not abort_event.is_set():
+            ev_q.put((ev_type, payload))
+
+    result_box: Dict[str, Any] = {}
+
+    def _run_engine() -> None:
+        re_tok = None
+        if perf_rec is not None and get_current_perf_record() is not perf_rec:
+            re_started = start_perf_context(interaction_id=perf_rec.interaction_id, session_id=session_id)
+            if re_started is not None:
+                re_tok = re_started[1]
+        try:
+            resp = conversation_engine.process_message_stream(
+                message=request.message,
+                session_id=session_id,
+                current_screen=current_screen,
+                cart_items=cart_items,
+                orders_store=order_records,
+                language_preference=request.language_preference,
+                detected_language=request.detected_language,
+                stt_metadata=request.stt_metadata,
+                screen_context=screen_context,
+                cart_mutator=_mutate_session_cart,
+                input_modality=request.input_modality,
+                ui_context=merged_ui_ctx,
+                interaction_id=perf_rec.interaction_id if perf_rec else request.interaction_id,
+                emit_event=_emit_event,
+                cancel_check=abort_event.is_set,
+                interrupted_assistant_context=(
+                    request.interrupted_assistant_context.model_dump()
+                    if request.interrupted_assistant_context is not None
+                    else None
+                ),
+            )
+            result_box["response"] = resp
+        except TurnCancelledError:
+            result_box["cancelled"] = True
+        except Exception as exc:
+            result_box["error"] = exc
+        finally:
+            end_perf_context(re_tok)
+            ev_q.put(None)
+
+    async def _ndjson_iter():
+        first_audio_ms: Optional[float] = None
+        slow_ack_sent = False
+        iter_tok = None
+        if perf_rec is not None and get_current_perf_record() is not perf_rec:
+            re_iter = start_perf_context(interaction_id=perf_rec.interaction_id, session_id=session_id)
+            if re_iter is not None:
+                iter_tok = re_iter[1]
+        try:
+            raw_ack_ms = (os.getenv("PRASADAM_SLOW_ACK_MS") or "3200").strip()
+            try:
+                slow_ack_ms = float(raw_ack_ms)
+            except ValueError:
+                slow_ack_ms = 3200.0
+
+            worker = threading.Thread(target=_run_engine, daemon=True)
+            worker.start()
+
+            tts_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tts_clause")
+            pending_tts: "deque[tuple[Any, str, Dict[str, Any]]]" = deque()
+            non_tts_events: "deque[tuple[str, Dict[str, Any]]]" = deque()
+            stream_done = False
+
+            def _submit_clause(clause_text: str):
+                ctx = contextvars.copy_context()
+                return tts_pool.submit(ctx.run, kokoro_tts.synthesize_with_metadata, clause_text)
+
+            try:
+                while not stream_done or pending_tts or non_tts_events:
+                    if raw_req is not None and await raw_req.is_disconnected():
+                        abort_event.set()
+                        break
+
+                    # 1. Drain all currently queued events so multiple TTS clauses start synthesizing concurrently
+                    while True:
+                        try:
+                            item = ev_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if item is None:
+                            stream_done = True
+                            break
+                        ev_type, payload = item
+                        if ev_type == "tts_clause":
+                            clause_text = (payload.get("text") or "").strip()
+                            if clause_text and not abort_event.is_set():
+                                pending_tts.append((_submit_clause(clause_text), clause_text, payload))
+                        elif ev_type == "tts_reset":
+                            for fut, _, _ in pending_tts:
+                                fut.cancel()
+                            pending_tts.clear()
+                            non_tts_events.append((ev_type, payload))
+                        else:
+                            non_tts_events.append((ev_type, payload))
+
+                    # 2. Emit non-TTS control events (pos_state, tts_reset) immediately
+                    while non_tts_events:
+                        ev_type, payload = non_tts_events.popleft()
+                        yield (json.dumps({"type": ev_type, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
+
+                    # 3. Yield oldest pending TTS chunk once ready without blocking client disconnect detection
+                    if pending_tts:
+                        head_fut, clause_text, payload = pending_tts[0]
+                        if not head_fut.done():
+                            await asyncio.sleep(0.025)
+                            continue
+                        pending_tts.popleft()
+                        try:
+                            tts_meta = head_fut.result()
+                            if first_audio_ms is None:
+                                first_audio_ms = (time.perf_counter() - t_stream_start) * 1000.0
+                            chunk_ev = {
+                                "type": "audio_chunk",
+                                "chunk_index": payload.get("chunk_index", 0),
+                                "text": clause_text,
+                                "audio_b64": base64.b64encode(tts_meta["audio_bytes"]).decode("ascii"),
+                                "content_type": tts_meta.get("content_type", "audio/wav"),
+                                "engine": tts_meta.get("engine"),
+                                "voice": tts_meta.get("voice"),
+                                "lang": tts_meta.get("lang", payload.get("language", "en")),
+                                "tts_first_audio_ms": round(first_audio_ms, 1) if first_audio_ms is not None else None,
+                            }
+                            yield (json.dumps(chunk_ev, ensure_ascii=False) + "\n").encode("utf-8")
+                        except (KokoroTTSAPIError, GoogleCloudTTSAPIError, Exception) as tts_exc:
+                            logger.warning("Streamed clause TTS error (falling back cleanly to client /tts): %s", tts_exc)
+                        continue
+
+                    if stream_done:
+                        break
+
+                    await asyncio.sleep(0.03)
+                    elapsed_ms = (time.perf_counter() - t_stream_start) * 1000.0
+                    if slow_ack_ms > 0 and not slow_ack_sent and first_audio_ms is None and elapsed_ms >= slow_ack_ms:
+                        slow_ack_sent = True
+                        is_kn_req = bool(
+                            re.search(r"[\u0C80-\u0CFF]", request.message or "")
+                            or (request.detected_language or "").lower().startswith("kn")
+                            or (request.language_preference or "").lower().startswith("kn")
+                        )
+                        ack_text = "ದಯವಿಟ್ಟು ಒಂದು ಕ್ಷಣ ನಿರೀಕ್ಷಿಸಿ." if is_kn_req else "One moment please."
+                        ack_payload: Dict[str, Any] = {"type": "waiting_ack", "text": ack_text, "elapsed_ms": round(elapsed_ms, 1)}
+                        try:
+                            ack_meta = await asyncio.to_thread(kokoro_tts.synthesize_with_metadata, ack_text)
+                            ack_payload["audio_b64"] = base64.b64encode(ack_meta["audio_bytes"]).decode("ascii")
+                            ack_payload["content_type"] = ack_meta.get("content_type", "audio/wav")
+                        except Exception:
+                            pass
+                        if not abort_event.is_set():
+                            yield (json.dumps(ack_payload, ensure_ascii=False) + "\n").encode("utf-8")
+            finally:
+                abort_event.set()
+                for fut, _, _ in pending_tts:
+                    fut.cancel()
+                tts_pool.shutdown(wait=False, cancel_futures=True)
+
+            if result_box.get("cancelled") or (raw_req is not None and await raw_req.is_disconnected()):
+                return
+            worker.join(timeout=1.0)
+            if "error" in result_box:
+                err_ev = {"type": "error", "message": str(result_box["error"])}
+                yield (json.dumps(err_ev, ensure_ascii=False) + "\n").encode("utf-8")
+                return
+            if "response" not in result_box:
+                return
+
+            resp: KioskResponse = result_box["response"]
+            _persist_session_screen_for_response(
+                session_id=session_id,
+                response=resp,
+                screen_context=screen_context,
+                perf_rec=perf_rec,
+            )
+            total_stream_ms = (time.perf_counter() - t_stream_start) * 1000.0
+            perf_summary = None
+            if perf_rec is not None:
+                perf_rec.record_endpoint(path="/message/stream", method="POST", status_code=200, duration_ms=total_stream_ms)
+                perf_summary = json.loads(build_compact_header_payload(perf_rec, "/message/stream"))
+                check_ms = first_audio_ms if first_audio_ms is not None else total_stream_ms
+                log_sla_breach_if_needed(
+                    interaction_id=perf_rec.interaction_id,
+                    first_audio_ms=check_ms,
+                    threshold_ms=3000.0,
+                    stages_ms=perf_summary.get("stages_ms"),
+                )
+            complete_ev = {
+                "type": "complete",
+                "response": resp.model_dump(),
+                "perf": perf_summary,
+                "first_audio_ms": round(first_audio_ms, 1) if first_audio_ms is not None else None,
+                "total_ms": round(total_stream_ms, 1),
+            }
+            yield (json.dumps(complete_ev, ensure_ascii=False) + "\n").encode("utf-8")
+        finally:
+            end_perf_context(iter_tok)
+            end_perf_context(stream_tok)
+
+    headers = {"Cache-Control": "no-cache"}
+    if perf_rec is not None:
+        headers["X-Interaction-ID"] = perf_rec.interaction_id
+    return StreamingResponse(_ndjson_iter(), media_type="application/x-ndjson", headers=headers)
+
+
 # ==============================================================================
 # Text to Speech (TTS) Endpoint
 # ==============================================================================
@@ -1130,11 +1443,11 @@ def text_to_speech(request: Dict[str, Any], raw_req: Request = None):
                 media_type=media_type,
                 headers=headers,
             )
-    except ElevenLabsAPIError as e:
-        logger.error("ElevenLabs TTS API error (HTTP %s): %s", e.status_code, e.message)
-        status_code = e.status_code if e.status_code in (400, 401, 402, 403, 404, 429, 503) else 502
+    except KokoroTTSAPIError as e:
+        logger.error("Kokoro TTS error (HTTP %s): %s", e.status_code, e.message)
+        status_code = e.status_code if e.status_code in (400, 404, 500, 502, 503) else 500
         return Response(
-            content=json.dumps({"error": f"ElevenLabs API error ({e.status_code}): {e.message}"}).encode(),
+            content=json.dumps({"error": f"Kokoro TTS error ({e.status_code}): {e.message}"}).encode(),
             media_type="application/json",
             status_code=status_code,
         )
@@ -1149,20 +1462,20 @@ def text_to_speech(request: Dict[str, Any], raw_req: Request = None):
     except Exception as e:
         logger.error("TTS GENERATION ERROR: %s", repr(e), exc_info=True)
         return Response(
-            content=f"TTS generation failed: {e}".encode(),
-            media_type="text/plain",
+            content=json.dumps({"error": f"TTS generation failed: {e}"}).encode(),
+            media_type="application/json",
             status_code=500,
         )
 
 
 @app.get("/tts/status")
 def tts_status():
-    """Returns TTS dual-engine status and diagnostic information."""
+    """Returns TTS engine status and diagnostic information."""
     status = kokoro_tts.get_status()
     logger.info(
-        "INCOMING /tts/status -> active_engine=%s, primary=%s, kokoro_enabled=%s, elevenlabs_verified=%s, google_tts_ready=%s",
+        "INCOMING /tts/status -> active_engine=%s, primary=%s, kokoro_enabled=%s, voice=%s, google_tts_ready=%s",
         status.get("active_engine"), status.get("primary_provider"),
-        status.get("kokoro_enabled"), status.get("elevenlabs", {}).get("verification_status"),
+        status.get("kokoro_enabled"), status.get("default_voice"),
         status.get("google_tts", {}).get("available")
     )
     return status
@@ -1175,15 +1488,17 @@ def tts_status():
 @app.post("/stt")
 async def speech_to_text(file: UploadFile = File(...), language: Optional[str] = None, raw_req: Request = None):
     """
-    Accepts uploaded audio blob from frontend microphone, converts via ffmpeg,
-    and transcribes using multilingual Whisper (base) supporting Kannada and English.
+    Accepts uploaded audio blob from frontend microphone, normalizes to 16 kHz mono PCM,
+    and transcribes via the unified multilingual Whisper STT pipeline.
+    When `language` is omitted or 'auto', runs native per-utterance language detection.
     """
-    ffmpeg_bin = shutil.which("ffmpeg") or "/Users/pavan/.local/bin/ffmpeg"
-    whisper_bin = "/Users/pavan/Downloads/Intelligent-agent/backend/venv/bin/whisper"
-
     audio_bytes = await file.read()
+    if raw_req is not None and await raw_req.is_disconnected():
+        return {"success": False, "cancelled": True, "message": "Request cancelled."}
     if not audio_bytes:
         return {"success": False, "message": "Uploaded audio file is empty."}
+    if len(audio_bytes) > 10 * 1024 * 1024:
+        return {"success": False, "message": "Uploaded audio exceeds maximum allowed size (10 MB)."}
 
     orig_ext = "webm"
     if file.filename and "." in file.filename:
@@ -1196,54 +1511,60 @@ async def speech_to_text(file: UploadFile = File(...), language: Optional[str] =
         elif "wav" in file.content_type:
             orig_ext = "wav"
 
-    try:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            in_file = temp_path / f"raw_audio.{orig_ext}"
-            wav_file = temp_path / "converted.wav"
-            in_file.write_bytes(audio_bytes)
+    t_stt0 = time.perf_counter()
+    stt_ctx = contextvars.copy_context()
 
-            # Convert uploaded audio to 16 kHz mono WAV
-            t_stt0 = time.perf_counter()
-            with perf_span("stt", "ffmpeg_audio_convert", meta={"input_bytes": len(audio_bytes), "ext": orig_ext}):
-                conv = subprocess.run([
-                    ffmpeg_bin, "-y", "-i", str(in_file),
-                    "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_file)
-                ], capture_output=True, text=True, timeout=15)
+    def _run_stt():
+        with perf_span("stt", "whisper_transcribe", meta={"input_bytes": len(audio_bytes), "ext": orig_ext, "language": language or "auto"}):
+            return multilingual_stt_service.transcribe_audio(
+                audio_bytes=audio_bytes,
+                filename=f"raw_audio.{orig_ext}",
+                language=language,
+            )
 
-            if conv.returncode != 0 or not wav_file.exists():
-                return {"success": False, "message": f"Audio conversion failed: {conv.stderr}"}
+    result = await asyncio.to_thread(stt_ctx.run, _run_stt)
 
-            if os.path.exists(whisper_bin):
-                cmd = [
-                    whisper_bin, str(wav_file),
-                    "--model", "base",
-                    "--output_dir", str(temp_path),
-                    "--output_format", "txt"
-                ]
-                if language:
-                    cmd.extend(["--language", language])
+    if result.get("success"):
+        transcript = result.get("text", "")
+        perf_rec = get_current_perf_record()
+        if perf_rec:
+            perf_rec.record_stt({
+                "duration_ms": round((time.perf_counter() - t_stt0) * 1000.0, 3),
+                "audio_bytes": len(audio_bytes),
+                "transcript_chars": len(transcript),
+                "detected_language": result.get("detected_language"),
+                "stt_model": result.get("model"),
+            })
 
-                with perf_span("stt", "whisper_cli_transcribe"):
-                    whisper_res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    return result
 
-                txt_file = temp_path / "converted.txt"
-                if txt_file.exists():
-                    transcript = txt_file.read_text().strip()
-                    perf_rec = get_current_perf_record()
-                    if perf_rec:
-                        perf_rec.record_stt({
-                            "duration_ms": round((time.perf_counter() - t_stt0) * 1000.0, 3),
-                            "audio_bytes": len(audio_bytes),
-                            "transcript_chars": len(transcript),
-                        })
-                    return {"success": True, "text": transcript}
 
-            return {"success": False, "message": "Whisper transcription engine not available."}
-    except subprocess.TimeoutExpired:
-        return {"success": False, "message": "Speech recognition timed out."}
-    except Exception as e:
-        return {"success": False, "message": f"Speech recognition failed: {str(e)}"}
+class BargeInCheckRequest(BaseModel):
+    transcript: str
+    assistant_spoken_text: str = ""
+
+
+class EndpointCheckRequest(BaseModel):
+    transcript: str
+
+
+@app.post("/voice/barge-in-check")
+async def voice_barge_in_check(request: BargeInCheckRequest):
+    """Classifies a short mid-playback utterance as BACKCHANNEL vs INTERRUPT via the configured LLM."""
+    return await asyncio.to_thread(
+        conversation_engine.classify_barge_in_utterance,
+        transcript=request.transcript,
+        assistant_spoken_text=request.assistant_spoken_text,
+    )
+
+
+@app.post("/voice/endpoint-check")
+async def voice_endpoint_check(request: EndpointCheckRequest):
+    """Classifies whether a paused customer transcript appears COMPLETE vs INCOMPLETE via the configured LLM."""
+    return await asyncio.to_thread(
+        conversation_engine.classify_endpoint_completeness,
+        transcript=request.transcript,
+    )
 
 
 if __name__ == "__main__":

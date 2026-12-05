@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { speakText, stopSpeaking, isSpeaking, resumeBlockedAudio } from "./ttsService";
+import { speakText, stopSpeaking, isSpeaking, resumeBlockedAudio, createStreamAudioPlayer } from "./ttsService";
+import { downsampleFloat32 } from "./recorderService";
 
 describe("TTS Service - Overlap Prevention and In-Flight Cancellation", () => {
   beforeEach(() => {
@@ -243,6 +244,56 @@ describe("TTS Service - Overlap Prevention and In-Flight Cancellation", () => {
     expect(started).toBe(true);
     expect(onStart).toHaveBeenCalledTimes(1);
     expect(isSpeaking()).toBe(true);
+  });
+
+  it("downsamples 48 kHz PCM to 16 kHz cleanly and preempts waiting_ack when meaningful audio arrives", async () => {
+    const src48k = new Float32Array(4800);
+    for (let i = 0; i < src48k.length; i++) src48k[i] = Math.sin((2 * Math.PI * 440 * i) / 48000);
+    const dst16k = downsampleFloat32(src48k, 48000, 16000);
+    expect(dst16k.length).toBe(1600);
+    const passthrough = downsampleFloat32(dst16k, 16000, 16000);
+    expect(passthrough).toBe(dst16k);
+
+    global.URL.createObjectURL = vi.fn().mockImplementation((b) => `blob:${b.size}`);
+    global.URL.revokeObjectURL = vi.fn();
+    const instances = [];
+    global.Audio = vi.fn().mockImplementation(function () {
+      const a = {
+        play: vi.fn().mockImplementation(() => {
+          a.onplay?.();
+          return Promise.resolve();
+        }),
+        pause: vi.fn(),
+        src: "",
+        preload: "",
+        currentTime: 0,
+        onplay: null,
+        onended: null,
+        onerror: null,
+      };
+      instances.push(a);
+      return a;
+    });
+
+    const chunkTexts = [];
+    const player = createStreamAudioPlayer({
+      interactionId: null,
+      onChunkText: (txt, meta) => chunkTexts.push({ txt, isWaitingAck: meta?.isWaitingAck }),
+    });
+    const fakeB64 = btoa("RIFF0000WAVEfmt ");
+    player.enqueueAudioChunk({ chunk_index: -1, text: "One moment please.", audio_b64: fakeB64, isWaitingAck: true });
+    expect(instances.length).toBe(1);
+    const waitingAudio = instances[0];
+
+    // Meaningful chunk arrives while waiting_ack is playing -> must pause waiting_ack and start meaningful chunk immediately
+    player.enqueueAudioChunk({ chunk_index: 0, text: "Added 1x Idli.", audio_b64: fakeB64 });
+    expect(waitingAudio.pause).toHaveBeenCalled();
+    expect(instances.length).toBe(2);
+    expect(chunkTexts).toEqual([
+      { txt: "One moment please.", isWaitingAck: true },
+      { txt: "Added 1x Idli.", isWaitingAck: false },
+    ]);
+    player.markStreamEnded();
   });
 });
 

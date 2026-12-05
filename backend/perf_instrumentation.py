@@ -379,6 +379,17 @@ class InteractionPerfRecord:
                 3,
             )
             total_backend_processing_ms = round(message_ep_ms + tts_ep_ms + stt_total_ms, 3)
+            pos_execution_ms = round(tool_total_ms + cart_total_ms + match_total_ms, 3)
+            tts_first_vals = [
+                float(t["tts_first_audio_ms"])
+                for t in self.tts_syntheses
+                if t.get("tts_first_audio_ms") is not None
+            ]
+            tts_first_audio_ms = round(tts_first_vals[0], 3) if tts_first_vals else (
+                round(float(self.tts_syntheses[0].get("duration_ms") or 0.0), 3)
+                if self.tts_syntheses
+                else None
+            )
 
             # Identify slowest atomic operation across all recorded leaf spans (excluding aggregate wrappers)
             leaf_candidates = [
@@ -425,6 +436,10 @@ class InteractionPerfRecord:
                     else None
                 )
             )
+            draft_rounds_total = sum(int(c.get("draft_rounds") or 0) for c in self.llm_calls)
+            draft_n_total = sum(int(c.get("draft_n") or 0) for c in self.llm_calls)
+            draft_acc_total = sum(int(c.get("draft_n_accepted") or 0) for c in self.llm_calls)
+            draft_kinds = sorted({str(c.get("draft_kind")) for c in self.llm_calls if c.get("draft_kind")})
             request_prep_ms = round(validation_ms + context_load_ms + llm_prep_ms, 3)
             llm_rounds, tool_calling_rounds = self._compute_round_counts()
             provider_provenance = self._build_provider_provenance()
@@ -447,14 +462,23 @@ class InteractionPerfRecord:
                     "database_operations": db_total_ms,
                     "product_matching": match_total_ms,
                     "cart_modification": cart_total_ms,
+                    "pos_execution": pos_execution_ms,
                     "response_generation": response_gen_ms,
                     "response_serialization": serialization_ms,
+                    "tts_first_audio": tts_first_audio_ms,
                     "tts_synthesis": tts_total_ms,
                     "audio_delivery_backend": audio_delivery_backend_ms,
                     "stt_backend": stt_total_ms,
                     "message_endpoint_total": message_ep_ms,
                     "tts_endpoint_total": tts_ep_ms,
                     "total_backend_processing": total_backend_processing_ms,
+                },
+                "mtp_stats": {
+                    "draft_kind": draft_kinds[0] if len(draft_kinds) == 1 else (",".join(draft_kinds) if draft_kinds else None),
+                    "draft_rounds": draft_rounds_total,
+                    "draft_n": draft_n_total,
+                    "draft_n_accepted": draft_acc_total,
+                    "draft_accept_rate": round(draft_acc_total / draft_n_total, 4) if draft_n_total > 0 else None,
                 },
                 "llm_calls": list(self.llm_calls),
                 "llm_call_count": len(self.llm_calls),
@@ -701,6 +725,11 @@ def _compact_llm_call_entry(c: Dict[str, Any]) -> Dict[str, Any]:
     }
     if c.get("ttft_ms") is not None:
         item["ttft_ms"] = c.get("ttft_ms")
+    if c.get("draft_kind") is not None:
+        item["draft_kind"] = c.get("draft_kind")
+        item["draft_rounds"] = c.get("draft_rounds")
+        item["draft_n"] = c.get("draft_n")
+        item["draft_n_accepted"] = c.get("draft_n_accepted")
     if c.get("exposed_tools") is not None:
         item["exposed_tools"] = c.get("exposed_tools")
     return item
@@ -733,6 +762,7 @@ def build_compact_header_payload(rec: InteractionPerfRecord, endpoint_path: str)
                 "voice": t.get("voice"),
                 "lang": t.get("lang"),
                 "duration_ms": t.get("duration_ms"),
+                "tts_first_audio_ms": t.get("tts_first_audio_ms"),
                 "cache_hit": t.get("cache_hit"),
                 "audio_bytes": t.get("audio_bytes"),
                 "provider_http_ms": t.get("provider_http_ms"),
@@ -741,7 +771,42 @@ def build_compact_header_payload(rec: InteractionPerfRecord, endpoint_path: str)
             for t in s["tts_syntheses"]
         ],
         "token_usage": s["token_usage"],
+        "mtp_stats": s.get("mtp_stats", {}),
         "slowest_operation": s["slowest_operation"],
         "notes": s["notes"],
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def log_sla_breach_if_needed(
+    *,
+    interaction_id: str,
+    first_audio_ms: float,
+    threshold_ms: float = 3000.0,
+    stages_ms: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Logs the exact bottleneck stage(s) whenever customer-perceived first audio exceeds 3s."""
+    if first_audio_ms <= threshold_ms:
+        return False
+    stages = dict(stages_ms or {})
+    ranked = sorted(
+        (
+            (k, float(v))
+            for k, v in stages.items()
+            if isinstance(v, (int, float))
+            and k not in {"total_backend_processing", "message_endpoint_total", "tts_endpoint_total"}
+            and float(v) > 0
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    top_str = ", ".join(f"{k}={v:.1f}ms" for k, v in ranked[:4]) or "unknown"
+    perf_logger.warning(
+        "[PERF_SLA_BREACH] interaction=%s first_audio_ms=%.1f target_ms=%.1f exceeded_by=%.1fms top_stages=[%s]",
+        interaction_id,
+        first_audio_ms,
+        threshold_ms,
+        first_audio_ms - threshold_ms,
+        top_str,
+    )
+    return True

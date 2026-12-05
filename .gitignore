@@ -66,3 +66,18 @@ backend/menu_image_research_manifest.json
 backend/menu_item_generation_queue.json
 frontend/src/data/menuItemGenerationQueue.json
 frontend/src/data/menuItemResearchAuditTrail.json
+
+# Logs, Coverage & Local Databases
+*.log
+.coverage
+coverage/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local Model Weights
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth

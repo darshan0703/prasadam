@@ -64,7 +64,7 @@ export async function sendCustomerMessage(
   message,
   sessionId,
   screen = null,
-  languagePreference = "AUTO",
+  languagePreference = "en",
   options = {}
 ) {
   const sid =
@@ -80,8 +80,14 @@ export async function sendCustomerMessage(
     message,
     session_id: sid,
     interaction_id: interactionId,
-    language_preference: languagePreference || "AUTO",
+    language_preference: languagePreference || "en",
   };
+  if (options?.detectedLanguage) {
+    payload.detected_language = options.detectedLanguage;
+  }
+  if (options?.sttMetadata && typeof options.sttMetadata === "object") {
+    payload.stt_metadata = options.sttMetadata;
+  }
   if (screen !== undefined && screen !== null) {
     payload.screen = screen;
   }
@@ -91,8 +97,82 @@ export async function sendCustomerMessage(
   if (options?.uiContext && typeof options.uiContext === "object") {
     payload.ui_context = options.uiContext;
   }
+  if (options?.interruptedAssistantContext && typeof options.interruptedAssistantContext === "object") {
+    payload.interrupted_assistant_context = options.interruptedAssistantContext;
+  }
 
   markPerf(interactionId, "backend_request_start", { modality: options?.inputModality || "unknown" });
+
+  const wantsStream = Boolean(
+    options?.stream &&
+      (options?.onAudioChunk || options?.onPosState || options?.onWaitingAck)
+  );
+  if (wantsStream) {
+    try {
+      const streamResp = await fetch("/message/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-ID": sid,
+          "X-Interaction-ID": interactionId,
+        },
+        body: JSON.stringify(payload),
+        signal: options?.signal,
+      });
+      if (streamResp.ok && streamResp.body && typeof streamResp.body.getReader === "function") {
+        markPerf(interactionId, "backend_response_start", { http_status: streamResp.status, streamed: true });
+        const reader = streamResp.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buf = "";
+        let finalResponse = null;
+
+        const handleNdjsonLine = (rawLine) => {
+          const trimmed = rawLine.trim();
+          if (!trimmed) return;
+          const ev = JSON.parse(trimmed);
+          if (ev.type === "pos_state") {
+            markPerf(interactionId, "pos_confirmed", { intent: ev.intent, cart_count: ev.cart_count });
+            options?.onPosState?.(ev);
+          } else if (ev.type === "waiting_ack") {
+            options?.onWaitingAck?.(ev);
+          } else if (ev.type === "audio_chunk") {
+            options?.onAudioChunk?.(ev);
+          } else if (ev.type === "tts_reset") {
+            options?.onTtsReset?.(ev);
+          } else if (ev.type === "complete") {
+            if (ev.perf) {
+              recordBackendPerf(interactionId, "message", ev.perf);
+            }
+            finalResponse = ev.response;
+          } else if (ev.type === "error") {
+            throw new Error(ev.message || "Streaming conversation failed");
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop() ?? "";
+          for (const ln of lines) {
+            handleNdjsonLine(ln);
+          }
+        }
+        if (buf.trim()) {
+          handleNdjsonLine(buf);
+        }
+        markPerf(interactionId, "backend_response_complete", { streamed: true });
+        if (finalResponse) {
+          return finalResponse;
+        }
+      }
+    } catch (streamErr) {
+      if (streamErr?.name === "AbortError") throw streamErr;
+      // Clean fallback to synchronous /message if /message/stream unavailable in tests/proxy
+    }
+  }
+
   const response = await fetch("/message", {
     method: "POST",
     headers: {
@@ -101,6 +181,7 @@ export async function sendCustomerMessage(
       "X-Interaction-ID": interactionId,
     },
     body: JSON.stringify(payload),
+    signal: options?.signal,
   });
   markPerf(interactionId, "backend_response_start", { http_status: response.status });
 
@@ -117,7 +198,8 @@ export async function sendCustomerMessage(
 export async function sendAudioForTranscription(blob, mimeType = "audio/webm", options = {}) {
   const formData = new FormData();
   let ext = "webm";
-  if (mimeType.includes("mp4")) ext = "m4a";
+  if (mimeType.includes("wav")) ext = "wav";
+  else if (mimeType.includes("mp4")) ext = "m4a";
   else if (mimeType.includes("ogg")) ext = "ogg";
 
   formData.append("file", blob, `audio.${ext}`);
@@ -129,11 +211,23 @@ export async function sendAudioForTranscription(blob, mimeType = "audio/webm", o
     markPerf(iid, "stt_request_start", { audio_bytes: blob?.size || 0 });
   }
 
+  const reqLang =
+    typeof options?.language === "string" &&
+      options.language.trim() &&
+      options.language.trim().toLowerCase() !== "auto"
+      ? options.language.trim()
+      : null;
+
+  const sttUrl = reqLang
+    ? `/stt?language=${encodeURIComponent(reqLang)}`
+    : "/stt";
+
   const t0 = typeof performance !== "undefined" ? performance.now() : 0;
-  const response = await fetch("/stt", {
+  const response = await fetch(sttUrl, {
     method: "POST",
     headers,
     body: formData,
+    signal: options?.signal,
   });
 
   if (!response.ok) {
@@ -145,6 +239,59 @@ export async function sendAudioForTranscription(blob, mimeType = "audio/webm", o
     markPerf(iid, "stt_response_complete", { stt_ms: Number((performance.now() - t0).toFixed(3)) });
   }
   return parsed;
+}
+
+export async function classifyBargeIn(transcript, assistantSpokenText = "", options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 1200);
+  const externalSignal = options?.signal;
+  const onExtAbort = () => controller.abort();
+  externalSignal?.addEventListener?.("abort", onExtAbort, { once: true });
+
+  try {
+    const res = await fetch("/voice/barge-in-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        transcript: transcript || "",
+        assistant_spoken_text: assistantSpokenText || "",
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return { decision: "INTERRUPT" };
+    const data = await res.json();
+    return { decision: data?.decision === "BACKCHANNEL" ? "BACKCHANNEL" : "INTERRUPT" };
+  } catch {
+    return { decision: "INTERRUPT" };
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener?.("abort", onExtAbort);
+  }
+}
+
+export async function checkTurnCompleteness(transcript, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options?.timeoutMs ?? 450);
+  const externalSignal = options?.signal;
+  const onExtAbort = () => controller.abort();
+  externalSignal?.addEventListener?.("abort", onExtAbort, { once: true });
+
+  try {
+    const res = await fetch("/voice/endpoint-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ transcript: transcript || "" }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return { status: "COMPLETE" };
+    const data = await res.json();
+    return { status: data?.status === "INCOMPLETE" ? "INCOMPLETE" : "COMPLETE" };
+  } catch {
+    return { status: "COMPLETE" };
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener?.("abort", onExtAbort);
+  }
 }
 
 function _resolveSessionId(sessionId) {

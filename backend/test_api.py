@@ -767,21 +767,15 @@ def test_order_retrieval_by_number_and_hash():
     assert res_bad.status_code == 404
 
 
-def test_tts_endpoint(monkeypatch=None):
+def test_tts_endpoint():
     from unittest.mock import patch
+    from tts_service import kokoro_tts
     fake_wav = b"RIFF" + b"\x00" * 2000
-    with patch("elevenlabs_service.ElevenLabsTTSService.synthesize", return_value={
-        "audio_bytes": fake_wav,
-        "engine": "elevenlabs",
-        "voice": "EXAVITQu4vr4xnSDxMaL",
-        "lang": "en",
-        "sample_rate": 24000,
-        "content_type": "audio/wav",
-    }):
+    with patch.object(kokoro_tts, "synthesize_english", return_value=fake_wav):
         resp = client.post("/tts", json={"text": "Welcome to The Atom Prasadam"})
         assert resp.status_code == 200
         assert resp.headers.get("content-type") == "audio/wav"
-        assert resp.headers.get("x-tts-engine") == "elevenlabs"
+        assert resp.headers.get("x-tts-engine") == "kokoro"
         assert resp.headers.get("x-sample-rate") == "24000"
         assert resp.content[:4] == b"RIFF"
         assert len(resp.content) > 1000
@@ -791,11 +785,11 @@ def test_tts_status_endpoint():
     resp = client.get("/tts/status")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["primary_provider"] == "elevenlabs"
-    assert data["active_engine"] == "elevenlabs"
+    assert data["primary_provider"] == "kokoro"
     assert data["fallback_provider"] == "none"
-    assert data["kokoro_enabled"] is False
+    assert data["kokoro_enabled"] is True
     assert data["sample_rate"] == 24000
+    assert data["engines"]["english"]["engine"] == "kokoro"
 
 
 def test_tts_empty_request_returns_400():

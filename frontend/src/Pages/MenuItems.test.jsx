@@ -296,5 +296,30 @@ describe("Prasadam Menu Items Page (Compact Grid Design)", () => {
       })
     );
   });
+
+  it("routes back directly to /Categories for single-section macro-groups (indian_breads_roti)", async () => {
+    global.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            success: true,
+            section_id: "indian_breads_roti",
+            items: [{ id: "roti", name: "Roti", price: 30, available: true, is_veg: true }],
+          }),
+      })
+    );
+
+    renderMenuItems(["/menu-items?section=indian_breads_roti"]);
+
+    await waitFor(() => {
+      expect(screen.getByText("Roti")).toBeTruthy();
+    });
+
+    const backBtn = screen.getByRole("button", { name: /Back to Categories/i });
+    fireEvent.click(backBtn);
+
+    expect(mockNavigate).toHaveBeenCalledWith("/Categories");
+  });
 });
 

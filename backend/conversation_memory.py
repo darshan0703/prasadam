@@ -379,8 +379,8 @@ class SessionConversationMemory:
     def build_history_messages(self, max_turns: int = 6) -> List[Dict[str, Any]]:
         """
         Exports completed dialogue turns in chronological alternating user/assistant messages
-        for structured Gemini `contents[]` (Layer B). Preserves compact executed tool outcome
-        notes inside the assistant turn without leaking stale historical carts/screens.
+        for structured Gemini `contents[]` (Layer B). Preserves natural assistant turns without
+        leaking `[POS Tools: ...]` bracketed signatures that local models may imitate as plain text.
         """
         turns = self.dialogue_turns[-max_turns:]
         messages: List[Dict[str, Any]] = []
@@ -396,14 +396,12 @@ class SessionConversationMemory:
                     for tc in t.tool_calls[:4]
                 )
             a_msg = (t.assistant_response or "").strip()
-            if tool_note and a_msg:
-                combined_assistant = f"[POS Tools: {tool_note}]\n{a_msg}"
-            elif a_msg:
+            if a_msg:
                 combined_assistant = a_msg
             elif tool_note:
-                combined_assistant = f"[POS Tools: {tool_note}]"
+                combined_assistant = f"Completed action ({tool_note})."
             else:
-                combined_assistant = "[Responded to customer]"
+                combined_assistant = "Responded to customer."
             messages.append({"role": "assistant", "content": combined_assistant})
         return messages
 

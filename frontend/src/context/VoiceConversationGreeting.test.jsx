@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 import {
   VoiceConversationProvider,
   useVoiceConversation,
-  CANONICAL_KANNADA_GREETING,
+  CANONICAL_ENGLISH_GREETING,
 } from "./VoiceConversationProvider";
 import CompactHeader from "../components/CompactHeader";
 import * as voiceService from "../services/voice/voiceService";
@@ -20,6 +20,7 @@ vi.mock("../services/voice/voiceService", () => ({
   prepareVoiceInput: vi.fn().mockResolvedValue(true),
   setInterruptionHandler: vi.fn(),
   stopVoiceSession: vi.fn(),
+  updateListeningLanguage: vi.fn(),
   isSpeaking: vi.fn().mockReturnValue(false),
   preloadGreetingAudio: vi.fn(),
   isGreetingPreloaded: vi.fn().mockReturnValue(false),
@@ -82,7 +83,7 @@ function TestKioskView() {
   );
 }
 
-describe("Prasadam — Kannada-First Initial Greeting", () => {
+describe("Prasadam — English-First Initial Greeting", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     sessionStorage.clear();
@@ -94,14 +95,14 @@ describe("Prasadam — Kannada-First Initial Greeting", () => {
     localStorage.clear();
   });
 
-  it("defines and uses the exact canonical Kannada greeting", () => {
-    expect(CANONICAL_KANNADA_GREETING).toBe(
-      "ನಮಸ್ಕಾರ! ಪ್ರಸಾದಂಗೆ ಸ್ವಾಗತ. ನಿಮಗೆ ಏನು ಬೇಕು?"
+  it("defines and uses the exact canonical English greeting", () => {
+    expect(CANONICAL_ENGLISH_GREETING).toBe(
+      "Hello! Welcome to Prasadam. What would you like today?"
     );
   });
 
-  it("plays the exact Kannada greeting through speak() when a new session starts", async () => {
-    sessionStorage.setItem("session_id", "session-kannada-test-1");
+  it("plays the exact English greeting through speak() when a new session starts", async () => {
+    sessionStorage.setItem("session_id", "session-english-test-1");
 
     render(
       <MemoryRouter>
@@ -118,13 +119,13 @@ describe("Prasadam — Kannada-First Initial Greeting", () => {
 
     expect(voiceService.speak).toHaveBeenCalledTimes(1);
     expect(voiceService.speak).toHaveBeenCalledWith(
-      "ನಮಸ್ಕಾರ! ಪ್ರಸಾದಂಗೆ ಸ್ವಾಗತ. ನಿಮಗೆ ಏನು ಬೇಕು?",
+      CANONICAL_ENGLISH_GREETING,
       expect.any(Function),
       expect.any(Object)
     );
   });
 
-  it("displays the exact Kannada greeting matching the spoken audio in CompactHeader", async () => {
+  it("displays the exact English greeting matching the spoken audio in CompactHeader", async () => {
     sessionStorage.setItem("session_id", "session-display-match-test");
 
     render(
@@ -140,15 +141,12 @@ describe("Prasadam — Kannada-First Initial Greeting", () => {
       startBtn.click();
     });
 
-    // While speaking, verify displayed text matches the spoken audio exactly
     const displayedPillText = document.querySelector(
       ".compact-voice-pill-bar .pill-message-text"
     );
     expect(displayedPillText).toBeTruthy();
-    expect(displayedPillText.textContent.trim()).toBe(
-      "ನಮಸ್ಕಾರ! ಪ್ರಸಾದಂಗೆ ಸ್ವಾಗತ. ನಿಮಗೆ ಏನು ಬೇಕು?"
-    );
-    expect(displayedPillText.getAttribute("lang")).toBe("kn");
+    expect(displayedPillText.textContent.trim()).toBe(CANONICAL_ENGLISH_GREETING);
+    expect(displayedPillText.getAttribute("lang")).toBeNull();
   });
 
   it("prevents duplicate greeting playback on component re-renders or subsequent activations", async () => {
@@ -230,7 +228,7 @@ describe("Prasadam — Kannada-First Initial Greeting", () => {
 
     expect(voiceService.speak).toHaveBeenCalledTimes(1);
     expect(voiceService.speak).toHaveBeenCalledWith(
-      "ನಮಸ್ಕಾರ! ಪ್ರಸಾದಂಗೆ ಸ್ವಾಗತ. ನಿಮಗೆ ಏನು ಬೇಕು?",
+      CANONICAL_ENGLISH_GREETING,
       expect.any(Function),
       expect.any(Object)
     );

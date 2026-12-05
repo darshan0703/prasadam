@@ -40,8 +40,14 @@ export function isNonSpeechTranscript(transcript) {
 
 export function isValidTranscript(transcript) {
   if (!transcript) return false;
-  const normalized = transcript.trim();
-  if (!normalized || normalized.length < 2) return false;
-  if (normalized === "[BLANK_AUDIO]") return false;
-  return !isNonSpeechTranscript(normalized);
+  const trimmed = transcript.trim();
+  if (!trimmed) return false;
+  if (trimmed === "[BLANK_AUDIO]") return false;
+  // Preserve single-digit customer selections ("1", "2", etc.) while ignoring isolated punctuation
+  const stripped = trimmed.replace(/^[\s.,!?;:\-–—"']+|[\s.,!?;:\-–—"']+$/g, "");
+  if (!stripped) return false;
+  if (stripped.length === 1 && !/^[0-9]$/.test(stripped)) {
+    return false;
+  }
+  return !isNonSpeechTranscript(trimmed);
 }

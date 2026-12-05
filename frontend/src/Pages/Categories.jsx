@@ -30,10 +30,15 @@ export function Categories() {
 
   const [showCartDrawer, setShowCartDrawer] = useState(false);
 
-  // Automatically start voice session & initial greeting when entering menu if not already active
+  // Automatically start voice session & initial greeting when entering menu if not already active and valid session exists
   useEffect(() => {
     if (!voiceActive) {
-      startVoiceConversation();
+      const hasSession =
+        typeof window !== "undefined" &&
+        Boolean(sessionStorage.getItem("session_id") || localStorage.getItem("session_id"));
+      if (hasSession) {
+        startVoiceConversation();
+      }
     }
   }, [voiceActive, startVoiceConversation]);
 
@@ -45,8 +50,28 @@ export function Categories() {
     setActiveSectionId(sectionParam || null);
   }, [searchParams]);
 
+  // Resolve active objects from canonical data structure
+  const activeGroup = activeGroupId ? findGroupById(activeGroupId) : null;
+  const activeSection = activeSectionId ? findSectionById(activeSectionId) : null;
+  const singleChildSection =
+    !activeSection && activeGroup?.sections?.length === 1
+      ? activeGroup.sections[0]
+      : null;
+
+  // Collapse single-section macro-groups directly to their item-list page
+  useEffect(() => {
+    if (singleChildSection?.id) {
+      navigate(`/menu-items?section=${encodeURIComponent(singleChildSection.id)}`, {
+        replace: true,
+      });
+    }
+  }, [singleChildSection, navigate]);
+
   // Synchronize active screen with backend conversational engine
   useEffect(() => {
+    if (singleChildSection) {
+      return;
+    }
     if (activeSectionId) {
       syncScreen("menu_items", { section_id: activeSectionId });
     } else if (activeGroupId) {
@@ -54,17 +79,17 @@ export function Categories() {
     } else {
       syncScreen("categories");
     }
-  }, [activeGroupId, activeSectionId]);
-
-  // Resolve active objects from canonical data structure
-  const activeGroup = activeGroupId ? findGroupById(activeGroupId) : null;
-  const activeSection = activeSectionId ? findSectionById(activeSectionId) : null;
+  }, [activeGroupId, activeSectionId, singleChildSection]);
 
   // Level determination: 1 = Groups Grid, 2 = Original Sections, 3 = Section Items
   const currentLevel = activeSection ? 3 : activeGroup ? 2 : 1;
 
   // Handlers for forward touch navigation
   const handleSelectGroup = (group) => {
+    if (Array.isArray(group?.sections) && group.sections.length === 1) {
+      navigate(`/menu-items?section=${encodeURIComponent(group.sections[0].id)}`);
+      return;
+    }
     setActiveGroupId(group.id);
     setActiveSectionId(null);
     setSearchParams({ group: group.id });
@@ -246,8 +271,8 @@ export function Categories() {
                       const currentOrigin = activeSectionId
                         ? `/Categories?group=${activeGroupId}&section=${activeSectionId}`
                         : activeGroupId
-                        ? `/Categories?group=${activeGroupId}`
-                        : "/Categories";
+                          ? `/Categories?group=${activeGroupId}`
+                          : "/Categories";
                       navigate("/cart", {
                         state: { origin: currentOrigin },
                       });

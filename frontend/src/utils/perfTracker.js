@@ -143,11 +143,21 @@ export function buildInteractionSummary(interactionId) {
   const bmSt = bm.stages_ms || {};
   const btSt = bt.stages_ms || {};
 
-  // Speech recognition duration (prefer speech_end -> transcript_ready if speech_end exists, else first_live_transcript -> transcript_ready)
+  // Speech recognition duration (prefer vad_silence_fired -> transcript_ready so STT excludes VAD hangover; full speech_end -> transcript_ready captures VAD + STT)
+  const vadEndpointDelayMs =
+    deltaMs(m, "speech_end", "vad_silence_fired") ??
+    (typeof m?.speech_end?.meta?.vad_endpoint_delay_ms === "number" ? m.speech_end.meta.vad_endpoint_delay_ms : 0);
+  const sttOnlyMs =
+    deltaMs(m, "vad_silence_fired", "transcript_ready") ??
+    deltaMs(m, "stt_request_start", "stt_response_complete") ??
+    0;
   const speechRecMs =
     deltaMs(m, "speech_end", "transcript_ready") ??
     deltaMs(m, "recording_start", "transcript_ready") ??
     0;
+  const firstMeaningfulTextMs =
+    deltaMs(m, m.speech_end ? "speech_end" : "backend_request_start", "first_meaningful_text") ??
+    deltaMs(m, m.speech_end ? "speech_end" : "backend_request_start", "backend_response_complete");
 
   // Message HTTP timings
   const msgTotalClientMs = deltaMs(m, "backend_request_start", "backend_response_complete");
@@ -180,11 +190,21 @@ export function buildInteractionSummary(interactionId) {
   const anchorStartKey = m.speech_end
     ? "speech_end"
     : m.backend_request_start
-    ? "backend_request_start"
-    : "recording_start";
+      ? "backend_request_start"
+      : "recording_start";
 
   const timeToFirstAudibleMs = deltaMs(m, anchorStartKey, "audio_playback_start");
   const submitToFirstAudibleMs = deltaMs(m, "backend_request_start", "audio_playback_start");
+  const timeToCompleteResponseMs = deltaMs(m, anchorStartKey, "audio_playback_end");
+  const timeToCompletePosMs =
+    deltaMs(m, "backend_request_start", "pos_confirmed") ??
+    (Number(bmSt.pos_execution || 0) > 0 ? Number(bmSt.pos_execution) : null);
+  const ttsFirstAudioMs =
+    deltaMs(m, "tts_request_start", "tts_audio_received") ??
+    deltaMs(m, "backend_request_start", "tts_first_audio") ??
+    (typeof btSt.tts_first_audio === "number" ? Number(btSt.tts_first_audio) : null);
+  const within3sTarget =
+    typeof timeToFirstAudibleMs === "number" ? timeToFirstAudibleMs <= 3000 : null;
   const totalBackendProcessingMs = Number((backendMsgMs + backendTtsMs).toFixed(3));
 
   const ttsMeta = (bt.tts && bt.tts[0]) || {};
@@ -218,7 +238,11 @@ export function buildInteractionSummary(interactionId) {
     modality: trace.meta.modality || "unknown",
     anchor_start: anchorStartKey,
     stages_ms: {
+      vad_endpoint_delay: vadEndpointDelayMs,
+      stt_only: sttOnlyMs,
       speech_recognition: speechRecMs,
+      first_meaningful_text: firstMeaningfulTextMs,
+      waiting_ack_played: Boolean(m.waiting_ack_playback_start),
       frontend_to_backend_overhead: frontendToBackendOverheadMs,
       backend_request_validation: Number(bmSt.request_validation || 0),
       backend_context_load: Number(bmSt.context_load || 0),
@@ -241,9 +265,13 @@ export function buildInteractionSummary(interactionId) {
       audio_play_start_lag: audioPlayTriggerToOnPlayMs,
       total_time_to_audio_playback_start: timeToFirstAudibleMs,
       submit_to_audio_playback_start: submitToFirstAudibleMs,
+      time_to_complete_response: timeToCompleteResponseMs,
+      time_to_complete_pos: timeToCompletePosMs,
+      tts_first_audio: ttsFirstAudioMs,
       total_backend_processing: totalBackendProcessingMs,
       audio_playback_duration: audioPlaybackDurationMs,
     },
+    within_3s_target: within3sTarget,
     llm_call_count: Number(bm.llm_call_count || 0),
     llm_calls: bm.llm_calls || [],
     tool_call_count: Number(bm.tool_call_count || 0),
@@ -306,6 +334,12 @@ export function finalizeInteractionPerf(interactionId, reason = "completed") {
 
   console.log(`[PERF_SUMMARY]\n${formatSummaryTable(summary)}`);
   console.log("[PERF_TRACE]", JSON.stringify(summary));
+  if (typeof summary.stages_ms?.total_time_to_audio_playback_start === "number" && summary.stages_ms.total_time_to_audio_playback_start > 3000) {
+    const slow = summary.slowest_operation;
+    console.warn(
+      `[PERF_SLA_BREACH] interaction=${interactionId} first_audio_ms=${Math.round(summary.stages_ms.total_time_to_audio_playback_start)} target_ms=3000 slowest=${slow ? `${slow.stage}:${slow.operation}(${Math.round(slow.duration_ms)}ms)` : "unknown"}`
+    );
+  }
   _activeTraces.delete(interactionId);
   return summary;
 }

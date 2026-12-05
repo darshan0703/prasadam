@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { AlertCircle, RefreshCw, Loader2, Sparkles } from "lucide-react";
 import { useCart } from "../context/CartContext";
 import { useVoiceConversation } from "../context/VoiceConversationProvider";
-import { preloadGreetingAudio } from "../services/voice/voiceService";
+import { unlockAudio } from "../services/voice/voiceService";
 import { startSession } from "../services/api";
 import { syncScreen } from "../services/screenService";
 import heroFoodImage from "../assets/images/prasadam_hero.jpg";
@@ -13,9 +13,7 @@ export function Home() {
   const navigate = useNavigate();
   const { clearCart } = useCart();
   const {
-    playStartupGreeting,
-    flushPendingAudio,
-    syncGreetingToSession,
+    resetConversationSession,
     startVoiceConversation,
     stopVoiceConversation,
   } = useVoiceConversation();
@@ -25,15 +23,11 @@ export function Home() {
   const [videoError, setVideoError] = useState(false);
 
   useEffect(() => {
+    if (typeof resetConversationSession === "function") {
+      resetConversationSession();
+    }
     syncScreen("home");
-    // Preload welcome greeting audio and attempt immediate Kannada startup greeting
-    if (typeof preloadGreetingAudio === "function") {
-      preloadGreetingAudio();
-    }
-    if (typeof playStartupGreeting === "function") {
-      playStartupGreeting();
-    }
-  }, [playStartupGreeting]);
+  }, [resetConversationSession]);
 
   const handleStart = async () => {
     // Prevent repeated activations while startup is in progress
@@ -43,43 +37,46 @@ export function Home() {
     setErrorMessage(null);
 
     try {
-      // Unlock audio and play any autoplay-blocked startup greeting synchronously inside this user tap
-      if (typeof flushPendingAudio === "function") {
-        flushPendingAudio();
+      // Step 1: Execute the existing safe new-customer reset
+      clearCart();
+      if (typeof resetConversationSession === "function") {
+        resetConversationSession();
       }
 
-      // Step 1: Clear client-side cart
-      clearCart();
+      // Step 2: Unlock browser audio synchronously within the user click gesture
+      if (typeof unlockAudio === "function") {
+        unlockAudio();
+      }
 
-      // Step 2: Initialize isolated backend session first so session_id is known cleanly
+      // Step 3: Create a fresh backend customer session
       const session = await startSession();
 
-      // Step 3: Verify valid session identifier
+      // Step 4: Verify valid session identifier
       if (!session || !session.session_id) {
         throw new Error("Invalid session response received from kiosk server.");
       }
 
-      // Step 4: Store session identifier in localStorage and sessionStorage
+      // Store session identifier in localStorage and sessionStorage
       localStorage.setItem("session_id", session.session_id);
       sessionStorage.setItem("session_id", session.session_id);
 
-      // Preserve already-played / currently-playing startup greeting across session handoff
-      if (typeof syncGreetingToSession === "function") {
-        syncGreetingToSession(session.session_id);
-      }
-
-      // Step 5: Activate ambient voice session (skips duplicate greeting if already started on Home)
+      // Step 5: Activate the microphone and voice services, play welcome greeting exactly once,
+      // and begin listening for customer speech
       try {
         startVoiceConversation();
       } catch (voiceErr) {
         console.warn("Could not start ambient voice:", voiceErr);
       }
 
-      // Step 6: Navigate to Categories immediately
+      // Step 6: Navigate into the cashier experience
       navigate("/Categories");
     } catch (err) {
       if (typeof stopVoiceConversation === "function") {
         stopVoiceConversation();
+      }
+      if (typeof window !== "undefined") {
+        sessionStorage.removeItem("session_id");
+        localStorage.removeItem("session_id");
       }
       // If session creation fails, remain on welcome page and allow retry
       console.error("Session initialization failed:", err);

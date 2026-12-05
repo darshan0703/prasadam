@@ -398,8 +398,9 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     {
         "name": "find_and_order_items",
         "description": (
-            "Order or add one or more requested dishes or beverages directly to the cart in ONE step: "
-            "adds unambiguous items immediately and opens clarification automatically for genuinely ambiguous or pack-uncertain items."
+            "This is an ADD-ONLY ordering tool. NEVER use it to remove, cancel, delete or reduce quantities of existing cart items. "
+            "Use modify_cart for all cart reductions and removals. "
+            "Adds unambiguous requested dishes or beverages directly to the cart in ONE step and opens clarification automatically for ambiguous items."
         ),
         "parameters": {
             "type": "object",
@@ -425,15 +426,16 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     {
         "name": "browse_or_search_menu",
         "description": (
-            "Browse or filter menu categories/dishes when customer asks what exists or filters attributes "
-            "(NOT for ordering a named dish). Returns canonical item IDs, names, INR prices, and attributes."
+            "Browse or filter menu sections, categories, or dishes when customer asks what exists or filters attributes "
+            "(NOT for ordering a named dish). Pass section_id whenever a matching leaf section applies; use category_id "
+            "only when browsing across a multi-section macro-group. Returns canonical item IDs, names, INR prices, and attributes."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Dish, ingredient, or style keywords (e.g. 'Paneer', 'Coffee', 'Masala Dosa'). Empty '' lists full section/category."},
-                "category_id": {"type": "string", "description": "Category ID from CATALOGUE DIRECTORY (e.g. 'south_indian_favourites', 'beverages_and_sweets')."},
-                "section_id": {"type": "string", "description": "Section ID from CATALOGUE DIRECTORY (e.g. 'hot_beverages', 'indian_curries', 'dose_special', 'meals')."},
+                "category_id": {"type": "string", "description": "Multi-section macro-group ID from CATALOGUE DIRECTORY only when no single leaf section_id covers the request."},
+                "section_id": {"type": "string", "description": "Leaf section ID from CATALOGUE DIRECTORY (prefer this whenever a specific section covers the ask, e.g. 'meals', 'sweet_items', 'indian_curries', 'hot_beverages', 'indian_breads_roti', 'dose_special')."},
                 "dietary_filter": {"type": "string", "enum": ["jain", "pure_veg"]},
                 "spice_level": {"type": "string", "enum": ["none", "mild", "medium", "spicy"]},
                 "serving_temperature": {"type": "string", "enum": ["hot", "warm", "chilled", "room_temperature"]},
@@ -493,7 +495,12 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "modify_cart",
-        "description": "Mutate cart using canonical item IDs (add, remove, set_quantity, or atomic replace).",
+        "description": (
+            "Modify existing cart items or add/swap by canonical item_id from LIVE AUTHORITATIVE CART. "
+            "Use op='remove' to delete an entire item line, op='set_quantity' to reduce an item's quantity or set its exact remaining quantity "
+            "(e.g., removing 1 unit from quantity 2 -> op='set_quantity', quantity=1; quantity=0 deletes the line), "
+            "op='add' to add/increment, or op='replace' to swap items atomically."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -502,14 +509,18 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "op": {"type": "string", "enum": ["add", "remove", "set_quantity", "replace"]},
+                            "op": {
+                                "type": "string",
+                                "enum": ["remove", "set_quantity", "replace", "add"],
+                                "description": "'remove' deletes entire item line; 'set_quantity' reduces or sets exact remaining quantity (0 removes); 'replace' swaps items; 'add' adds units.",
+                            },
                             "item_id": {
                                 "type": "string",
-                                "description": "Canonical item_id (new item_id when op='replace').",
+                                "description": "Canonical item_id from LIVE AUTHORITATIVE CART (or new item_id when op='replace').",
                             },
                             "quantity": {
                                 "type": "integer",
-                                "description": "1-99 for add/replace; 0-99 for set_quantity.",
+                                "description": "Remaining quantity (0-99) for op='set_quantity' (e.g. 1 when lowering 2->1); units to add (1-99) for add/replace.",
                             },
                             "remove_item_id": {
                                 "type": "string",
@@ -527,6 +538,9 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         "name": "navigate_kiosk",
         "description": (
             "Navigate the kiosk screen and update displayed items. "
+            "Prefer target_screen='menu_items' with section_id whenever a leaf menu section can be displayed directly "
+            "(or a group has only 1 section). Use target_screen='subcategories' with category_id ONLY for broad "
+            "multi-section groups needing subsection selection. "
             "Use target_screen='clarification' ONLY for genuinely ambiguous item orders; "
             "never use it for a single unambiguous dish or read-only browse results."
         ),
@@ -537,8 +551,8 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": ["home", "categories", "subcategories", "menu_items", "product", "clarification", "cart", "previous"],
                 },
-                "category_id": {"type": "string", "description": "Required for target_screen='subcategories'."},
-                "section_id": {"type": "string", "description": "Required for target_screen='menu_items'."},
+                "category_id": {"type": "string", "description": "Required for target_screen='subcategories' (multi-section macro-groups only)."},
+                "section_id": {"type": "string", "description": "Required for target_screen='menu_items' (direct item-list section page)."},
                 "item_id": {"type": "string", "description": "Required for target_screen='product'."},
                 "clarification_query": {"type": "string", "description": "Dish query when target_screen='clarification'."},
                 "intended_quantity": {"type": "integer", "description": "Requested quantity (default 1)."},
@@ -2152,12 +2166,45 @@ class TurnExecutionContext:
                 candidates = list(match_res["candidates"])
 
                 if args.mode == "browse":
-                    avail_only = [
-                        it for it in candidates
-                        if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
-                    ]
-                    selected = (avail_only or candidates)[: args.limit]
-                    total_matches_count = len(avail_only or candidates)
+                    single_matched_sec_id = (
+                        matching_sections[0]["section_id"]
+                        if (
+                            len(matching_sections) == 1
+                            and matching_sections[0].get("section_id") in self.section_meta
+                            and (
+                                not args.category_id
+                                or args.category_id == matching_sections[0].get("parent_category")
+                            )
+                        )
+                        else None
+                    )
+                    if (
+                        not effective_section_id
+                        and not is_subset_filter
+                        and single_matched_sec_id
+                    ):
+                        sec_pool = [
+                            self.all_items[it["id"]]
+                            for it in self.section_items_db.get(single_matched_sec_id, [])
+                            if it.get("id") in self.all_items
+                            and _passes_filters(
+                                self.all_items[it["id"]],
+                                allow_unavail=args.include_unavailable,
+                            )
+                        ]
+                        avail_only = [
+                            it for it in sec_pool
+                            if it.get("available") is not False and it.get("requires_review") is not True
+                        ]
+                        selected = (avail_only or sec_pool)[: args.limit]
+                        total_matches_count = len(avail_only or sec_pool)
+                    else:
+                        avail_only = [
+                            it for it in candidates
+                            if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
+                        ]
+                        selected = (avail_only or candidates)[: args.limit]
+                        total_matches_count = len(avail_only or candidates)
                     if not selected and not matching_sections and not matching_categories:
                         resolution_status = "not_found"
                         guidance = (
@@ -2166,12 +2213,24 @@ class TurnExecutionContext:
                         )
                     else:
                         resolution_status = "category_browse"
-                        guidance = (
-                            "Category/menu discovery results (customer is browsing, NOT ordering an individual SKU yet). "
-                            "Do NOT navigate to 'clarification'. If a matching section_id or category_id applies, call "
-                            "navigate_kiosk(target_screen='menu_items', section_id=...) or navigate_kiosk(target_screen='subcategories', category_id=...) "
-                            "to show the existing menu page, then describe the options and ask what they would like."
-                        )
+                        rec_section_id = effective_section_id or single_matched_sec_id
+                        if not rec_section_id and args.category_id in self.category_meta:
+                            c_secs = self.category_meta[args.category_id].get("sections") or []
+                            if len(c_secs) == 1:
+                                rec_section_id = c_secs[0]
+                        if rec_section_id:
+                            guidance = (
+                                "Category/menu discovery results (customer is browsing, NOT ordering an individual SKU yet). "
+                                f"Do NOT navigate to 'clarification' or 'subcategories'. Call navigate_kiosk(target_screen='menu_items', section_id='{rec_section_id}') "
+                                "to open the item-list page directly, then describe the options and ask what they would like."
+                            )
+                        else:
+                            guidance = (
+                                "Category/menu discovery results (customer is browsing a multi-section group, NOT ordering an individual SKU yet). "
+                                "Do NOT navigate to 'clarification'. If the customer asked broadly for a multi-section group, call "
+                                "navigate_kiosk(target_screen='subcategories', category_id=...) and mention its subsections; if a single leaf section applies, call "
+                                "navigate_kiosk(target_screen='menu_items', section_id=...)."
+                            )
                     resolution_info = {
                         "resolution_status": resolution_status,
                         "ambiguous": False,
@@ -2895,6 +2954,100 @@ class TurnExecutionContext:
             "_trace_summary": f"applied={len(applied)} rejected={len(rejected)} total={snapshot['cart_total']:.0f}",
         }
 
+    def _resolve_direct_section_for_category_nav(self, category_id: Optional[str]) -> Optional[str]:
+        """
+        Determines whether a macro-category navigation can go directly to a single leaf section:
+        1) Macro-groups with only 1 child section collapse automatically (e.g. indian_breads -> indian_breads_roti).
+        2) Same-turn browse_or_search_menu results that resolved exactly 1 matching leaf section inside
+           category_id promote directly to that section instead of stopping on an intermediate subcategories page.
+        """
+        if not category_id or category_id not in self.category_meta:
+            return None
+        cat_sections = [
+            sid
+            for sid in (self.category_meta[category_id].get("sections") or [])
+            if sid in self.section_meta
+        ]
+        if len(cat_sections) == 1:
+            return cat_sections[0]
+
+        cat_section_set = set(cat_sections)
+        for rnd in reversed(self.round_tool_outcomes):
+            for outcome in reversed(rnd):
+                if (
+                    outcome.get("name") == "browse_or_search_menu"
+                    and outcome.get("ok")
+                    and isinstance(outcome.get("result"), dict)
+                ):
+                    b_args = outcome.get("args") or {}
+                    b_res = outcome.get("result") or {}
+                    if b_res.get("resolution_status") == "not_found":
+                        continue
+                    arg_sec = b_args.get("section_id")
+                    if arg_sec and arg_sec in cat_section_set:
+                        return arg_sec
+                    matched_secs = list(
+                        dict.fromkeys(
+                            ms.get("section_id")
+                            for ms in (b_res.get("matching_sections") or [])
+                            if ms.get("section_id") in cat_section_set
+                        )
+                    )
+                    if len(matched_secs) == 1:
+                        return matched_secs[0]
+                    return None
+        return None
+
+    def _navigate_to_menu_items(self, section_id: str) -> Dict[str, Any]:
+        """Executes deterministic navigation to the item-list page for a validated canonical section."""
+        sec_meta = self.section_meta[section_id]
+        parent_cat = sec_meta.get("parent_category")
+        sec_items = [
+            _compact_item_view(self.all_items[it["id"]], self.section_meta)
+            for it in self.section_items_db.get(section_id, [])
+            if it.get("id") in self.all_items
+        ]
+        avail_items = [i for i in sec_items if i["available"]]
+
+        had_browse_opts = bool(self.last_browse_options)
+        self.target_screen = "menu_items"
+        self.target_section_id = section_id
+        self.target_category_id = parent_cat
+        self.memory.update_screen_context(screen="menu_items", category=parent_cat, section=section_id)
+        self.memory.set_last_options_shown(avail_items or sec_items)
+        self.last_browse_options = list(avail_items or sec_items)
+        self.memory.conversational_phase = "browsing"
+        self.ui_actions.append({
+            "type": "navigate",
+            "payload": {"screen": "menu_items", "section_id": section_id, "category_id": parent_cat},
+        })
+        self.response_data_extras["section_id"] = section_id
+        self.response_data_extras["category_id"] = parent_cat
+        self.response_data_extras["options"] = list(avail_items or sec_items)[:8]
+        self._set_nav_intent("show_section")
+        self.ui_mutated_in_turn = True
+        nav_result: Dict[str, Any] = {
+            "success": True,
+            "screen": "menu_items",
+            "category_id": parent_cat,
+            "section_id": section_id,
+            "section_name": sec_meta.get("canonical_name"),
+            "item_count": len(avail_items),
+            "summary": f"Showing {sec_meta.get('canonical_name')} ({len(avail_items)} available items).",
+            "_trace_summary": f"nav=menu_items:{section_id} ({len(avail_items)} avail)",
+        }
+        if not had_browse_opts:
+            nav_result["displayed_items"] = [
+                {
+                    "id": i["id"],
+                    "name": i["name"],
+                    "price": i["price"],
+                    **({"kannadaName": i["kannadaName"]} if i.get("kannadaName") else {}),
+                }
+                for i in avail_items[:25]
+            ]
+        return nav_result
+
     def _set_nav_intent(self, nav_intent: str) -> None:
         if self.last_intent in (None, "menu_query", "general", "navigation"):
             self.last_intent = nav_intent
@@ -3079,20 +3232,31 @@ class TurnExecutionContext:
                     "error": f"Valid category_id required for 'subcategories'. Valid IDs: {list(self.category_meta.keys())}",
                     "_trace_summary": f"nav=subcategories invalid_cat={args.category_id}",
                 }
+            promoted_section_id = self._resolve_direct_section_for_category_nav(args.category_id)
+            if promoted_section_id:
+                return self._navigate_to_menu_items(promoted_section_id)
+            self.last_browse_options = None
             self.target_screen = "subcategories"
             self.target_category_id = args.category_id
             self.target_section_id = None
             self.memory.update_screen_context(screen="subcategories", category=args.category_id, section=None)
             self.memory.active_section = None
+            self.memory.set_last_options_shown([])
             self.ui_actions.append({
                 "type": "navigate",
                 "payload": {"screen": "subcategories", "category_id": args.category_id},
             })
+            self.response_data_extras.pop("section_id", None)
+            self.response_data_extras.pop("options", None)
             self.response_data_extras["category_id"] = args.category_id
             self._set_nav_intent("show_category")
             self.ui_mutated_in_turn = True
             secs = [
-                {"id": sid, "name": self.section_meta[sid]["canonical_name"]}
+                {
+                    "id": sid,
+                    "name": self.section_meta[sid]["canonical_name"],
+                    **({"kannada_name": self.section_meta[sid]["kannada_name"]} if self.section_meta[sid].get("kannada_name") else {}),
+                }
                 for sid in self.category_meta[args.category_id]["sections"]
                 if sid in self.section_meta
             ]
@@ -3101,6 +3265,7 @@ class TurnExecutionContext:
                 "screen": "subcategories",
                 "category_id": args.category_id,
                 "sections": secs,
+                "note": "Showing subcategory section tiles (no individual dish cards on this page yet); list ONLY these section names when asking the customer to choose.",
                 "_trace_summary": f"nav=subcategories:{args.category_id}",
             }
 
@@ -3112,52 +3277,7 @@ class TurnExecutionContext:
                     "error": f"Valid section_id required for 'menu_items'. Valid IDs: {list(self.section_meta.keys())}",
                     "_trace_summary": f"nav=menu_items invalid_sec={args.section_id}",
                 }
-            sec_meta = self.section_meta[args.section_id]
-            parent_cat = sec_meta.get("parent_category")
-            sec_items = [
-                _compact_item_view(self.all_items[it["id"]], self.section_meta)
-                for it in self.section_items_db.get(args.section_id, [])
-                if it.get("id") in self.all_items
-            ]
-            avail_items = [i for i in sec_items if i["available"]]
-
-            self.target_screen = "menu_items"
-            self.target_section_id = args.section_id
-            self.target_category_id = parent_cat
-            self.memory.update_screen_context(screen="menu_items", category=parent_cat, section=args.section_id)
-            self.memory.set_last_options_shown(avail_items or sec_items)
-            self.memory.conversational_phase = "browsing"
-            self.ui_actions.append({
-                "type": "navigate",
-                "payload": {"screen": "menu_items", "section_id": args.section_id, "category_id": parent_cat},
-            })
-            self.response_data_extras["section_id"] = args.section_id
-            self.response_data_extras["category_id"] = parent_cat
-            self.response_data_extras["options"] = list(avail_items or sec_items)[:8]
-            self._set_nav_intent("show_section")
-            self.ui_mutated_in_turn = True
-            nav_result: Dict[str, Any] = {
-                "success": True,
-                "screen": "menu_items",
-                "category_id": parent_cat,
-                "section_id": args.section_id,
-                "section_name": sec_meta.get("canonical_name"),
-                "item_count": len(avail_items),
-                "summary": f"Showing {sec_meta.get('canonical_name')} ({len(avail_items)} available items).",
-                "_trace_summary": f"nav=menu_items:{args.section_id} ({len(avail_items)} avail)",
-            }
-            # Avoid echoing the entire section product list when browse already returned items in this turn
-            if not self.last_browse_options:
-                nav_result["displayed_items"] = [
-                    {
-                        "id": i["id"],
-                        "name": i["name"],
-                        "price": i["price"],
-                        **({"kannadaName": i["kannadaName"]} if i.get("kannadaName") else {}),
-                    }
-                    for i in avail_items[:25]
-                ]
-            return nav_result
+            return self._navigate_to_menu_items(args.section_id)
 
         if target == "product":
             if not args.item_id or args.item_id not in self.all_items:
@@ -3748,11 +3868,24 @@ class TurnExecutionContext:
             nav_section_id = matched_secs[0]["section_id"]
             nav_category_id = self.section_meta[nav_section_id].get("parent_category")
         elif arg_cat and arg_cat in self.category_meta:
-            nav_target = "subcategories"
-            nav_category_id = arg_cat
+            promoted_sec = self._resolve_direct_section_for_category_nav(arg_cat)
+            if promoted_sec:
+                nav_target = "menu_items"
+                nav_section_id = promoted_sec
+                nav_category_id = arg_cat
+            else:
+                nav_target = "subcategories"
+                nav_category_id = arg_cat
         elif len(matched_cats) == 1 and matched_cats[0].get("category_id") in self.category_meta:
-            nav_target = "subcategories"
-            nav_category_id = matched_cats[0]["category_id"]
+            cand_cat = matched_cats[0]["category_id"]
+            promoted_sec = self._resolve_direct_section_for_category_nav(cand_cat)
+            if promoted_sec:
+                nav_target = "menu_items"
+                nav_section_id = promoted_sec
+                nav_category_id = cand_cat
+            else:
+                nav_target = "subcategories"
+                nav_category_id = cand_cat
         elif b_mode == "browse" and starting_screen in ("home", "categories", "subcategories"):
             item_secs = {
                 it.get("section_id")

@@ -1,4 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
+import { render, screen, waitFor, act } from "@testing-library/react";
+import { MemoryRouter, Routes, Route, useNavigate, useLocation } from "react-router-dom";
+import Categories from "../Pages/Categories";
+import MenuItems from "../Pages/MenuItems";
+import { CartProvider } from "../context/CartContext";
 import { getRoute } from "../utils/navigation";
 import { handleKioskResponse } from "./responseHandler";
 import { resolveUiScreenAndContext } from "./voice/conversationService";
@@ -501,6 +506,152 @@ describe("Prasadam Voice & Navigation Integration", () => {
       expect(isValidTranscript("Proceed to checkout")).toBe(true);
       expect(isValidTranscript("Which one is cheaper?")).toBe(true);
       expect(isValidTranscript("Add two")).toBe(true);
+    });
+  });
+
+  describe("Rendered Frontend Destination Verification (Real Router + Pages)", () => {
+    function NavigationHarness({ responses, onLocationChange }) {
+      const navigate = useNavigate();
+      const location = useLocation();
+      onLocationChange(`${location.pathname}${location.search}`);
+
+      return (
+        <div>
+          <div data-testid="loc-display">{`${location.pathname}${location.search}`}</div>
+          {responses.map((resp, idx) => (
+            <button
+              key={idx}
+              type="button"
+              data-testid={`trigger-${idx}`}
+              onClick={() => handleKioskResponse(resp, { navigate, location })}
+            >
+              Trigger {idx}
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    function ProductStub() {
+      const location = useLocation();
+      return (
+        <div data-testid="product-stub">
+          {location.state?.item?.name || "Unknown Product"}
+        </div>
+      );
+    }
+
+    it("renders actual menu item pages for Meals, Sweets, Curries, and Beverages, subcategories for Starters, and ProductPage for item details", async () => {
+      const sectionItemsMap = {
+        meals: [{ id: "south_meals", name: "South Meals", price: 100, available: true, is_veg: true }],
+        sweet_items: [{ id: "jamoon_1", name: "Jamoon (1)", price: 20, available: true, is_veg: true }],
+        indian_curries: [{ id: "mixed_veg_curry", name: "Mixed Veg Curry", price: 190, available: true, is_veg: true }],
+        hot_beverages: [{ id: "black_coffee", name: "Black Coffee", price: 25, available: true, is_veg: true }],
+      };
+
+      global.fetch = vi.fn().mockImplementation((url) => {
+        const u = String(url);
+        const match = u.match(/\/menu\/sections\/([^/]+)\/items/);
+        if (match) {
+          const sid = match[1];
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                success: true,
+                section_id: sid,
+                items: sectionItemsMap[sid] || [],
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ success: true }),
+        });
+      });
+
+      const backendResponses = [
+        // 0: Meals section
+        {
+          screen: "menu_items",
+          intent: "show_section",
+          actions: [{ type: "navigate", payload: { screen: "menu_items", section_id: "meals", category_id: "meals_and_rice" } }],
+          data: { section_id: "meals", category_id: "meals_and_rice" },
+        },
+        // 1: Sweets section
+        {
+          screen: "menu_items",
+          intent: "show_section",
+          actions: [{ type: "navigate", payload: { screen: "menu_items", section_id: "sweet_items", category_id: "beverages_and_sweets" } }],
+          data: { section_id: "sweet_items", category_id: "beverages_and_sweets" },
+        },
+        // 2: Curries section
+        {
+          screen: "menu_items",
+          intent: "show_section",
+          actions: [{ type: "navigate", payload: { screen: "menu_items", section_id: "indian_curries", category_id: "curries_and_main_course" } }],
+          data: { section_id: "indian_curries", category_id: "curries_and_main_course" },
+        },
+        // 3: Beverages section
+        {
+          screen: "menu_items",
+          intent: "show_section",
+          actions: [{ type: "navigate", payload: { screen: "menu_items", section_id: "hot_beverages", category_id: "beverages_and_sweets" } }],
+          data: { section_id: "hot_beverages", category_id: "beverages_and_sweets" },
+        },
+        // 4: Legitimate multi-section subcategories (Starters & Sides)
+        {
+          screen: "subcategories",
+          intent: "show_category",
+          actions: [{ type: "navigate", payload: { screen: "subcategories", category_id: "starters_and_sides" } }],
+          data: { category_id: "starters_and_sides" },
+        },
+        // 5: Specific item details
+        {
+          screen: "product",
+          intent: "product_details",
+          actions: [{ type: "open_product", payload: { item: { id: "ghee_roast_masala_dosa", name: "Ghee Roast Masala Dosa", price: 95 } } }],
+          data: { item: { id: "ghee_roast_masala_dosa", name: "Ghee Roast Masala Dosa", price: 95 } },
+        },
+      ];
+
+      let latestRoute = "";
+      render(
+        <MemoryRouter initialEntries={["/Categories"]}>
+          <CartProvider>
+            <NavigationHarness
+              responses={backendResponses}
+              onLocationChange={(loc) => {
+                latestRoute = loc;
+              }}
+            />
+            <Routes>
+              <Route path="/Categories" element={<Categories />} />
+              <Route path="/menu-items" element={<MenuItems />} />
+              <Route path="/product" element={<ProductStub />} />
+            </Routes>
+          </CartProvider>
+        </MemoryRouter>
+      );
+
+      const expectedCases = [
+        [0, "/menu-items?section=meals", "South Meals"],
+        [1, "/menu-items?section=sweet_items", "Jamoon (1)"],
+        [2, "/menu-items?section=indian_curries", "Mixed Veg Curry"],
+        [3, "/menu-items?section=hot_beverages", "Black Coffee"],
+        [4, "/Categories?group=starters_and_sides", "Chinese Starters"],
+        [5, "/product", "Ghee Roast Masala Dosa"],
+      ];
+
+      for (const [idx, expectedUrl, expectedVisibleText] of expectedCases) {
+        await act(async () => {
+          screen.getByTestId(`trigger-${idx}`).click();
+        });
+        await waitFor(() => {
+          expect(latestRoute).toBe(expectedUrl);
+          expect(screen.getByText(expectedVisibleText)).toBeTruthy();
+        });
+      }
     });
   });
 });

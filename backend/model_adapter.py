@@ -12,13 +12,46 @@ import json
 import socket
 import hashlib
 import logging
+import threading
 import urllib.request
 import urllib.error
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import requests
 
 logger = logging.getLogger("prasadam.model_adapter")
 
 from perf_instrumentation import get_current_perf_record, perf_span
+
+_ORIG_URLLIB_OPEN = urllib.request.urlopen
+
+
+class _RequestsStreamAdapter:
+    """Adapts a streaming `requests.Response` to `urllib` `.headers`/`.read()`/`.readline()`."""
+
+    def __init__(self, resp: requests.Response):
+        self._resp = resp
+        self.headers = resp.headers
+        self._lines_iter = resp.iter_lines(decode_unicode=False)
+
+    def read(self) -> bytes:
+        return self._resp.content
+
+    def readline(self) -> bytes:
+        try:
+            line = next(self._lines_iter)
+            return (line + b"\n") if line is not None else b""
+        except StopIteration:
+            return b""
+
+    def __enter__(self) -> "_RequestsStreamAdapter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self._resp.close()
+        except Exception:
+            pass
 
 
 class ModelAdapter:
@@ -76,8 +109,16 @@ class ModelAdapter:
         self._groq_failed_until = 0.0
         self._lm_studio_failed_until = 0.0
         self._llama_server_failed_until = 0.0
+        self._http_local = threading.local()
         self.last_provider_used: Optional[str] = None
         self.last_error: Optional[str] = None
+
+    def _get_http_session(self) -> requests.Session:
+        sess = getattr(self._http_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._http_local.session = sess
+        return sess
 
         chain = self._resolve_provider_chain()
         self.provider = next((p for p in chain if self._is_provider_configured(p)), None)
@@ -509,6 +550,15 @@ class ModelAdapter:
             logger.warning("%s. Backing off for 10s.", err_str)
             return False, err_str
 
+        if "stream error:" in raw_lower or isinstance(exc, requests.RequestException):
+            err_str = self._sanitize_error(f"{label} error: {raw_msg}")
+            self.last_error = err_str
+            if attempt + 1 < attempts and "tool_call_parse_error" in raw_lower:
+                logger.warning("%s tool_call_parse_error; retrying once.", label)
+                return True, err_str
+            logger.warning("%s request failed: %s", label, err_str)
+            return False, err_str
+
         err_str = self._sanitize_error(f"LM Studio error ({type(exc).__name__}): {raw_msg}")
         self.last_error = err_str
         logger.warning("LM Studio API call failed: %s", err_str)
@@ -807,6 +857,8 @@ class ModelAdapter:
         max_tokens: int,
         tool_choice: str,
         retry_transient: bool,
+        on_text_delta: Optional[Callable[[str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         if provider_name in ("lm_studio", "llama_server"):
             return self._generate_openai_compat_with_tools(
@@ -819,6 +871,8 @@ class ModelAdapter:
                 max_tokens=max_tokens,
                 tool_choice=tool_choice,
                 retry_transient=retry_transient,
+                on_text_delta=on_text_delta,
+                cancel_check=cancel_check,
             )
         if provider_name == "gemini":
             return self._generate_gemini_with_tools(
@@ -866,6 +920,8 @@ class ModelAdapter:
         max_tokens: int = 512,
         tool_choice: str = "auto",
         retry_transient: bool = True,
+        on_text_delta: Optional[Callable[[str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """
         Provider-neutral native tool/function calling across configured primary
@@ -906,6 +962,8 @@ class ModelAdapter:
                 max_tokens=max_tokens,
                 tool_choice=tool_choice,
                 retry_transient=retry_transient,
+                on_text_delta=on_text_delta,
+                cancel_check=cancel_check,
             )
             if res.get("ok"):
                 self.last_provider_used = primary
@@ -916,6 +974,8 @@ class ModelAdapter:
                 res["fallback_provider"] = None
                 res["primary_error"] = None
                 res["provider_errors"] = provider_errors
+                return res
+            if res.get("cancelled"):
                 return res
             primary_error = self._sanitize_error(res.get("error") or f"{primary} failed")
             provider_errors[primary] = primary_error
@@ -1232,6 +1292,8 @@ class ModelAdapter:
     def _consume_openai_sse_stream(
         resp: Any,
         t_call0: float,
+        on_text_delta: Optional[Callable[[str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Tuple[Dict[str, Any], Optional[float], int]:
         """Consumes either an OpenAI SSE stream or a raw JSON response body safely."""
         headers_obj = getattr(resp, "headers", None)
@@ -1264,11 +1326,12 @@ class ModelAdapter:
         usage: Dict[str, Any] = {}
         timings: Optional[Dict[str, Any]] = None
         stats: Optional[Dict[str, Any]] = None
+        sse_error: Optional[str] = None
         ttft_ms: Optional[float] = None
         total_bytes = 0
 
         def _handle_sse_line(raw_line: Any) -> bool:
-            nonlocal finish_reason, model_name, usage, timings, stats, ttft_ms, total_bytes
+            nonlocal finish_reason, model_name, usage, timings, stats, sse_error, ttft_ms, total_bytes
             if isinstance(raw_line, (bytes, bytearray)):
                 total_bytes += len(raw_line)
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1281,6 +1344,10 @@ class ModelAdapter:
             if data_str == "[DONE]":
                 return True
             ev = json.loads(data_str)
+            if ev.get("error"):
+                err_obj = ev["error"]
+                sse_error = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                return True
             if ev.get("model") and not model_name:
                 model_name = ev.get("model")
             if isinstance(ev.get("usage"), dict) and ev["usage"]:
@@ -1302,7 +1369,13 @@ class ModelAdapter:
                     if ttft_ms is None and (d_txt or d_rc or d_tc):
                         ttft_ms = (time.perf_counter() - t_call0) * 1000.0
                     if d_txt:
-                        content_parts.append(str(d_txt))
+                        d_txt_str = str(d_txt)
+                        content_parts.append(d_txt_str)
+                        if on_text_delta is not None and not tool_calls_acc:
+                            try:
+                                on_text_delta(d_txt_str)
+                            except Exception:
+                                pass
                     if d_rc:
                         reasoning_parts.append(str(d_rc))
                     if isinstance(d_tc, list):
@@ -1334,10 +1407,16 @@ class ModelAdapter:
 
         if lines_iter is not None:
             for ln in lines_iter:
+                if cancel_check is not None and cancel_check():
+                    sse_error = sse_error or "cancelled"
+                    break
                 if _handle_sse_line(ln):
                     break
         else:
             while True:
+                if cancel_check is not None and cancel_check():
+                    sse_error = sse_error or "cancelled"
+                    break
                 raw_ln = resp.readline()
                 if not raw_ln:
                     break
@@ -1363,6 +1442,8 @@ class ModelAdapter:
             out_obj["timings"] = timings
         if stats is not None:
             out_obj["stats"] = stats
+        if sse_error is not None:
+            out_obj["sse_error"] = sse_error
         return out_obj, ttft_ms, total_bytes
 
     def _generate_openai_compat_with_tools(
@@ -1377,6 +1458,8 @@ class ModelAdapter:
         max_tokens: int,
         tool_choice: str,
         retry_transient: bool,
+        on_text_delta: Optional[Callable[[str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         url, headers, model, eff_timeout = self._get_openai_compat_config(
             provider_name, timeout=timeout, default_groq_timeout=6.0
@@ -1408,6 +1491,8 @@ class ModelAdapter:
             eff_reasoning = self._get_lm_studio_reasoning_effort()
             if eff_reasoning is not None:
                 payload["reasoning_effort"] = eff_reasoning
+                if eff_reasoning == "none":
+                    payload["enable_thinking"] = False
         openai_tools = self._build_openai_tools(tools)
         if openai_tools:
             payload["tools"] = openai_tools
@@ -1428,11 +1513,26 @@ class ModelAdapter:
         provider_label = "llama-server" if provider_name == "llama_server" else ("LM Studio" if provider_name == "lm_studio" else "Groq")
         attempts = 2 if retry_transient else 1
         last_err = ""
+        use_session = (
+            provider_name in ("lm_studio", "llama_server")
+            and urllib.request.urlopen is _ORIG_URLLIB_OPEN
+        )
 
         for attempt in range(attempts):
+            if cancel_check is not None and cancel_check():
+                return {
+                    "ok": False,
+                    "content": "",
+                    "tool_calls": [],
+                    "finish_reason": "CANCELLED",
+                    "provider": provider_name,
+                    "model": model,
+                    "provider_opaque": {},
+                    "cancelled": True,
+                    "error": "Request cancelled",
+                }
             t_call0 = time.perf_counter()
             try:
-                req = urllib.request.Request(url, data=body_bytes, headers=headers)
                 with perf_span(
                     "llm",
                     f"{provider_name}:{model}",
@@ -1444,8 +1544,42 @@ class ModelAdapter:
                         "tool_schema_bytes": tool_schema_bytes,
                     },
                 ) as span_meta:
-                    with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-                        data, ttft_ms, resp_bytes_len = self._consume_openai_sse_stream(resp, t_call0)
+                    if use_session:
+                        s_resp = self._get_http_session().post(
+                            url,
+                            data=body_bytes,
+                            headers=headers,
+                            timeout=eff_timeout,
+                            stream=use_stream,
+                        )
+                        if s_resp.status_code >= 400:
+                            err_body = s_resp.text[:300]
+                            s_resp.close()
+                            raise RuntimeError(f"HTTP {s_resp.status_code} from {provider_label}: {err_body}")
+                        with _RequestsStreamAdapter(s_resp) as resp:
+                            data, ttft_ms, resp_bytes_len = self._consume_openai_sse_stream(
+                                resp, t_call0, on_text_delta=on_text_delta, cancel_check=cancel_check
+                            )
+                    else:
+                        req = urllib.request.Request(url, data=body_bytes, headers=headers)
+                        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                            data, ttft_ms, resp_bytes_len = self._consume_openai_sse_stream(
+                                resp, t_call0, on_text_delta=on_text_delta, cancel_check=cancel_check
+                            )
+                    if cancel_check is not None and cancel_check():
+                        return {
+                            "ok": False,
+                            "content": "",
+                            "tool_calls": [],
+                            "finish_reason": "CANCELLED",
+                            "provider": provider_name,
+                            "model": model,
+                            "provider_opaque": {},
+                            "cancelled": True,
+                            "error": "Request cancelled",
+                        }
+                    if data.get("sse_error"):
+                        raise RuntimeError(f"{provider_label} stream error: {data['sse_error']}")
                     http_ms = (time.perf_counter() - t_call0) * 1000.0
                     usage = data.get("usage") or {}
                     timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
@@ -1670,6 +1804,10 @@ class ModelAdapter:
                             "response_bytes": resp_bytes_len,
                         })
                     if perf_rec:
+                        mtp_fields: Dict[str, Any] = {}
+                        for mk in ("draft_kind", "draft_rounds", "draft_n", "draft_n_accepted"):
+                            if timings.get(mk) is not None:
+                                mtp_fields[mk] = timings.get(mk)
                         perf_rec.record_llm_call({
                             "provider": provider_name,
                             "model": model,
@@ -1681,7 +1819,8 @@ class ModelAdapter:
                             **({"prefill_ms": round(prefill_ms, 3)} if prefill_ms is not None else {}),
                             **({"decode_ms": round(decode_ms, 3)} if decode_ms is not None else {}),
                             **({"prompt_tok_per_s": round(prompt_tok_per_s, 2)} if prompt_tok_per_s is not None else {}),
-                            **({"gen_tok_per_s": round(gen_tok_per_s, 2)} if gen_tok_per_s is not None else {}),
+                            **({"gen_tok_per_s": round(gen_tps_to_log := gen_tok_per_s, 2)} if gen_tok_per_s is not None else {}),
+                            **mtp_fields,
                             "prompt_tokens": p_tok,
                             "cached_tokens": cached_tokens,
                             "output_tokens": o_tok,

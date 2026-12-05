@@ -33,6 +33,7 @@ export function MenuItems() {
 
   const activeSection = sectionId ? findSectionById(sectionId) : null;
   const activeGroup = activeSection?.group;
+  const isSingleSectionGroup = (activeGroup?.sections?.length || 0) === 1;
 
   useEffect(() => {
     if (sectionId) {
@@ -41,7 +42,7 @@ export function MenuItems() {
   }, [sectionId]);
 
   const handleBackNavigation = () => {
-    if (activeGroup?.id) {
+    if (activeGroup?.id && !isSingleSectionGroup) {
       navigate(`/Categories?group=${activeGroup.id}`);
     } else {
       navigate("/Categories");
@@ -88,7 +89,11 @@ export function MenuItems() {
       {/* Compact Branded Header */}
       <CompactHeader
         onBack={handleBackNavigation}
-        backLabel={activeGroup ? `Back to ${activeGroup.titleEnglish}` : "Back to Categories"}
+        backLabel={
+          activeGroup && !isSingleSectionGroup
+            ? `Back to ${activeGroup.titleEnglish}`
+            : "Back to Categories"
+        }
         subtitle={activeSection?.canonicalName || "MENU ITEMS"}
         onOpenCart={() => setShowCartDrawer(true)}
       />

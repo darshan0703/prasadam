@@ -50,6 +50,10 @@ export default defineConfig({
         target: backendTarget,
         changeOrigin: true,
       },
+      "/voice": {
+        target: backendTarget,
+        changeOrigin: true,
+      },
     },
   },
   test: {

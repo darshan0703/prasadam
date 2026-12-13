@@ -432,9 +432,12 @@
   color: var(--text-secondary);
 }
 
-/* Touch Control Slots */
+/* Touch Control Slots (Consistent width prevents layout jump between Add & Stepper) */
 .card-controls-slot {
   flex-shrink: 0;
+  min-width: 144px;
+  display: flex;
+  justify-content: flex-end;
 }
 
 /* Touch Add Button (Min touch target 50px+) */
@@ -443,20 +446,20 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-width: 124px;
+  width: 144px;
   height: 52px;
-  padding: 0 20px;
+  padding: 0 18px;
   border-radius: 9999px;
   background: var(--primary-green);
   color: var(--bg-cream);
   border: 1.5px solid var(--accent-gold);
-  font-family: var(--font-sans);
+  font-family: 'Flame', var(--font-sans), sans-serif;
   font-size: 16px;
   font-weight: 700;
-  letter-spacing: 0.8px;
+  letter-spacing: 0.6px;
   cursor: pointer;
   box-shadow: 0 4px 12px rgba(12, 56, 35, 0.18);
-  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease, border-color 0.18s ease;
   box-sizing: border-box;
 }
 
@@ -479,19 +482,56 @@
   color: #FFFFFF;
 }
 
-/* Stepper Control (Min 48px touch targets) */
+.card-add-touch-btn.pending-request {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+.card-add-error-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #B71C1C;
+  background: #FFEBEE;
+  border: 1px solid #FFCDD2;
+  border-radius: 10px;
+  padding: 5px 10px;
+  margin-top: 6px;
+}
+
+/* Stepper Control (Min 48px touch targets, smooth transition from Add without width shift) */
+@keyframes stepperMorphIn {
+  from {
+    opacity: 0.65;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 .touch-stepper-control {
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
-  min-width: 140px;
+  width: 144px;
   height: 52px;
   border-radius: 9999px;
-  background: #072517;
-  border: 1.5px solid var(--accent-gold);
+  background: #0C3823;
+  border: 1.5px solid #FF8D28;
   padding: 0 4px;
-  box-shadow: 0 4px 14px rgba(7, 37, 23, 0.25);
+  box-shadow: 0 6px 16px rgba(12, 56, 35, 0.22);
   box-sizing: border-box;
+  animation: stepperMorphIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .touch-stepper-control {
+    animation: none !important;
+  }
 }
 
 .stepper-touch-btn {

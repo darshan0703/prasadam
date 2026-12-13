@@ -71,6 +71,18 @@
   color: var(--text-secondary, #4B5563);
 }
 
+.clarification-ingredient-disclaimer {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(27, 77, 62, 0.06);
+  border-left: 3px solid var(--primary-green, #1B4D3E);
+  font-family: var(--font-sans, sans-serif);
+  font-size: 14.5px;
+  line-height: 1.4;
+  color: var(--primary-green, #1B4D3E);
+}
+
 .clarification-progress-strips {
   display: flex;
   flex-wrap: wrap;

@@ -149,4 +149,17 @@ describe("Prasadam Categories Browsing Experience", () => {
     // Session remains completely intact
     expect(sessionStorage.getItem("session_id")).toBe("test-session-1234");
   });
+
+  it("navigates single-section macro-groups (Indian Breads) directly to menu-items on touch", () => {
+    renderWithProviders(["/Categories"]);
+
+    const breadsGroupCard = screen.getByRole("button", {
+      name: /Indian Breads/i,
+    });
+    fireEvent.click(breadsGroupCard);
+
+    expect(mockNavigate).toHaveBeenCalledWith(
+      "/menu-items?section=indian_breads_roti"
+    );
+  });
 });

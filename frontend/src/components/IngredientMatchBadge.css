@@ -1,0 +1,65 @@
+.ingredient-match-badge-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ingredient-match-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 10px;
+  font-family: var(--font-sans, sans-serif);
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.2px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ingredient-match-badge-wrap.compact .ingredient-match-pill {
+  font-size: 13px;
+  padding: 4px 10px;
+}
+
+.ingredient-match-icon {
+  flex-shrink: 0;
+}
+
+.ingredient-match-label {
+  overflow-wrap: anywhere;
+}
+
+.ingredient-match-pill.contains {
+  background: #ECFDF5;
+  color: #065F46;
+  border: 1.5px solid #6EE7B7;
+}
+
+.ingredient-match-pill.optional {
+  background: #FFFBEB;
+  color: #92400E;
+  border: 1.5px dashed #F59E0B;
+}
+
+.ingredient-match-pill.absent {
+  background: #EFF6FF;
+  color: #1E3A8A;
+  border: 1.5px solid #93C5FD;
+}
+
+.ingredient-match-pill.unknown {
+  background: #F3F4F6;
+  color: #374151;
+  border: 1.5px dotted #9CA3AF;
+}
+
+.ingredient-match-explanation {
+  margin: 0;
+  font-family: var(--font-sans, sans-serif);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-secondary, #4B5563);
+}

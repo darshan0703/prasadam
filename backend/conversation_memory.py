@@ -4,8 +4,10 @@ Maintains structured dialogue history, entity references, pending clarifications
 and customer preferences across multiple turns for TheAtom Prasadam kiosk.
 """
 
+import copy
+import threading
 import time
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from pydantic import BaseModel, Field
 
 
@@ -51,6 +53,14 @@ def project_clarification_for_llm(
                 entry_b["kannadaName"] = opt["kannadaName"]
             if opt.get("section_name"):
                 entry_b["section_name"] = opt["section_name"]
+            if isinstance(opt.get("ingredient_match"), dict):
+                im = opt["ingredient_match"]
+                entry_b["ingredient_match"] = {
+                    "badge_type": im.get("badge_type"),
+                    "confidence": im.get("confidence"),
+                    "matched_ingredients": list(im.get("matched_ingredients") or []),
+                    "verified_absent_ingredients": list(im.get("verified_absent_ingredients") or []),
+                }
             slim_opts_browse.append(entry_b)
         out_browse: Dict[str, Any] = {
             "clarification_active": True,
@@ -62,6 +72,17 @@ def project_clarification_for_llm(
             "browse_query": disc_query or clar_payload.get("query"),
             "options": slim_opts_browse,
         }
+        for summary_k in (
+            "matched_ingredients",
+            "excluded_ingredients",
+            "ingredient_certainty",
+            "definite_match_count",
+            "optional_or_variable_count",
+            "explicitly_absent_count",
+            "total_matches",
+        ):
+            if summary_k in clar_payload and clar_payload[summary_k] is not None:
+                out_browse[summary_k] = clar_payload[summary_k]
         if clar_payload.get("has_pending_order"):
             out_browse["has_pending_order"] = True
             if clar_payload.get("pending_order_summary"):
@@ -133,6 +154,9 @@ class DialogueTurn(BaseModel):
     turn_index: int
     user_message: str
     assistant_response: str
+    prompt_user_content: Optional[str] = None
+    prompt_layer_c_snapshot: Optional[Dict[str, Any]] = None
+    prompt_layer_c_emitted_keys: List[str] = Field(default_factory=list)
     intent: Optional[str] = None
     target_id: Optional[str] = None
     action_type: Optional[str] = None
@@ -140,6 +164,8 @@ class DialogueTurn(BaseModel):
     tool_results_summary: Optional[str] = None
     input_modality: Optional[str] = None
     screen: Optional[str] = None
+    operation_state: Optional[str] = None
+    response_delivered: bool = True
     timestamp: float = Field(default_factory=time.time)
 
 
@@ -153,10 +179,14 @@ class SessionConversationMemory:
     def __init__(self, session_id: str, max_turns: int = 8):
         self.session_id: str = session_id
         self.max_turns: int = max_turns
+        self._turns_lock = threading.RLock()
         self.dialogue_turns: List[DialogueTurn] = []
         self.active_screen: str = "home"
         self.active_category: Optional[str] = None
         self.active_section: Optional[str] = None
+        self.previous_screen: Optional[str] = None
+        self.previous_category: Optional[str] = None
+        self.previous_section: Optional[str] = None
         self.recently_discussed_items: List[str] = []  # Item IDs in recency order (max 6)
         self.selected_item_id: Optional[str] = None     # Current item in focus/detail
         self.last_added_item_id: Optional[str] = None   # Last item successfully added to cart
@@ -169,6 +199,8 @@ class SessionConversationMemory:
         self.cheapest_item: Optional[Dict[str, Any]] = None
         self.rejected_items: List[str] = []
         self.pending_checkout: bool = False
+        self.checkout_order_confirmed: bool = False
+        self.selected_payment_method: Optional[str] = None
         self.pending_clear_cart: bool = False
         self.last_order_number: Optional[str] = None
         self.conversational_phase: str = "browsing"
@@ -177,6 +209,8 @@ class SessionConversationMemory:
         self.last_input_modality: Optional[str] = None
         self.gemini_interaction_id: Optional[str] = None
         self.gemini_interaction_updated_at: Optional[float] = None
+        self.completed_turn_operations: Dict[str, Dict[str, Any]] = {}
+        self.pending_undelivered_operation: Optional[Dict[str, Any]] = None
         self.created_at: float = time.time()
         self.updated_at: float = time.time()
 
@@ -194,28 +228,57 @@ class SessionConversationMemory:
         tool_results_summary: Optional[str] = None,
         input_modality: Optional[str] = None,
         screen: Optional[str] = None,
+        operation_state: Optional[str] = None,
+        response_delivered: bool = True,
+        prompt_user_content: Optional[str] = None,
+        prompt_layer_c_snapshot: Optional[Dict[str, Any]] = None,
+        prompt_layer_c_emitted_keys: Optional[List[str]] = None,
+        expected_prev_turn_index: Optional[int] = None,
+        enforce_prev_turn_index: bool = False,
         **kwargs
     ) -> DialogueTurn:
         """Appends a completed dialogue turn and shifts window if max size exceeded."""
         msg = (user_utterance or user_message or "").strip()
         act = action_type or (actions[0] if actions else None)
         tgt = target_id or (items_mentioned[0] if items_mentioned else None)
-        turn = DialogueTurn(
-            turn_index=len(self.dialogue_turns) + 1,
-            user_message=msg,
-            assistant_response=assistant_response.strip(),
-            intent=intent,
-            target_id=tgt,
-            action_type=act,
-            tool_calls=list(tool_calls or []),
-            tool_results_summary=tool_results_summary,
-            input_modality=input_modality,
-            screen=screen or self.active_screen,
-            timestamp=time.time(),
-        )
-        self.dialogue_turns.append(turn)
-        if len(self.dialogue_turns) > self.max_turns:
-            self.dialogue_turns = self.dialogue_turns[-self.max_turns:]
+        with self._turns_lock:
+            cur_last_idx = self.last_turn_index()
+            if enforce_prev_turn_index and cur_last_idx != expected_prev_turn_index:
+                # Another concurrent turn committed on this session while in flight;
+                # clear delta tracking on this turn so the next turn re-emits full context.
+                eff_prompt_user = None
+                eff_layer_c_snap = None
+                eff_emitted_keys: List[str] = []
+            else:
+                eff_prompt_user = prompt_user_content
+                eff_layer_c_snap = (
+                    copy.deepcopy(prompt_layer_c_snapshot)
+                    if prompt_layer_c_snapshot is not None
+                    else None
+                )
+                eff_emitted_keys = list(prompt_layer_c_emitted_keys or [])
+            next_index = (int(self.dialogue_turns[-1].turn_index) + 1) if self.dialogue_turns else 1
+            turn = DialogueTurn(
+                turn_index=next_index,
+                user_message=msg,
+                assistant_response=assistant_response.strip(),
+                prompt_user_content=eff_prompt_user,
+                prompt_layer_c_snapshot=eff_layer_c_snap,
+                prompt_layer_c_emitted_keys=eff_emitted_keys,
+                intent=intent,
+                target_id=tgt,
+                action_type=act,
+                tool_calls=list(tool_calls or []),
+                tool_results_summary=tool_results_summary,
+                input_modality=input_modality,
+                screen=screen or self.active_screen,
+                operation_state=operation_state,
+                response_delivered=bool(response_delivered),
+                timestamp=time.time(),
+            )
+            self.dialogue_turns.append(turn)
+            if len(self.dialogue_turns) > self.max_turns:
+                self.dialogue_turns = self.dialogue_turns[-self.max_turns:]
         if items_mentioned:
             for itm in items_mentioned:
                 self.record_item_discussion(itm)
@@ -223,6 +286,19 @@ class SessionConversationMemory:
             self.last_input_modality = input_modality
         self.updated_at = time.time()
         return turn
+
+    def last_turn_index(self) -> Optional[int]:
+        """Returns the authoritative turn_index of the latest DialogueTurn, or None when empty."""
+        return self.dialogue_turns[-1].turn_index if self.dialogue_turns else None
+
+    def find_turn_by_index(self, turn_index: Optional[int]) -> Optional[DialogueTurn]:
+        """Finds a DialogueTurn in the active window by its turn_index."""
+        if turn_index is None:
+            return None
+        for dt in reversed(self.dialogue_turns):
+            if dt.turn_index == turn_index:
+                return dt
+        return None
 
     def record_item_discussion(self, item_id: str):
         """Records an item ID as recently discussed, keeping the 6 most recent unique items."""
@@ -305,19 +381,6 @@ class SessionConversationMemory:
         self.last_options_shown = [it for it in (options or []) if isinstance(it, dict)][:30]
         self.updated_at = time.time()
 
-    def record_rejected_items(self, item_ids: List[str]):
-        """Records items the customer declined so recommendations avoid repeating them."""
-        for iid in item_ids or []:
-            if iid and iid not in self.rejected_items:
-                self.rejected_items.append(iid)
-        self.updated_at = time.time()
-
-    def set_customer_preference(self, key: str, value: Any):
-        """Stores an observed session preference (e.g. diet, taste_mood, budget_cap)."""
-        if key and value is not None:
-            self.customer_preferences[key] = value
-            self.updated_at = time.time()
-
     def get_repeat_count(self, intent: Optional[str], target_id: Optional[str] = None) -> int:
         """Counts how many prior turns in this session already asked about the same intent/target."""
         if not intent:
@@ -343,6 +406,8 @@ class SessionConversationMemory:
         self.cheapest_item = None
         self.rejected_items = []
         self.pending_checkout = False
+        self.checkout_order_confirmed = False
+        self.selected_payment_method = None
         self.pending_clear_cart = False
         self.last_order_number = None
         self.conversational_phase = "browsing"
@@ -352,8 +417,13 @@ class SessionConversationMemory:
         self.active_screen = "home"
         self.active_category = None
         self.active_section = None
+        self.previous_screen = None
+        self.previous_category = None
+        self.previous_section = None
         self.gemini_interaction_id = None
         self.gemini_interaction_updated_at = None
+        self.completed_turn_operations.clear()
+        self.pending_undelivered_operation = None
         self.updated_at = time.time()
 
     def update_screen_context(
@@ -362,7 +432,8 @@ class SessionConversationMemory:
         category: Optional[str] = None,
         section: Optional[str] = None
     ):
-        """Updates the visible kiosk navigation context."""
+        """Updates the visible kiosk navigation context while tracking previous page."""
+        old_state = (self.active_screen, self.active_category, self.active_section)
         if screen:
             self.active_screen = screen
             if screen in ("home", "categories", "cart", "order_complete"):
@@ -374,18 +445,30 @@ class SessionConversationMemory:
             self.active_category = category
         if section is not None:
             self.active_section = section
+        new_state = (self.active_screen, self.active_category, self.active_section)
+        if new_state != old_state and old_state[0]:
+            self.previous_screen, self.previous_category, self.previous_section = old_state
         self.updated_at = time.time()
 
-    def build_history_messages(self, max_turns: int = 6) -> List[Dict[str, Any]]:
+    def build_history_messages(
+        self,
+        max_turns: int = 6,
+        preserve_prompt_user_content: bool = False,
+    ) -> List[Dict[str, Any]]:
         """
         Exports completed dialogue turns in chronological alternating user/assistant messages
-        for structured Gemini `contents[]` (Layer B). Preserves compact executed tool outcome
-        notes inside the assistant turn without leaking stale historical carts/screens.
+        for structured `contents[]` (Layer B). Preserves natural assistant turns without
+        leaking `[POS Tools: ...]` bracketed signatures that local models may imitate as plain text.
+        When preserve_prompt_user_content=True, emits the verbatim prompt_user_content from prior
+        turns so KV-cached runtimes preserve exact prefix tokens byte-for-byte.
         """
-        turns = self.dialogue_turns[-max_turns:]
+        with self._turns_lock:
+            turns = list(self.dialogue_turns[-max_turns:])
         messages: List[Dict[str, Any]] = []
         for t in turns:
-            u_msg = (t.user_message or "").strip()
+            u_msg = (t.prompt_user_content or "") if preserve_prompt_user_content else ""
+            if not u_msg.strip():
+                u_msg = (t.user_message or "").strip()
             if not u_msg:
                 continue
             messages.append({"role": "user", "content": u_msg})
@@ -396,16 +479,61 @@ class SessionConversationMemory:
                     for tc in t.tool_calls[:4]
                 )
             a_msg = (t.assistant_response or "").strip()
-            if tool_note and a_msg:
-                combined_assistant = f"[POS Tools: {tool_note}]\n{a_msg}"
-            elif a_msg:
+            if a_msg:
                 combined_assistant = a_msg
             elif tool_note:
-                combined_assistant = f"[POS Tools: {tool_note}]"
+                combined_assistant = f"Completed action ({tool_note})."
             else:
-                combined_assistant = "[Responded to customer]"
+                combined_assistant = "Responded to customer."
             messages.append({"role": "assistant", "content": combined_assistant})
         return messages
+
+    def get_retained_layer_c_state(self, max_turns: int = 6) -> Optional[Dict[str, Any]]:
+        """
+        Returns the subset of Layer C fields whose full JSON values remain visible inside the
+        retained `dialogue_turns[-max_turns:]` window, provided the latest turn preserved its
+        exact `prompt_user_content`. Prevents delta references to evicted or untracked turns.
+        """
+        with self._turns_lock:
+            turns = list(self.dialogue_turns[-max_turns:])
+        if not turns:
+            return None
+        latest = turns[-1]
+        if not latest.prompt_user_content or latest.prompt_layer_c_snapshot is None:
+            return None
+        full_keys_in_window = set()
+        for t in turns:
+            if t.prompt_user_content and t.prompt_layer_c_emitted_keys:
+                full_keys_in_window.update(t.prompt_layer_c_emitted_keys)
+        return {
+            key: copy.deepcopy(val)
+            for key, val in latest.prompt_layer_c_snapshot.items()
+            if key in full_keys_in_window
+        }
+
+    def build_history_and_retained_layer_c(
+        self,
+        *,
+        max_turns: int = 6,
+        preserve_prompt_user_content: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], Optional[int]]:
+        """
+        Atomically snapshots Layer B history messages, retained Layer C baseline state, and the
+        observed `last_turn_index` under `_turns_lock` so concurrent same-session requests
+        cannot interleave mismatched history and delta context.
+        """
+        with self._turns_lock:
+            history = self.build_history_messages(
+                max_turns=max_turns,
+                preserve_prompt_user_content=preserve_prompt_user_content,
+            )
+            retained = (
+                self.get_retained_layer_c_state(max_turns=max_turns)
+                if preserve_prompt_user_content
+                else None
+            )
+            last_idx = self.last_turn_index()
+        return history, retained, last_idx
 
     def format_history_for_prompt(self, max_turns: int = 6) -> str:
         """
@@ -509,6 +637,9 @@ class SessionConversationMemory:
             interaction_state["browse_selection"] = proj_browse
         if self.pending_checkout:
             interaction_state["pending_checkout"] = True
+            interaction_state["checkout_order_confirmed"] = bool(self.checkout_order_confirmed)
+        if self.selected_payment_method:
+            interaction_state["selected_payment_method"] = self.selected_payment_method
         if self.pending_clear_cart:
             interaction_state["pending_clear_cart"] = True
         if self.last_order_number:
@@ -517,6 +648,13 @@ class SessionConversationMemory:
             interaction_state["repeat_count"] = repeat_count
         if self.last_input_modality and self.last_input_modality != "unknown":
             interaction_state["input_modality"] = self.last_input_modality
+        if isinstance(self.pending_undelivered_operation, dict):
+            interaction_state["prior_undelivered_operation"] = {
+                "status": "completed_before_disconnect",
+                "summary": self.pending_undelivered_operation.get("summary"),
+                "cart_count": self.pending_undelivered_operation.get("cart_count"),
+                "cart_total": self.pending_undelivered_operation.get("cart_total"),
+            }
 
         prefs: Dict[str, Any] = dict(self.customer_preferences)
         if self.rejected_items:
@@ -554,65 +692,6 @@ class SessionConversationMemory:
             },
         }
 
-    def build_seven_part_context(
-        self,
-        *,
-        catalogue_overview: List[Dict[str, Any]],
-        cart_items: List[Dict[str, Any]],
-        cart_count: int,
-        cart_total: float,
-        ui_context: Optional[Dict[str, Any]] = None,
-        repeat_count: int = 1,
-    ) -> Dict[str, Any]:
-        """Builds clean 7-category structured context distinguishing catalogue vs screen options."""
-        live = self.build_live_context_snapshot(
-            cart_items=cart_items,
-            cart_count=cart_count,
-            cart_total=cart_total,
-            ui_context=ui_context,
-            repeat_count=repeat_count,
-        )
-        recent_history = [
-            {
-                "turn": t.turn_index,
-                "customer": t.user_message,
-                "tools": t.tool_results_summary or "",
-                "cashier": t.assistant_response,
-            }
-            for t in self.dialogue_turns[-6:]
-        ]
-        # Preserve expected interaction_state keys for direct unit callers of 7-part context
-        full_interaction = {
-            "conversational_phase": self.conversational_phase,
-            "pending_clarification": project_clarification_for_llm(
-                self.pending_clarification,
-                active_screen=self.active_screen,
-            ),
-            "pending_checkout": self.pending_checkout,
-            "last_order_number": self.last_order_number,
-            "repeat_count": repeat_count,
-            "input_modality": self.last_input_modality or "unknown",
-            "customer_language": self.customer_language,
-            "language_preference": self.language_preference,
-        }
-        return {
-            "catalogue": catalogue_overview,
-            "currently_displayed_options": live["currently_displayed_options"],
-            "conversation_history": recent_history,
-            "interaction_state": full_interaction,
-            "customer_preferences": {
-                **dict(self.customer_preferences),
-                "rejected_items": list(self.rejected_items),
-            },
-            "conversation_references": {
-                "selected_item_id": self.selected_item_id,
-                "last_added_item_id": self.last_added_item_id,
-                "recently_discussed_items": list(self.recently_discussed_items),
-                "cheapest_item": self.cheapest_item,
-            },
-            "cart": live["cart"],
-        }
-
     def to_state_dict(self) -> Dict[str, Any]:
         """Exports structured state dictionary synced with live session memory."""
         return {
@@ -629,6 +708,8 @@ class SessionConversationMemory:
             "active_clarification_view": self.get_active_display_selection(),
             "pending_order_quantity": self.pending_order_quantity,
             "pending_checkout": self.pending_checkout,
+            "checkout_order_confirmed": self.checkout_order_confirmed,
+            "selected_payment_method": self.selected_payment_method,
             "last_order_number": self.last_order_number,
             "rejected_items": list(self.rejected_items),
             "customer_preferences": dict(self.customer_preferences),
@@ -658,9 +739,6 @@ class ConversationMemoryManager:
         sid = (session_id or "").strip()
         if sid in self._memories:
             del self._memories[sid]
-
-    def clear_all(self):
-        self._memories.clear()
 
 
 # Global Singleton Manager

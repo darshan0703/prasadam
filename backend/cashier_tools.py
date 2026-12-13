@@ -1,1477 +1,334 @@
 """
-Deterministic POS Tool Inventory & Validation Boundary for TheAtom Prasadam Cashier.
+Deterministic POS Tool Execution Coordinator & Session Clarification Helpers
+for TheAtom Prasadam Cashier.
 
-All menu lookups, pricing calculations, availability checks, cart mutations,
-navigation updates, and checkout/clear-cart boundaries live here as strict,
-authoritative backend operations invoked via native LLM tool calls.
+Cart math lives in `cart_engine.py`, tool schemas & capability gating live in
+`tool_schemas.py`, and catalog ranking/subset matching lives in `catalog_matcher.py`.
+This module re-exports those symbols for full backward compatibility.
 """
 
+import json
 import re
 import time
-import json
-import difflib
 import logging
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
-from pydantic import BaseModel, Field, ConfigDict, model_validator
+from pydantic import BaseModel
 
+from cart_engine import _make_cart_line, apply_cart_actions, calculate_cart_totals
+from catalog_matcher import (
+    _build_clarification_option,
+    _build_clarification_question,
+    _compact_item_view,
+    _extract_browse_subset_tokens,
+    _extract_pack_info,
+    _filter_browse_subset_items,
+    _match_products_for_order,
+    _norm_tokens,
+    _score_catalog_item,
+    _score_name_match,
+    _word_similarity,
+    build_item_attribute_evidence,
+    evaluate_exclusion_evidence,
+)
 from conversation_memory import SessionConversationMemory, project_clarification_for_llm
+from ingredient_conditions import (
+    IngredientFilterConditions,
+    check_item_ingredient,
+    evaluate_pool_with_ingredient_conditions,
+    parse_ingredient_conditions,
+)
+from ingredient_knowledge import KNOWLEDGE_BASIS
+from menu_data import build_catalogue_metadata
 from perf_instrumentation import get_current_perf_record, perf_span
+from tool_schemas import (
+    BrowseOrSearchMenuArgs,
+    CheckoutControlArgs,
+    FindAndOrderItemSpec,
+    FindAndOrderItemsArgs,
+    GetCartAndCompareArgs,
+    GetItemDetailsArgs,
+    GetRestaurantPolicyOrOrderArgs,
+    ModifyCartArgs,
+    ModifyCartOpArgs,
+    NavigateKioskArgs,
+    PendingClarificationRequestArgs,
+    PendingRequestUpdateSpec,
+    ResolveClarificationArgs,
+    TOOL_CAPABILITY_METADATA,
+    TOOL_DECLARATIONS,
+    TOOL_DECLARATIONS_BY_NAME,
+    ToolCapabilityRegistry,
+)
 
 logger = logging.getLogger("prasadam.cashier_tools")
 
-
-# ==============================================================================
-# Authoritative Cart Execution Engine
-# ==============================================================================
-
-def calculate_cart_totals(cart: List[Dict[str, Any]]) -> Tuple[int, float]:
-    """Computes authoritative item count and sum total from line items."""
-    item_count = sum(int(i.get("quantity", 1)) for i in cart)
-    total = round(sum(float(i.get("price", 0)) * int(i.get("quantity", 1)) for i in cart), 2)
-    return item_count, total
-
-
-def _make_cart_line(cat_item: Dict[str, Any], quantity: int) -> Dict[str, Any]:
-    unit_price = float(cat_item["price"])
-    return {
-        "id": cat_item["id"],
-        "item_id": cat_item["id"],
-        "name": cat_item["name"],
-        "price": unit_price,
-        "quantity": quantity,
-        "subtotal": round(unit_price * quantity, 2),
-        "image": cat_item.get("image", ""),
-        "section_id": cat_item.get("section_id", ""),
-        "category": cat_item.get("category"),
-        "kannadaName": cat_item.get("kannadaName"),
-        "kannada_name": cat_item.get("kannada_name"),
-    }
-
-
-def _find_cart_index(cart: List[Dict[str, Any]], item_id: Optional[str]) -> int:
-    if not item_id:
-        return -1
-    for idx, entry in enumerate(cart):
-        if entry.get("id") == item_id or entry.get("item_id") == item_id:
-            return idx
-    return -1
-
-
-def apply_cart_actions(
-    cart: List[Dict[str, Any]],
-    actions: List[Dict[str, Any]],
-    all_items_by_id: Dict[str, Dict[str, Any]],
-    max_qty: int = 99,
-) -> Dict[str, Any]:
-    """
-    Executes validated cart mutation actions against a working cart copy using
-    authoritative server catalogue prices and availability rules.
-
-    Safety invariants:
-    - Independent actions support partial success (valid ops apply, invalid ops report in rejected).
-    - `replace_cart_item` is internally atomic: both removal and addition must succeed on a clone.
-    - `remove_from_cart` and `set_quantity` on items absent from the cart explicitly reject (never silent no-op or silent insert).
-    """
-    working_cart: List[Dict[str, Any]] = [dict(i) for i in (cart or []) if isinstance(i, dict)]
-    applied: List[Dict[str, Any]] = []
-    rejected: List[Dict[str, Any]] = []
-
-    for action in actions or []:
-        action_type = action.get("type") if isinstance(action, dict) else getattr(action, "type", None)
-        payload = action.get("payload", {}) if isinstance(action, dict) else getattr(action, "payload", {})
-        payload = payload or {}
-
-        if action_type == "add_to_cart":
-            item_id = payload.get("id")
-            try:
-                qty = int(payload.get("quantity", 1))
-            except (TypeError, ValueError):
-                qty = 0
-
-            cat_item = all_items_by_id.get(item_id)
-            if not cat_item:
-                rejected.append({"type": action_type, "id": item_id, "reason": f"Item '{item_id}' not found in menu catalogue"})
-                continue
-            if cat_item.get("available") is False or cat_item.get("requires_review") is True:
-                rejected.append({"type": action_type, "id": item_id, "name": cat_item["name"], "reason": f"{cat_item['name']} is currently unavailable"})
-                continue
-            if qty <= 0 or qty > max_qty:
-                rejected.append({"type": action_type, "id": item_id, "name": cat_item["name"], "reason": f"Quantity must be between 1 and {max_qty}"})
-                continue
-
-            idx = _find_cart_index(working_cart, item_id)
-            unit_price = float(cat_item["price"])
-            if idx >= 0:
-                existing = working_cart[idx]
-                new_total_qty = int(existing.get("quantity", 1)) + qty
-                if new_total_qty > max_qty:
-                    rejected.append({"type": action_type, "id": item_id, "name": cat_item["name"], "reason": f"Maximum quantity ({max_qty}) exceeded"})
-                    continue
-                existing["quantity"] = new_total_qty
-                existing["price"] = unit_price
-                existing["subtotal"] = round(new_total_qty * unit_price, 2)
-            else:
-                working_cart.append(_make_cart_line(cat_item, qty))
-            applied.append({"type": action_type, "id": item_id, "quantity": qty, "name": cat_item["name"], "unit_price": unit_price})
-
-        elif action_type == "remove_from_cart":
-            rem_id = payload.get("id")
-            idx = _find_cart_index(working_cart, rem_id)
-            if idx < 0:
-                cat_name = (all_items_by_id.get(rem_id) or {}).get("name") or rem_id
-                rejected.append({"type": action_type, "id": rem_id, "reason": f"{cat_name} is not in your cart"})
-                continue
-            removed_entry = working_cart.pop(idx)
-            applied.append({
-                "type": action_type,
-                "id": rem_id,
-                "name": removed_entry.get("name", rem_id),
-                "removed_quantity": int(removed_entry.get("quantity", 1)),
-            })
-
-        elif action_type == "set_quantity":
-            target_id = payload.get("id")
-            try:
-                new_qty = int(payload.get("quantity", 1))
-            except (TypeError, ValueError):
-                rejected.append({"type": action_type, "id": target_id, "reason": "Invalid quantity"})
-                continue
-
-            idx = _find_cart_index(working_cart, target_id)
-            if idx < 0:
-                cat_name = (all_items_by_id.get(target_id) or {}).get("name") or target_id
-                rejected.append({"type": action_type, "id": target_id, "reason": f"{cat_name} is not currently in your cart"})
-                continue
-
-            if new_qty < 0 or new_qty > max_qty:
-                rejected.append({"type": action_type, "id": target_id, "reason": f"Quantity must be between 0 and {max_qty}"})
-                continue
-
-            entry = working_cart[idx]
-            if new_qty == 0:
-                working_cart.pop(idx)
-                applied.append({"type": action_type, "id": target_id, "quantity": 0, "name": entry.get("name", target_id)})
-            else:
-                cur_qty = int(entry.get("quantity", 1))
-                cat_item = all_items_by_id.get(target_id)
-                if new_qty > cur_qty and cat_item:
-                    if cat_item.get("available") is False or cat_item.get("requires_review") is True:
-                        rejected.append({"type": action_type, "id": target_id, "name": cat_item["name"], "reason": f"{cat_item['name']} is currently unavailable"})
-                        continue
-                unit_price = float(cat_item["price"]) if cat_item else float(entry.get("price", 0))
-                entry["price"] = unit_price
-                entry["quantity"] = new_qty
-                entry["subtotal"] = round(new_qty * unit_price, 2)
-                applied.append({"type": action_type, "id": target_id, "quantity": new_qty, "name": entry.get("name", target_id), "unit_price": unit_price})
-
-        elif action_type == "replace_cart_item":
-            remove_id = payload.get("remove_id")
-            add_id = payload.get("add_id")
-            try:
-                add_qty = int(payload.get("add_quantity", 1))
-            except (TypeError, ValueError):
-                add_qty = 0
-
-            rem_idx = _find_cart_index(working_cart, remove_id)
-            if rem_idx < 0:
-                rem_name = (all_items_by_id.get(remove_id) or {}).get("name") or remove_id
-                rejected.append({"type": action_type, "remove_id": remove_id, "add_id": add_id, "reason": f"Cannot replace: {rem_name} is not in your cart"})
-                continue
-
-            add_cat = all_items_by_id.get(add_id)
-            if not add_cat:
-                rejected.append({"type": action_type, "remove_id": remove_id, "add_id": add_id, "reason": f"Replacement item '{add_id}' not found in menu catalogue"})
-                continue
-            if add_cat.get("available") is False or add_cat.get("requires_review") is True:
-                rejected.append({"type": action_type, "remove_id": remove_id, "add_id": add_id, "name": add_cat["name"], "reason": f"Cannot replace: {add_cat['name']} is currently unavailable"})
-                continue
-            if add_qty <= 0 or add_qty > max_qty:
-                rejected.append({"type": action_type, "remove_id": remove_id, "add_id": add_id, "reason": f"Replacement quantity must be between 1 and {max_qty}"})
-                continue
-
-            # Perform on a transactional clone first
-            clone_cart = [dict(i) for i in working_cart]
-            removed_entry = clone_cart.pop(rem_idx)
-            existing_add_idx = _find_cart_index(clone_cart, add_id)
-            unit_price = float(add_cat["price"])
-            if existing_add_idx >= 0:
-                existing_add = clone_cart[existing_add_idx]
-                merged_qty = int(existing_add.get("quantity", 1)) + add_qty
-                if merged_qty > max_qty:
-                    rejected.append({"type": action_type, "remove_id": remove_id, "add_id": add_id, "reason": f"Maximum quantity ({max_qty}) exceeded for {add_cat['name']}"})
-                    continue
-                existing_add["quantity"] = merged_qty
-                existing_add["price"] = unit_price
-                existing_add["subtotal"] = round(merged_qty * unit_price, 2)
-            else:
-                clone_cart.append(_make_cart_line(add_cat, add_qty))
-
-            working_cart = clone_cart
-            applied.append({
-                "type": action_type,
-                "remove_id": remove_id,
-                "remove_name": removed_entry.get("name", remove_id),
-                "add_id": add_id,
-                "add_name": add_cat["name"],
-                "add_quantity": add_qty,
-                "unit_price": unit_price,
-            })
-
-        elif action_type == "clear_cart":
-            working_cart = []
-            applied.append({"type": action_type})
-
-    item_count, total = calculate_cart_totals(working_cart)
-    return {
-        "cart": working_cart,
-        "cart_count": item_count,
-        "cart_total": total,
-        "applied": applied,
-        "rejected": rejected,
-    }
-
-
-# ==============================================================================
-# Strict Pydantic Argument Models for POS Tools
-# ==============================================================================
-
-class BrowseOrSearchMenuArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    query: Optional[str] = None
-    category_id: Optional[str] = None
-    section_id: Optional[str] = None
-    dietary_filter: Optional[str] = None  # "jain" or "pure_veg"
-    spice_level: Optional[str] = Field(default=None, pattern="^(none|mild|medium|spicy)$")
-    serving_temperature: Optional[str] = Field(default=None, pattern="^(hot|warm|chilled|room_temperature)$")
-    sort_by: Optional[str] = "relevance"  # "relevance" | "price_asc" | "price_desc"
-    max_price: Optional[float] = None
-    include_unavailable: bool = False
-    mode: str = Field(default="order", pattern="^(order|browse)$")
-    intended_quantity: int = Field(default=1, ge=1, le=99)
-    limit: int = Field(default=25, ge=1, le=35)
-
-
-class GetItemDetailsArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    item_id: Optional[str] = None
-    item_name: Optional[str] = None
-
-
-class GetCartAndCompareArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    compare_item_ids: Optional[List[str]] = None
-    budget: Optional[float] = None
-
-
-class GetRestaurantPolicyOrOrderArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    topic: str = Field(
-        default="general_info",
-        pattern="^(dietary_and_jain|hours_and_service|payment_methods|order_status|general_info)$",
-    )
-    order_id: Optional[str] = None
-
-
-class ModifyCartOpArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    op: str = Field(..., pattern="^(add|remove|set_quantity|replace)$")
-    item_id: Optional[str] = None
-    quantity: Optional[int] = Field(default=None, ge=0, le=99)
-    remove_item_id: Optional[str] = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_legacy_fields(cls, data: Any) -> Any:
-        """Normalizes legacy add_item_id/add_quantity aliases into the canonical contract."""
-        if not isinstance(data, dict):
-            return data
-        d = dict(data)
-        op = d.get("op")
-        add_item_id = d.pop("add_item_id", None)
-        add_quantity = d.pop("add_quantity", None)
-
-        if op in ("add", "set_quantity", "replace"):
-            if not d.get("item_id") and add_item_id:
-                d["item_id"] = add_item_id
-            if op in ("add", "replace") and d.get("quantity") is None and add_quantity is not None:
-                d["quantity"] = add_quantity
-        elif op == "remove":
-            if not d.get("item_id") and d.get("remove_item_id"):
-                d["item_id"] = d.pop("remove_item_id")
-            else:
-                d.pop("remove_item_id", None)
-        return d
-
-    @model_validator(mode="after")
-    def _validate_op_contract(self) -> "ModifyCartOpArgs":
-        if self.op == "add":
-            if not (self.item_id and self.item_id.strip()):
-                raise ValueError("'item_id' is required for op='add'.")
-            if self.remove_item_id is not None:
-                raise ValueError("'remove_item_id' is only valid for op='replace'.")
-            if self.quantity is not None and self.quantity < 1:
-                raise ValueError("'quantity' must be >= 1 for op='add'.")
-        elif self.op == "remove":
-            if not (self.item_id and self.item_id.strip()):
-                raise ValueError("'item_id' is required for op='remove'.")
-            if self.remove_item_id is not None:
-                raise ValueError("'remove_item_id' is only valid for op='replace'.")
-        elif self.op == "set_quantity":
-            if not (self.item_id and self.item_id.strip()):
-                raise ValueError("'item_id' is required for op='set_quantity'.")
-            if self.quantity is None:
-                raise ValueError("'quantity' is required for op='set_quantity'.")
-            if self.remove_item_id is not None:
-                raise ValueError("'remove_item_id' is only valid for op='replace'.")
-        elif self.op == "replace":
-            if not (self.remove_item_id and self.remove_item_id.strip()):
-                raise ValueError("'remove_item_id' is required for op='replace'.")
-            if not (self.item_id and self.item_id.strip()):
-                raise ValueError("'item_id' (replacement item ID to add) is required for op='replace'.")
-            if self.quantity is not None and self.quantity < 1:
-                raise ValueError("'quantity' must be >= 1 for op='replace'.")
-        return self
-
-
-class ModifyCartArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    operations: List[ModifyCartOpArgs] = Field(..., min_length=1, max_length=10)
-
-
-class PendingClarificationRequestArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    query: str = Field(..., min_length=1)
-    quantity: int = Field(default=1, ge=1, le=99)
-
-
-class NavigateKioskArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    target_screen: str = Field(
-        ...,
-        pattern="^(home|categories|subcategories|menu_items|product|clarification|cart|previous)$",
-    )
-    category_id: Optional[str] = None
-    section_id: Optional[str] = None
-    item_id: Optional[str] = None
-    clarification_query: Optional[str] = None
-    intended_quantity: int = Field(default=1, ge=1, le=99)
-    clarification_question: Optional[str] = None
-    candidate_item_ids: Optional[List[str]] = None
-    pending_requests: Optional[List[PendingClarificationRequestArgs]] = None
-
-
-class ResolveClarificationArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: str = Field(default="select", pattern="^(select|cancel)$")
-    item_id: Optional[str] = None
-    order_quantity: Optional[int] = Field(default=None, ge=1, le=99)
-
-
-class CheckoutControlArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: str = Field(
-        ...,
-        pattern="^(initiate_checkout|cancel_checkout|request_clear_cart|confirm_clear_cart)$",
-    )
-
-
-class FindAndOrderItemSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    query: str = Field(..., min_length=1)
-    quantity: int = Field(default=1, ge=1, le=99)
-    dietary_filter: Optional[str] = Field(default=None, pattern="^(jain|pure_veg)$")
-    spice_level: Optional[str] = Field(default=None, pattern="^(none|mild|medium|spicy)$")
-    serving_temperature: Optional[str] = Field(default=None, pattern="^(hot|warm|chilled|room_temperature)$")
-
-
-class FindAndOrderItemsArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    items: List[FindAndOrderItemSpec] = Field(..., min_length=1, max_length=10)
-
-
-# ==============================================================================
-# Clean Flat Tool Declarations (Gemini + Groq Compatible)
-# ==============================================================================
-
-TOOL_DECLARATIONS: List[Dict[str, Any]] = [
-    {
-        "name": "browse_or_search_menu",
-        "description": (
-            "Search or browse the authoritative vegetarian menu by query (name, ingredients, taste, prep), "
-            "category_id, section_id, dietary_filter, spice_level, serving_temperature, max_price, or sort_by. "
-            "Returns canonical item IDs, names, INR prices, availability, and attributes."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Dish, ingredient, or style keywords (e.g. 'Paneer', 'Coffee', 'Masala Dosa'). Empty '' lists full section/category."},
-                "category_id": {"type": "string", "description": "Category ID from CATALOGUE DIRECTORY (e.g. 'south_indian_favourites', 'beverages_and_sweets')."},
-                "section_id": {"type": "string", "description": "Section ID from CATALOGUE DIRECTORY (e.g. 'hot_beverages', 'indian_curries', 'dose_special', 'meals')."},
-                "dietary_filter": {"type": "string", "enum": ["jain", "pure_veg"]},
-                "spice_level": {"type": "string", "enum": ["none", "mild", "medium", "spicy"]},
-                "serving_temperature": {"type": "string", "enum": ["hot", "warm", "chilled", "room_temperature"]},
-                "sort_by": {"type": "string", "enum": ["relevance", "price_asc", "price_desc"]},
-                "max_price": {"type": "number", "description": "Max unit price in INR."},
-                "include_unavailable": {"type": "boolean", "description": "True to include unavailable items."},
-                "mode": {
-                    "type": "string",
-                    "enum": ["order", "browse"],
-                    "description": "'browse' when viewing/asking options; 'order' when adding an item.",
-                },
-                "intended_quantity": {"type": "integer", "description": "Requested quantity (default 1) when mode='order'."},
-                "limit": {"type": "integer", "description": "Max results (1-35, default 25)."},
-            },
-        },
-    },
-    {
-        "name": "get_item_details",
-        "description": "Fetch full details (price, availability, ingredients, taste, spice, allergens, dietary type) for one item by item_id or item_name.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "item_id": {"type": "string", "description": "Canonical item ID."},
-                "item_name": {"type": "string", "description": "Catalog dish name if item_id unknown."},
-            },
-        },
-    },
-    {
-        "name": "get_cart_and_compare",
-        "description": "Inspect live cart (items, quantities, prices, total), compare 2+ items, or check a budget.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "compare_item_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Canonical item IDs to compare.",
-                },
-                "budget": {"type": "number", "description": "Budget in INR."},
-            },
-        },
-    },
-    {
-        "name": "get_restaurant_policy_or_order",
-        "description": "Get restaurant policies (dietary/Jain, hours, payment) or look up a placed order by UUID or P-xxxx ID.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "topic": {
-                    "type": "string",
-                    "enum": ["dietary_and_jain", "hours_and_service", "payment_methods", "order_status", "general_info"],
-                },
-                "order_id": {"type": "string", "description": "Order ID / P-xxxx when topic='order_status'."},
-            },
-            "required": ["topic"],
-        },
-    },
-    {
-        "name": "modify_cart",
-        "description": "Mutate cart using canonical item IDs (add, remove, set_quantity, or atomic replace).",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "operations": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "op": {"type": "string", "enum": ["add", "remove", "set_quantity", "replace"]},
-                            "item_id": {
-                                "type": "string",
-                                "description": "Canonical item_id (new item_id when op='replace').",
-                            },
-                            "quantity": {
-                                "type": "integer",
-                                "description": "1-99 for add/replace; 0-99 for set_quantity.",
-                            },
-                            "remove_item_id": {
-                                "type": "string",
-                                "description": "Existing cart item_id to remove when op='replace'.",
-                            },
-                        },
-                        "required": ["op"],
-                    },
-                }
-            },
-            "required": ["operations"],
-        },
-    },
-    {
-        "name": "navigate_kiosk",
-        "description": (
-            "Navigate the kiosk screen and update displayed items. "
-            "Use target_screen='clarification' ONLY for genuinely ambiguous item orders; "
-            "never use it for a single unambiguous dish or read-only browse results."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "target_screen": {
-                    "type": "string",
-                    "enum": ["home", "categories", "subcategories", "menu_items", "product", "clarification", "cart", "previous"],
-                },
-                "category_id": {"type": "string", "description": "Required for target_screen='subcategories'."},
-                "section_id": {"type": "string", "description": "Required for target_screen='menu_items'."},
-                "item_id": {"type": "string", "description": "Required for target_screen='product'."},
-                "clarification_query": {"type": "string", "description": "Dish query when target_screen='clarification'."},
-                "intended_quantity": {"type": "integer", "description": "Requested quantity (default 1)."},
-                "clarification_question": {"type": "string", "description": "Clarification question for customer."},
-                "candidate_item_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional canonical candidate item IDs.",
-                },
-                "pending_requests": {
-                    "type": "array",
-                    "description": "Optional remaining queued items to clarify next.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "Dish query."},
-                            "quantity": {"type": "integer", "description": "Quantity (1-99)."},
-                        },
-                        "required": ["query", "quantity"],
-                    },
-                },
-            },
-            "required": ["target_screen"],
-        },
-    },
-    {
-        "name": "resolve_clarification",
-        "description": "Select or cancel an active clarification option with preserved quantity and advance any queued item.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["select", "cancel"]},
-                "item_id": {"type": "string", "description": "Chosen candidate item_id when action='select'."},
-                "order_quantity": {"type": "integer", "description": "Override quantity only if customer explicitly changed it."},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "checkout_control",
-        "description": "Control checkout ('initiate_checkout', 'cancel_checkout') or confirmation-gated clear ('request_clear_cart' before 'confirm_clear_cart'). Never claim payment finished.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["initiate_checkout", "cancel_checkout", "request_clear_cart", "confirm_clear_cart"],
-                }
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "find_and_order_items",
-        "description": (
-            "Search the catalogue and order requested dishes in one call: adds unambiguous items directly "
-            "and opens clarification automatically for genuinely ambiguous or pack-uncertain items."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "items": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "description": "Dish name in English/menu form (e.g. 'Paneer Masala Dosa', 'Masala Dosa')."},
-                            "quantity": {"type": "integer", "description": "Quantity (1-99, default 1)."},
-                            "dietary_filter": {"type": "string", "enum": ["jain", "pure_veg"]},
-                            "spice_level": {"type": "string", "enum": ["none", "mild", "medium", "spicy"]},
-                            "serving_temperature": {"type": "string", "enum": ["hot", "warm", "chilled", "room_temperature"]},
-                        },
-                        "required": ["query"],
-                    },
-                }
-            },
-            "required": ["items"],
-        },
-    },
-]
-
-READ_ONLY_TOOLS = {
-    "browse_or_search_menu",
-    "get_item_details",
-    "get_cart_and_compare",
-    "get_restaurant_policy_or_order",
-}
-
-TOOL_DECLARATIONS_BY_NAME: Dict[str, Dict[str, Any]] = {
-    t["name"]: t for t in TOOL_DECLARATIONS
-}
-
-# MCP-ready capability metadata for state-aware dynamic exposure
-TOOL_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
-    "browse_or_search_menu": {"domain": "discovery", "mcp_group": "catalog", "read_only": True},
-    "get_item_details": {"domain": "details", "mcp_group": "catalog", "read_only": True},
-    "get_cart_and_compare": {"domain": "cart_read", "mcp_group": "cart", "read_only": True},
-    "get_restaurant_policy_or_order": {"domain": "policy_order", "mcp_group": "policy", "read_only": True},
-    "modify_cart": {"domain": "cart_mutate", "mcp_group": "cart", "read_only": False},
-    "navigate_kiosk": {"domain": "navigation", "mcp_group": "navigation", "read_only": False},
-    "resolve_clarification": {"domain": "clarification", "mcp_group": "clarification", "read_only": False},
-    "checkout_control": {"domain": "checkout", "mcp_group": "checkout", "read_only": False},
-    "find_and_order_items": {"domain": "composite_order", "mcp_group": "order", "read_only": False},
-}
-
-
-class ToolCapabilityRegistry:
-    """
-    Central, MCP-ready capability registry selecting the minimal valid subset of POS tools
-    for each LLM round strictly from authoritative session state, pending clarification,
-    cart contents, and completed turn outcomes. Never uses utterance keyword/regex matching.
-    """
-
-    @staticmethod
-    def _filter_decls(names: List[str]) -> List[Dict[str, Any]]:
-        seen = set()
-        out: List[Dict[str, Any]] = []
-        for n in names:
-            if n not in seen and n in TOOL_DECLARATIONS_BY_NAME:
-                seen.add(n)
-                out.append(TOOL_DECLARATIONS_BY_NAME[n])
-        return out
-
-    @classmethod
-    def get_round1_tool_names(
-        cls,
-        *,
-        current_screen: str,
-        memory: SessionConversationMemory,
-        cart_count: int,
-    ) -> List[str]:
-        """Determines state-valid initial capabilities while keeping topic switching open."""
-        has_clar = bool(memory.get_clarification_state())
-        in_checkout_confirm = (current_screen == "cart" and bool(memory.pending_checkout))
-        has_shown_or_discussed = bool(
-            memory.last_options_shown
-            or memory.selected_item_id
-            or memory.recently_discussed_items
-            or has_clar
-        )
-
-        names: List[str] = ["find_and_order_items", "browse_or_search_menu", "navigate_kiosk"]
-
-        # Product details stay available everywhere except final payment confirmation on cart
-        if not in_checkout_confirm:
-            names.append("get_item_details")
-
-        # Cart comparison / inspection is relevant when cart has items, checkout/cart is active, or 2+ items shown
-        if (
-            cart_count > 0
-            or current_screen == "cart"
-            or memory.pending_checkout
-            or len(memory.last_options_shown or []) >= 2
-            or len(memory.recently_discussed_items or []) >= 2
-        ):
-            names.append("get_cart_and_compare")
-
-        # Policy/order lookup omitted during clarification or active checkout confirmation unless order exists
-        if (not has_clar and not in_checkout_confirm) or bool(memory.last_order_number):
-            names.append("get_restaurant_policy_or_order")
-
-        # Cart mutations require either existing cart items or visible/discussed candidate IDs in context
-        if cart_count > 0 or has_shown_or_discussed:
-            names.append("modify_cart")
-
-        # Clarification resolution is exposed ONLY when clarification is actively pending
-        if has_clar:
-            names.append("resolve_clarification")
-
-        # Checkout / clear-cart controls require non-empty cart or pending checkout/clear flag
-        if cart_count > 0 or memory.pending_checkout or memory.pending_clear_cart:
-            names.append("checkout_control")
-
-        return names
-
-    @classmethod
-    def select_tools_for_turn_round(
-        cls,
-        *,
-        round_idx: int,
-        current_screen: str,
-        memory: SessionConversationMemory,
-        cart_count: int,
-        exec_ctx: "TurnExecutionContext",
-        fact_correction_pending: bool = False,
-    ) -> Tuple[List[Dict[str, Any]], str]:
-        """Returns (tool_declarations, tool_choice) for the given loop round."""
-        if fact_correction_pending:
-            return [], "none"
-
-        if round_idx == 0:
-            return cls._filter_decls(
-                cls.get_round1_tool_names(
-                    current_screen=current_screen,
-                    memory=memory,
-                    cart_count=cart_count,
-                )
-            ), "auto"
-
-        last_outcomes = exec_ctx.round_tool_outcomes[-1] if exec_ctx.round_tool_outcomes else []
-        if not last_outcomes:
-            return cls._filter_decls(
-                cls.get_round1_tool_names(
-                    current_screen=current_screen,
-                    memory=memory,
-                    cart_count=cart_count,
-                )
-            ), "auto"
-
-        # 1. Self-recovery when any tool call in the prior round failed or returned arg errors
-        any_failed = any(not o.get("ok", False) for o in last_outcomes)
-        if any_failed:
-            recovery = cls.get_round1_tool_names(
-                current_screen=current_screen,
-                memory=memory,
-                cart_count=cart_count,
-            )
-            for o in last_outcomes:
-                if o.get("name") in TOOL_DECLARATIONS_BY_NAME and o["name"] not in recovery:
-                    recovery.append(o["name"])
-            # Keep browse_or_search_menu available when item lookup by ID/name failed
-            if any(o.get("name") == "get_item_details" for o in last_outcomes) and "browse_or_search_menu" not in recovery:
-                recovery.append("browse_or_search_menu")
-            return cls._filter_decls(recovery), "auto"
-
-        # 2. Analyze successful tool outcomes from the latest round
-        names_called = {o["name"] for o in last_outcomes}
-        browse_outcomes = [o for o in last_outcomes if o["name"] == "browse_or_search_menu"]
-        modified_item_ids: set[str] = set()
-        for o in last_outcomes:
-            if o["name"] == "modify_cart":
-                for ap in (o.get("result") or {}).get("applied") or []:
-                    if ap.get("id"):
-                        modified_item_ids.add(ap["id"])
-                    if ap.get("add_id"):
-                        modified_item_ids.add(ap["add_id"])
-
-        next_names: List[str] = []
-
-        # 2a. Clarification cancel may accompany a replacement order in the same utterance
-        if any(
-            o["name"] == "resolve_clarification" and (o.get("args") or {}).get("action") == "cancel"
-            for o in last_outcomes
-        ):
-            r1 = cls.get_round1_tool_names(
-                current_screen=memory.active_screen or current_screen,
-                memory=memory,
-                cart_count=cart_count,
-            )
-            r1 = [n for n in r1 if n != "resolve_clarification"]
-            return cls._filter_decls(r1), "auto"
-
-        # 2b. Check whether any browse_or_search_menu result requires follow-up action
-        browse_order_ambig = False
-        browse_order_unadded_exact = False
-        browse_order_not_found = False
-        browse_discovery_needs_nav = False
-
-        for bo in browse_outcomes:
-            b_args = bo.get("args") or {}
-            b_res = bo.get("result") or {}
-            b_mode = b_args.get("mode", "order")
-            r_status = b_res.get("resolution_status")
-
-            if b_mode == "order" and r_status in ("ambiguous", "pack_ambiguity"):
-                if "navigate_kiosk" not in names_called:
-                    browse_order_ambig = True
-            elif b_mode == "order" and r_status == "unambiguous":
-                ex_id = b_res.get("exact_item_id")
-                if ex_id and ex_id not in modified_item_ids:
-                    browse_order_unadded_exact = True
-            elif b_mode == "order" and r_status == "not_found":
-                browse_order_not_found = True
-            elif r_status in ("clarification_refreshed", "browse_selection"):
-                # Clarification candidates updated or filtered browse selection already opened; allow detail/cart follow-up without menu_items nav
-                if r_status == "browse_selection":
-                    next_names.extend(["get_item_details", "modify_cart"])
-            elif r_status == "not_found" and b_mode == "browse":
-                # Keep current screen intact when a narrowed browse filter finds no matches, while allowing item detail check
-                next_names.append("get_item_details")
-            elif (
-                (b_mode == "browse" and r_status != "not_found")
-                or r_status in ("browse", "category_browse", "attribute_matches")
-                or (r_status is None and bool(b_args.get("section_id") or b_args.get("category_id")))
-            ):
-                if (
-                    "navigate_kiosk" not in names_called
-                    and not exec_ctx.ui_mutated_in_turn
-                    and not exec_ctx._clarification_refreshed_in_turn
-                    and not exec_ctx._browse_selection_in_turn
-                ):
-                    browse_discovery_needs_nav = True
-
-        if browse_order_ambig:
-            next_names.extend(["navigate_kiosk", "modify_cart", "get_item_details"])
-        if browse_order_unadded_exact:
-            next_names.extend(["modify_cart", "navigate_kiosk"])
-            if cart_count > 0:
-                next_names.append("checkout_control")
-        if browse_discovery_needs_nav:
-            next_names.extend(["navigate_kiosk", "get_item_details", "get_cart_and_compare", "modify_cart"])
-        if browse_order_not_found and not next_names and exec_ctx.round_tool_outcomes.__len__() == 1:
-            next_names.extend(["browse_or_search_menu", "navigate_kiosk"])
-
-        # 2c. Standalone cart review (get_cart_and_compare without navigation) may open cart next
-        if (
-            "get_cart_and_compare" in names_called
-            and "navigate_kiosk" not in names_called
-            and "modify_cart" not in names_called
-            and (memory.active_screen or current_screen) != "cart"
-            and not exec_ctx.ui_mutated_in_turn
-        ):
-            next_names.extend(["navigate_kiosk", "modify_cart"])
-            if cart_count > 0:
-                next_names.append("checkout_control")
-
-        # 2d. Ambiguous get_item_details by name may clarify or inspect individual IDs
-        if any(
-            o["name"] == "get_item_details" and bool((o.get("result") or {}).get("ambiguous"))
-            for o in last_outcomes
-        ):
-            next_names.extend(["get_item_details", "navigate_kiosk", "browse_or_search_menu"])
-
-        if next_names:
-            return cls._filter_decls(next_names), "auto"
-
-        # 3. Deterministic terminal completion: final natural-language verbalization only (0 tool bytes)
-        return [], "none"
-
-
-# ==============================================================================
-# Domain-Agnostic Catalog Ranking Helpers (Zero Phrase/Synonym Dictionaries)
-# ==============================================================================
-
-def _norm_tokens(text: str) -> List[str]:
-    cleaned = re.sub(r"[^a-z0-9\u0C80-\u0CFF]+", " ", (text or "").lower()).strip()
-    return [t for t in cleaned.split() if t]
-
-
-def _extract_pack_info(name: str) -> Tuple[str, Optional[int]]:
-    """
-    Splits trailing structural pack size like 'Idly (2)' -> ('Idly', 2)
-    without stripping non-numeric qualifiers such as '(Evening After 4 PM)'.
-    """
-    raw = (name or "").strip()
-    m = re.search(r"\s*\((\d+)\)\s*$", raw)
-    if m:
-        base = raw[: m.start()].strip()
-        return base, int(m.group(1))
-    return raw, None
-
-
-def _word_similarity(a: str, b: str, *, allow_translit: bool = True) -> float:
-    if not a or not b:
-        return 0.0
-    if a == b:
-        return 1.0
-    if a.endswith("s") and len(a) > 3 and a[:-1] == b:
-        return 0.96
-    if b.endswith("s") and len(b) > 3 and b[:-1] == a:
-        return 0.96
-    if a.endswith("ies") and len(a) > 4 and b.endswith("y") and a[:-3] == b[:-1]:
-        return 0.96
-    if b.endswith("ies") and len(b) > 4 and a.endswith("y") and b[:-3] == a[:-1]:
-        return 0.96
-    if a.endswith("es") and len(a) > 4 and a[:-2] == b:
-        return 0.95
-    if b.endswith("es") and len(b) > 4 and b[:-2] == a:
-        return 0.95
-    a_sing = a[:-1] if (a.endswith("s") and len(a) > 3) else a
-    b_sing = b[:-1] if (b.endswith("s") and len(b) > 3) else b
-    ratio = max(
-        difflib.SequenceMatcher(None, a, b).ratio(),
-        difflib.SequenceMatcher(None, a_sing, b_sing).ratio(),
-    )
-    if allow_translit:
-        # Bounded boost for vowel transliteration differences (dosa/dose, dosas/dose, idli/idly, vada/vade)
-        cons_a = re.sub(r"[aeiouy]+", "", a_sing)
-        cons_b = re.sub(r"[aeiouy]+", "", b_sing)
-        if cons_a and cons_a == cons_b and a_sing[0] == b_sing[0] and ratio >= 0.72:
-            ratio = max(ratio, 0.90)
-    return ratio
-
-
-def _score_name_match(query: str, item: Dict[str, Any]) -> Tuple[float, str, Optional[int], Optional[int]]:
-    """
-    Computes strict dish-name match tier distinct from broad culinary attributes.
-    Returns (score, tier, query_pack, item_pack).
-    """
-    q_clean = re.sub(r"\s+", " ", (query or "").strip().lower())
-    if not q_clean:
-        return 0.0, "none", None, None
-
-    q_base, q_pack = _extract_pack_info(q_clean)
-    name_raw = item.get("name") or ""
-    item_base_raw, item_pack = _extract_pack_info(name_raw)
-
-    name_lower = name_raw.lower()
-    base_lower = item_base_raw.lower()
-    item_id_clean = (item.get("id") or "").replace("_", " ").lower()
-    kname = (item.get("kannadaName") or item.get("kannada_name") or "").lower()
-
-    if q_clean == name_lower or q_clean == (item.get("id") or "").lower() or (kname and q_clean == kname):
-        tier = "exact_pack" if (q_pack is not None and item_pack == q_pack) else "exact_base"
-        return 1.0, tier, q_pack, item_pack
-
-    q_toks = _norm_tokens(q_base)
-    base_toks = _norm_tokens(base_lower)
-    if not q_toks:
-        return 0.0, "none", q_pack, item_pack
-
-    # Exact base token alignment (handles plural & vowel transliterations like 'maddur vadas' -> 'maddur vada')
-    if len(q_toks) == len(base_toks):
-        pair_sims = [_word_similarity(qt, bt) for qt, bt in zip(q_toks, base_toks)]
-        if all(s >= 0.85 for s in pair_sims):
-            avg_sim = sum(pair_sims) / len(pair_sims)
-            if q_pack is not None and item_pack == q_pack:
-                return min(1.0, 0.995 + 0.005 * avg_sim), "exact_pack", q_pack, item_pack
-            if q_pack is not None and item_pack != q_pack:
-                return round(0.89 + 0.01 * avg_sim, 4), "phrase", q_pack, item_pack
-            return round(0.97 + 0.02 * avg_sim, 4), "exact_base", q_pack, item_pack
-
-    # Contiguous sub-phrase match inside item base name (e.g. 'masala dosa' in all 7 masala dosas)
-    if len(q_toks) <= len(base_toks):
-        for start in range(len(base_toks) - len(q_toks) + 1):
-            window = base_toks[start : start + len(q_toks)]
-            if all(_word_similarity(qt, bt) >= 0.85 for qt, bt in zip(q_toks, window)):
-                if q_pack is not None and item_pack != q_pack:
-                    return 0.87, "all_tokens", q_pack, item_pack
-                return 0.93, "phrase", q_pack, item_pack
-
-    # Unordered all-token match across item name tokens (e.g. 'onion masala dosa' -> 'Ghee Rava Onion Masala Dosa')
-    id_toks = _norm_tokens(item_id_clean)
-    name_all_toks = base_toks if base_toks else id_toks
-    per_tok_best = [max((_word_similarity(qt, bt) for bt in name_all_toks), default=0.0) for qt in q_toks]
-    if all(s >= 0.86 for s in per_tok_best):
-        return round(0.86 + 0.04 * (sum(per_tok_best) / len(per_tok_best)), 4), "all_tokens", q_pack, item_pack
-
-    if kname and q_clean in kname:
-        return 0.93, "phrase", q_pack, item_pack
-
-    return 0.0, "none", q_pack, item_pack
-
-
-def _score_catalog_item(
-    query: str,
-    item: Dict[str, Any],
-    section_names: Dict[str, Dict[str, str]],
-) -> float:
-    name_score, _, _, _ = _score_name_match(query, item)
-    if name_score > 0.0:
-        return name_score
-
-    q_clean = re.sub(r"\s+", " ", (query or "").strip().lower())
-    if not q_clean:
-        return 0.0
-
-    name = (item.get("name") or "").lower()
-    item_id = (item.get("id") or "").replace("_", " ").lower()
-    kname = (item.get("kannadaName") or item.get("kannada_name") or "").lower()
-    sec_id = item.get("section_id") or ""
-    sec_meta = section_names.get(sec_id, {})
-    sec_en = (sec_meta.get("canonical_name") or "").lower()
-    sec_kn = (sec_meta.get("kannada_name") or "").lower()
-    cat_name = (item.get("category") or "").lower()
-
-    q_toks = _norm_tokens(q_clean)
-    if not q_toks:
-        return 0.0
-
-    item_toks = _norm_tokens(f"{name} {item_id} {kname}")
-    ctx_toks = _norm_tokens(f"{sec_en} {sec_kn} {cat_name}")
-    pk = item.get("product_knowledge") or {}
-    pk_text = " ".join([
-        str(item.get("description") or ""),
-        " ".join(pk.get("common_ingredients") or []),
-        str(pk.get("preparation_method") or ""),
-        " ".join(pk.get("taste_profile") or []),
-        str(pk.get("spice_level") or ""),
-        str(pk.get("sweetness_level") or ""),
-        str(pk.get("serving_temperature") or ""),
-        str(pk.get("regional_context") or ""),
-    ])
-    pk_toks = _norm_tokens(pk_text)
-
-    best_matches = []
-    ctx_hits = 0
-    pk_hits = 0
-    for qt in q_toks:
-        best_it = max((_word_similarity(qt, it_tok) for it_tok in item_toks), default=0.0)
-        best_ctx = max((_word_similarity(qt, ct) for ct in ctx_toks), default=0.0)
-        best_pk = max((_word_similarity(qt, pt, allow_translit=False) for pt in pk_toks), default=0.0)
-        best_matches.append(best_it)
-        if best_ctx >= 0.82:
-            ctx_hits += 1
-        if best_pk >= 0.88:
-            pk_hits += 1
-
-    avg_item = sum(best_matches) / len(q_toks)
-    strong_item_hits = sum(1 for s in best_matches if s >= 0.78)
-    coverage = strong_item_hits / len(q_toks)
-
-    if strong_item_hits > 0:
-        return round(
-            0.40 * coverage
-            + 0.28 * avg_item
-            + 0.06 * (ctx_hits / len(q_toks))
-            + 0.08 * (pk_hits / len(q_toks)),
-            4,
-        )
-    if pk_hits == len(q_toks) or (len(q_toks) == 1 and pk_hits > 0):
-        return round(0.45 + 0.22 * (pk_hits / len(q_toks)) + 0.05 * (ctx_hits / len(q_toks)), 4)
-    if ctx_hits > 0 and ctx_hits == len(q_toks):
-        return round(0.44 + 0.12 * avg_item, 4)
-
-    seq_score = difflib.SequenceMatcher(None, q_clean, name).ratio()
-    return round(seq_score * 0.72, 4) if seq_score >= 0.65 else 0.0
-
-
-def _build_clarification_question(query: str, intended_quantity: int = 1) -> str:
-    clean_q = re.sub(r"\s+", " ", (query or "").strip())
-    if not clean_q:
-        return "Which option would you like?"
-    titled = " ".join(w.capitalize() if not w.isupper() else w for w in clean_q.split())
-    return f"Which {titled} would you like?"
-
-
-_QUERY_FILLER_TOKENS = frozenset({
-    "only", "just", "purely", "solely", "with", "based", "items", "item",
-    "options", "option", "varieties", "variety", "types", "type", "all",
-    "me", "show", "give", "list", "find", "have", "what", "which", "any",
-    "the", "a", "an", "in", "of", "for", "do", "you", "and", "or",
-})
-
-
-def _extract_browse_subset_tokens(
-    query: str,
-    *,
-    section_id: Optional[str],
-    category_id: Optional[str],
-    section_meta: Dict[str, Dict[str, str]],
-    category_meta: Dict[str, Dict[str, Any]],
-    matching_sections: List[Dict[str, Any]],
-    matching_categories: List[Dict[str, Any]],
-) -> List[str]:
-    """
-    Derives discriminating subset tokens at runtime by removing closed-class grammar fillers
-    and container tokens when scoped to a section/category or when the entire query
-    names a section/category (broad category browse).
-    """
-    q_toks = _norm_tokens(query)
-    if not q_toks:
-        return []
-
-    non_filler_toks = [qt for qt in q_toks if qt not in _QUERY_FILLER_TOKENS]
-    if not non_filler_toks:
-        return []
-
-    if section_id and section_id in section_meta:
-        sm = section_meta[section_id]
-        sec_container = _norm_tokens(f"{sm.get('canonical_name') or ''} {sm.get('kannada_name') or ''}")
-        return [
-            qt for qt in non_filler_toks
-            if not any(_word_similarity(qt, ct) >= 0.85 for ct in sec_container)
-        ]
-
-    if category_id and category_id in category_meta:
-        cm = category_meta[category_id]
-        cat_en = (cm.get("title_english") or "").lower().strip()
-        cat_kn = (cm.get("title_kannada") or "").lower().strip()
-        q_clean = re.sub(r"\s+", " ", (query or "").strip().lower())
-        if difflib.SequenceMatcher(None, q_clean, cat_en).ratio() >= 0.82 or (cat_kn and q_clean == cat_kn):
-            return []
-        for sid in cm.get("sections") or []:
-            sm = section_meta.get(sid) or {}
-            sec_container = _norm_tokens(f"{sm.get('canonical_name') or ''} {sm.get('kannada_name') or ''}")
-            if sec_container and all(any(_word_similarity(qt, ct) >= 0.85 for ct in sec_container) for qt in non_filler_toks):
-                return []
-        return non_filler_toks
-
-    # When no explicit section/category scope was supplied, only strip matched section/category
-    # words if the ENTIRE query is a section/category reference (broad browse, e.g. 'dosas' or 'snacks').
-    # Multi-term queries like 'masala dosa' or 'paneer curries' retain all tokens so cross-category
-    # confusion (e.g. Masala Dosa matching Veg Pepper Masala) cannot happen.
-    matched_container_toks: set[str] = set()
-    for ms in matching_sections or []:
-        sid = ms.get("section_id")
-        sm = section_meta.get(sid or "") or {}
-        matched_container_toks.update(_norm_tokens(f"{sm.get('canonical_name') or ''} {sm.get('kannada_name') or ''}"))
-    for mc in matching_categories or []:
-        cid = mc.get("category_id")
-        cm = category_meta.get(cid or "") or {}
-        matched_container_toks.update(_norm_tokens(f"{cm.get('title_english') or ''} {cm.get('title_kannada') or ''}"))
-
-    if matched_container_toks and all(
-        any(_word_similarity(qt, ct) >= 0.85 for ct in matched_container_toks)
-        for qt in non_filler_toks
-    ):
-        return []
-
-    return non_filler_toks
-
-
-def _filter_browse_subset_items(
-    subset_toks: List[str],
-    pool: List[Dict[str, Any]],
-    section_meta: Dict[str, Dict[str, str]],
-    category_meta: Dict[str, Dict[str, Any]],
-    menu_order_map: Optional[Dict[str, int]] = None,
-    *,
-    include_unavailable: bool = False,
-) -> List[Dict[str, Any]]:
-    """
-    Domain-agnostic subset matcher requiring every discriminating token to match
-    item names, descriptions, culinary attributes, or item container context, with
-    high-precision primary-name separation when multiple primary matches exist.
-    """
-    if not subset_toks:
-        return list(pool)
-
-    ord_map = menu_order_map or {}
-    prim_matches: List[Tuple[float, int, Dict[str, Any]]] = []
-    sec_matches: List[Tuple[float, int, Dict[str, Any]]] = []
-
-    for it in pool:
-        is_avail = it.get("available") is not False and it.get("requires_review") is not True
-        if not include_unavailable and not is_avail:
+_SENSITIVE_ARG_WORDS = ("api_key", "secret", "token", "password", "authorization", "credential")
+
+
+def _sanitize_tool_trace_args(raw_args: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Produces a compact, secret-free copy of tool arguments for browser/backend diagnostics."""
+    if not isinstance(raw_args, dict):
+        return {}
+    clean: Dict[str, Any] = {}
+    for k, v in raw_args.items():
+        if v is None:
             continue
-
-        base_name, _ = _extract_pack_info(it.get("name") or "")
-        id_clean = (it.get("id") or "").replace("_", " ").lower()
-        kname = (it.get("kannadaName") or it.get("kannada_name") or "").lower()
-        sec_id = it.get("section_id") or ""
-        sm = section_meta.get(sec_id) or {}
-        pcat = sm.get("parent_category") or ""
-        cm = category_meta.get(pcat) or {}
-
-        pk = it.get("product_knowledge") or {}
-        desc_text = " ".join([
-            str(it.get("description") or ""),
-            " ".join(pk.get("common_ingredients") or []),
-            str(pk.get("preparation_method") or ""),
-            " ".join(pk.get("taste_profile") or []),
-            str(pk.get("spice_level") or ""),
-            str(pk.get("sweetness_level") or ""),
-            str(pk.get("serving_temperature") or ""),
-        ])
-
-        prim_toks = _norm_tokens(f"{base_name} {id_clean} {kname}")
-        desc_toks = _norm_tokens(desc_text)
-        cont_toks = _norm_tokens(
-            f"{sm.get('canonical_name') or ''} {sm.get('kannada_name') or ''} "
-            f"{it.get('category') or ''} {cm.get('title_english') or ''} {cm.get('title_kannada') or ''}"
-        )
-
-        all_ok = True
-        any_content_hit = False
-        all_primary_or_cont = True
-        score_sum = 0.0
-
-        for qt in subset_toks:
-            has_kn = any("\u0c80" <= ch <= "\u0cff" for ch in qt)
-            s_prim = max((_word_similarity(qt, pt, allow_translit=True) for pt in prim_toks), default=0.0)
-            s_desc = max((_word_similarity(qt, dt, allow_translit=False) for dt in desc_toks), default=0.0)
-            s_cont = max((_word_similarity(qt, ct, allow_translit=True) for ct in cont_toks), default=0.0)
-            if has_kn and kname and qt in kname:
-                s_prim = max(s_prim, 0.96)
-            if has_kn and qt in (sm.get("kannada_name") or "").lower():
-                s_cont = max(s_cont, 0.96)
-
-            prim_ok = s_prim >= 0.86
-            desc_ok = s_desc >= 0.90
-            cont_ok = s_cont >= 0.86
-
-            if not (prim_ok or desc_ok or cont_ok):
-                all_ok = False
-                break
-            if prim_ok or desc_ok:
-                any_content_hit = True
-            if not (prim_ok or cont_ok):
-                all_primary_or_cont = False
-            score_sum += max(s_prim if prim_ok else 0.0, 0.72 * s_desc if desc_ok else 0.0, 0.55 * s_cont if cont_ok else 0.0)
-
-        if not (all_ok and any_content_hit):
+        kl = str(k).lower()
+        if any(bad in kl for bad in _SENSITIVE_ARG_WORDS):
+            clean[k] = "[REDACTED]"
             continue
-
-        pos = ord_map.get(it["id"], 9999)
-        avg_sc = score_sum / len(subset_toks)
-        if all_primary_or_cont:
-            prim_matches.append((avg_sc, pos, it))
+        if isinstance(v, str):
+            clean[k] = v if len(v) <= 180 else (v[:180] + "...")
+        elif isinstance(v, list):
+            clean[k] = [_sanitize_tool_trace_args(x) if isinstance(x, dict) else x for x in v[:8]]
+        elif isinstance(v, dict):
+            clean[k] = _sanitize_tool_trace_args(v)
         else:
-            sec_matches.append((avg_sc, pos, it))
-
-    prim_matches.sort(key=lambda r: (-round(r[0], 3), r[1], r[2]["name"]))
-    sec_matches.sort(key=lambda r: (-round(r[0], 3), r[1], r[2]["name"]))
-
-    if len(prim_matches) >= 2:
-        return [r[2] for r in prim_matches]
-    return [r[2] for r in (prim_matches + sec_matches)]
+            clean[k] = v
+    return clean
 
 
-def _build_clarification_option(
-    item: Dict[str, Any],
-    section_names: Dict[str, Dict[str, str]],
-    intended_quantity: int = 1,
-) -> Dict[str, Any]:
-    view = _compact_item_view(
-        item,
-        section_names,
-        include_section_name=True,
-        include_description=True,
-        culinary_fields=("taste_profile",),
-    )
-    view["image"] = item.get("image") or item.get("image_url")
-    view["is_veg"] = bool(item.get("is_veg", True))
-    _, pack_size = _extract_pack_info(item.get("name") or "")
-    view["pack_size"] = pack_size
-
-    qty = max(1, int(intended_quantity or 1))
-    if pack_size is not None and pack_size > 1:
-        pack_fit = qty // pack_size if (qty >= pack_size and qty % pack_size == 0) else None
-        default_qty = pack_fit if pack_fit else 1
-        opts: List[Dict[str, Any]] = []
-        if pack_fit:
-            opts.append({
-                "order_quantity": pack_fit,
-                "label": f"{pack_fit} pack ({qty} pcs total)",
-            })
-        if qty != default_qty:
-            opts.append({
-                "order_quantity": qty,
-                "label": f"{qty} packs ({qty * pack_size} pcs total)",
-            })
-        elif pack_fit is None:
-            opts.append({
-                "order_quantity": 1,
-                "label": f"1 pack ({pack_size} pcs per pack)",
-            })
-        view["default_order_quantity"] = default_qty
-        view["pack_note"] = f"Sold as pack of {pack_size} pieces"
-        view["quantity_options"] = opts
+def _serialize_pending_entry(spec: Any) -> Dict[str, Any]:
+    """Serializes a pending order item cleanly without extra keys when attributes are unset."""
+    if isinstance(spec, BaseModel):
+        q = (getattr(spec, "query", "") or "").strip()
+        qty = max(1, int(getattr(spec, "quantity", 1) or 1))
+        d_f = getattr(spec, "dietary_filter", None)
+        s_l = getattr(spec, "spice_level", None)
+        s_t = getattr(spec, "serving_temperature", None)
     else:
-        view["default_order_quantity"] = qty
-        view["pack_note"] = "1 piece per unit" if pack_size == 1 else None
-        view["quantity_options"] = None
-    return view
+        q = (spec.get("query") or "").strip()
+        qty = max(1, int(spec.get("quantity") or 1))
+        d_f = spec.get("dietary_filter")
+        s_l = spec.get("spice_level")
+        s_t = spec.get("serving_temperature")
+    entry: Dict[str, Any] = {"query": q, "quantity": qty}
+    if d_f:
+        entry["dietary_filter"] = d_f
+    if s_l:
+        entry["spice_level"] = s_l
+    if s_t:
+        entry["serving_temperature"] = s_t
+    return entry
 
 
-def _match_products_for_order(
-    query: str,
-    pool: List[Dict[str, Any]],
-    section_names: Dict[str, Dict[str, str]],
-    menu_order_map: Optional[Dict[str, int]] = None,
-    *,
-    intended_quantity: int = 1,
-    include_unavailable: bool = True,
-    include_attr_matches: bool = False,
+def _resolve_order_request_spec(
+    spec: Any,
+    all_items: Dict[str, Dict[str, Any]],
+    section_meta: Dict[str, Dict[str, str]],
+    menu_order_map: Dict[str, int],
 ) -> Dict[str, Any]:
     """
-    Domain-agnostic matcher distinguishing exact single-variety matches from broader
-    or multi-variety ambiguities without relying on cheapest-price tie-breaking.
+    Shared deterministic resolution for a single requested order item against the
+    authoritative catalogue, honoring optional attributes and pack semantics.
     """
-    order_map = menu_order_map or {}
-    q_clean = re.sub(r"\s+", " ", (query or "").strip().lower())
-    q_base, q_pack = _extract_pack_info(q_clean)
-    q_toks = _norm_tokens(q_base)
+    if isinstance(spec, BaseModel):
+        q = (getattr(spec, "query", "") or "").strip()
+        qty = max(1, int(getattr(spec, "quantity", 1) or 1))
+        d_f = getattr(spec, "dietary_filter", None)
+        s_l = getattr(spec, "spice_level", None)
+        s_t = getattr(spec, "serving_temperature", None)
+    else:
+        q = (spec.get("query") or "").strip()
+        qty = max(1, int(spec.get("quantity") or 1))
+        d_f = spec.get("dietary_filter")
+        s_l = spec.get("spice_level")
+        s_t = spec.get("serving_temperature")
 
-    name_records: List[Dict[str, Any]] = []
-    attr_records: List[Dict[str, Any]] = []
+    full_pool = list(all_items.values())
+    has_attrs = bool(d_f or s_l or s_t)
+    if has_attrs:
+        pool = [
+            it for it in full_pool
+            if (not d_f or it.get("dietary_type") == d_f or (d_f == "jain" and it.get("section_id") == "north_indian_jain_items"))
+            and (not s_l or (it.get("product_knowledge") or {}).get("spice_level") == s_l)
+            and (not s_t or (it.get("product_knowledge") or {}).get("serving_temperature") == s_t)
+        ]
+    else:
+        pool = full_pool
 
-    for it in pool:
-        is_avail = it.get("available") is not False and it.get("requires_review") is not True
-        n_score, tier, _, item_pack = _score_name_match(query, it)
-        pos = order_map.get(it["id"], 9999)
-        if n_score >= 0.85:
-            if is_avail or include_unavailable:
-                base_raw, _ = _extract_pack_info(it.get("name") or "")
-                name_records.append({
-                    "item": it,
-                    "score": n_score,
-                    "tier": tier,
-                    "base_key": " ".join(_norm_tokens(base_raw)),
-                    "pack_size": item_pack,
-                    "available": is_avail,
-                    "pos": pos,
-                })
-        else:
-            sc = _score_catalog_item(query, it, section_names)
-            if is_avail and sc >= 0.42:
-                attr_records.append({"item": it, "score": sc, "tier": "attr", "available": is_avail, "pos": pos})
-            elif not is_avail and include_unavailable and sc >= 0.72:
-                attr_records.append({"item": it, "score": sc, "tier": "attr", "available": is_avail, "pos": pos})
+    mres = _match_products_for_order(
+        q,
+        pool,
+        section_meta,
+        menu_order_map,
+        intended_quantity=qty,
+        include_unavailable=True,
+        include_attr_matches=has_attrs,
+    )
+    status = mres["resolution_status"]
+    cands = list(mres.get("candidates") or [])
 
-    # If explicit attribute filters are active (e.g. spice_level='mild', max_price), combine
-    # name matches and culinary-knowledge attribute matches cleanly for browsing.
-    if include_attr_matches and (name_records or attr_records):
-        seen_ids = set()
-        merged_records: List[Dict[str, Any]] = []
-        combined = sorted(
-            name_records + attr_records,
-            key=lambda r: (0 if r["available"] else 1, -r["score"], r["pos"], r["item"]["name"]),
-        )
-        for rec in combined:
-            iid = rec["item"]["id"]
-            if iid not in seen_ids:
-                seen_ids.add(iid)
-                merged_records.append(rec)
+    if status == "unambiguous" and mres.get("exact_item_id"):
         return {
-            "resolution_status": "attribute_matches",
-            "exact_item_id": None,
-            "effective_quantity": None,
-            "candidates": [r["item"] for r in merged_records],
-            "all_scores": [(r["score"], r["item"]) for r in merged_records],
-            "clarification_question": None,
+            "outcome": "exact",
+            "query": q,
+            "quantity": int(mres.get("effective_quantity") or qty),
+            "item_id": mres["exact_item_id"],
+            "candidates": cands,
         }
-
-    # If genuine dish-name matches exist, exclude weaker culinary-description overlaps cleanly
-    if name_records:
-        name_records.sort(
-            key=lambda r: (
-                0 if r["available"] else 1,
-                -r["score"],
-                r["pos"],
-                r["item"]["name"],
-            )
-        )
-        avail_recs = [r for r in name_records if r["available"]]
-        unavail_recs = [r for r in name_records if not r["available"]]
-        exact_recs = [r for r in name_records if r["tier"] in ("exact_pack", "exact_base")]
-        exact_avail = [r for r in exact_recs if r["available"]]
-
-        avail_bases = {r["base_key"] for r in avail_recs}
-        exact_avail_bases = {r["base_key"] for r in exact_avail}
-        all_items_ordered = [r["item"] for r in name_records]
-
-        resolution_status = "ambiguous"
-        exact_item_id: Optional[str] = None
-        effective_qty: Optional[int] = None
-        candidates = all_items_ordered
-
-        # Helper to resolve single-variety pack choices honestly
-        def _resolve_single_variety(recs: List[Dict[str, Any]]) -> Tuple[str, Optional[str], Optional[int], List[Dict[str, Any]]]:
-            qty = max(1, int(intended_quantity or 1))
-            if q_pack is not None:
-                pack_hits = [r for r in recs if r["pack_size"] == q_pack]
-                if len(pack_hits) == 1:
-                    return "unambiguous", pack_hits[0]["item"]["id"], qty, [pack_hits[0]["item"]]
-            if len(recs) == 1:
-                only = recs[0]
-                psz = only["pack_size"]
-                if psz is None or psz == 1:
-                    return "unambiguous", only["item"]["id"], qty, [only["item"]]
-                # Sold only as multi-piece pack (e.g. Rava Vada (2)) -> do not guess piece count vs plate count
-                return "pack_ambiguity", None, None, [only["item"]]
-
-            # Multiple SKUs of the exact same variety differing by pack count (e.g. Maddur Vada (1) vs (2))
-            single_sku = next((r for r in recs if r["pack_size"] == 1), None)
-            multi_skus = [r for r in recs if (r["pack_size"] or 1) > 1]
-            if single_sku and qty == 1:
-                return "unambiguous", single_sku["item"]["id"], 1, [single_sku["item"]]
-            if single_sku and qty > 1 and not any(qty % (m["pack_size"] or 2) == 0 for m in multi_skus):
-                return "unambiguous", single_sku["item"]["id"], qty, [single_sku["item"]]
-            return "pack_ambiguity", None, None, [r["item"] for r in recs]
-
-        if not avail_recs and unavail_recs:
-            resolution_status = "unavailable_only"
-            candidates = all_items_ordered
-        elif q_pack is not None and len(exact_avail) == 1 and exact_avail[0]["pack_size"] == q_pack:
-            resolution_status = "unambiguous"
-            exact_item_id = exact_avail[0]["item"]["id"]
-            effective_qty = max(1, int(intended_quantity or 1))
-            candidates = [exact_avail[0]["item"]]
-        elif len(q_toks) == 1 and (len(avail_bases) > 1 or (avail_recs and unavail_recs)):
-            # Single-token dish noun with conflicting varieties (e.g. 'vada', 'coffee', 'dosa', 'idli')
-            resolution_status = "ambiguous"
-            candidates = all_items_ordered
-        elif len(exact_avail) > 0 and len(exact_avail_bases) == 1 and (len(q_toks) >= 2 or (len(avail_bases) == 1 and not unavail_recs)):
-            # Multi-word exact canonical dish match (e.g. 'Maddur Vada', 'Black Coffee', 'Ghee Plain Dosa', 'Dal Fry')
-            # OR single-word unique dish with only 1 SKU (e.g. 'Jamoon')
-            resolution_status, exact_item_id, effective_qty, candidates = _resolve_single_variety(exact_avail)
-        elif len(avail_recs) == 1 and len(unavail_recs) == 0:
-            resolution_status, exact_item_id, effective_qty, candidates = _resolve_single_variety(avail_recs)
-        else:
-            resolution_status = "ambiguous"
-            candidates = all_items_ordered
-
+    if status == "attribute_matches" and len(cands) == 1:
         return {
-            "resolution_status": resolution_status,
-            "exact_item_id": exact_item_id,
-            "effective_quantity": effective_qty,
-            "candidates": candidates,
-            "all_scores": [(r["score"], r["item"]) for r in name_records],
-            "clarification_question": (
-                _build_clarification_question(query, intended_quantity)
-                if resolution_status in ("ambiguous", "pack_ambiguity")
-                else None
-            ),
+            "outcome": "exact",
+            "query": q,
+            "quantity": qty,
+            "item_id": cands[0]["id"],
+            "candidates": cands,
         }
-
-    # Attribute / category / fallback search when no direct dish-name match exists
-    attr_records.sort(key=lambda r: (0 if r["available"] else 1, -r["score"], r["pos"], r["item"]["name"]))
-    if attr_records:
+    if status in ("ambiguous", "pack_ambiguity") or (status == "attribute_matches" and len(cands) >= 2):
         return {
-            "resolution_status": "attribute_matches",
-            "exact_item_id": None,
-            "effective_quantity": None,
-            "candidates": [r["item"] for r in attr_records],
-            "all_scores": [(r["score"], r["item"]) for r in attr_records],
-            "clarification_question": None,
+            "outcome": "ambiguous",
+            "query": q,
+            "quantity": qty,
+            "candidates": cands,
+            "question": mres.get("clarification_question") or _build_clarification_question(q, qty),
         }
-
+    if status == "unavailable_only":
+        return {
+            "outcome": "unavailable",
+            "query": q,
+            "quantity": qty,
+            "candidates": cands,
+        }
     return {
-        "resolution_status": "not_found",
-        "exact_item_id": None,
-        "effective_quantity": None,
+        "outcome": "not_found",
+        "query": q,
+        "quantity": qty,
         "candidates": [],
-        "all_scores": [],
-        "clarification_question": None,
     }
 
 
-def _compact_item_view(
-    item: Dict[str, Any],
-    section_names: Dict[str, Dict[str, str]],
-    *,
-    include_full_knowledge: bool = False,
-    include_description: bool = False,
-    include_section_name: bool = False,
-    culinary_fields: Optional[Tuple[str, ...]] = None,
-) -> Dict[str, Any]:
-    available = item.get("available") is not False and item.get("requires_review") is not True
-    sec_id = item.get("section_id") or ""
-    sec_meta = section_names.get(sec_id, {})
-    view: Dict[str, Any] = {
-        "id": item["id"],
-        "name": item["name"],
-        "price": float(item["price"]),
-        "section_id": sec_id,
-        "available": available,
-    }
-    if include_section_name:
-        view["section_name"] = sec_meta.get("canonical_name") or item.get("category") or sec_id
-    if item.get("kannadaName"):
-        view["kannadaName"] = item["kannadaName"]
-    if item.get("requires_review"):
-        view["requires_review"] = True
-        if item.get("review_reason"):
-            view["review_reason"] = item["review_reason"]
-    if include_description and item.get("description"):
-        view["description"] = item["description"]
+def _apply_pending_request_updates(
+    pending_queue: List[Dict[str, Any]],
+    pending_updates: Optional[List[Any]],
+) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """
+    Deterministically updates/replaces/removes queued items in `pending_requests`
+    (items from a multi-item order not yet added to cart).
+    Returns (updated_queue, applied_notes, unmatched_notes).
+    """
+    queue = [dict(p) for p in (pending_queue or []) if isinstance(p, dict)]
+    if not pending_updates:
+        return queue, [], []
 
-    pk = item.get("product_knowledge")
-    if isinstance(pk, dict) and pk:
-        if include_full_knowledge:
-            view["product_knowledge"] = pk
-        elif culinary_fields:
-            summary = {k: pk.get(k) for k in culinary_fields if pk.get(k) is not None}
-            if summary:
-                view["culinary_summary"] = summary
-    return view
+    applied_notes: List[str] = []
+    unmatched_notes: List[str] = []
+
+    def _find_best_idx(target_q: str) -> Optional[int]:
+        tq_clean = re.sub(r"\s+", " ", (target_q or "").strip().lower())
+        if not tq_clean or not queue:
+            return None
+        for idx, entry in enumerate(queue):
+            eq = re.sub(r"\s+", " ", (entry.get("query") or "").strip().lower())
+            if eq == tq_clean:
+                return idx
+        tq_toks = _norm_tokens(tq_clean)
+        best_idx: Optional[int] = None
+        best_score = 0.0
+        for idx, entry in enumerate(queue):
+            eq_toks = _norm_tokens(entry.get("query") or "")
+            if not eq_toks or not tq_toks:
+                continue
+            fwd = sum(max((_word_similarity(tt, et) for et in eq_toks), default=0.0) for tt in tq_toks) / len(tq_toks)
+            bwd = sum(max((_word_similarity(et, tt) for tt in tq_toks), default=0.0) for et in eq_toks) / len(eq_toks)
+            score = max(fwd, bwd)
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        return best_idx if best_score >= 0.72 else None
+
+    for upd in pending_updates:
+        if isinstance(upd, BaseModel):
+            target_q = (getattr(upd, "target_query", "") or "").strip()
+            op = getattr(upd, "op", "set_quantity")
+            qty = getattr(upd, "quantity", None)
+            new_q = getattr(upd, "new_query", None)
+            d_f = getattr(upd, "dietary_filter", None)
+            s_l = getattr(upd, "spice_level", None)
+            s_t = getattr(upd, "serving_temperature", None)
+        elif isinstance(upd, dict):
+            target_q = (upd.get("target_query") or "").strip()
+            op = upd.get("op") or "set_quantity"
+            qty = upd.get("quantity")
+            new_q = upd.get("new_query")
+            d_f = upd.get("dietary_filter")
+            s_l = upd.get("spice_level")
+            s_t = upd.get("serving_temperature")
+        else:
+            continue
+
+        idx = _find_best_idx(target_q)
+        if idx is None:
+            unmatched_notes.append(f"No queued item matching '{target_q}' was found.")
+            continue
+
+        cur = queue[idx]
+        old_label = cur.get("query") or target_q
+        if op == "remove" or (op == "set_quantity" and qty is not None and int(qty) == 0):
+            queue.pop(idx)
+            applied_notes.append(f"removed pending {old_label}")
+        elif op == "set_quantity":
+            if qty is None or int(qty) < 1:
+                unmatched_notes.append(f"Valid quantity is required to update pending '{old_label}'.")
+                continue
+            cur["quantity"] = min(99, int(qty))
+            applied_notes.append(f"updated {old_label} quantity to {cur['quantity']}")
+        elif op == "replace":
+            if not (new_q and str(new_q).strip()):
+                unmatched_notes.append(f"Replacement query is required for pending '{old_label}'.")
+                continue
+            cur["query"] = str(new_q).strip()
+            if qty is not None and int(qty) >= 1:
+                cur["quantity"] = min(99, int(qty))
+            for k, val in (("dietary_filter", d_f), ("spice_level", s_l), ("serving_temperature", s_t)):
+                if val is not None:
+                    cur[k] = val
+                else:
+                    cur.pop(k, None)
+            applied_notes.append(f"changed pending {old_label} to {cur['query']} x{cur['quantity']}")
+
+    return queue, applied_notes, unmatched_notes
+
+
+def _sync_resolved_selections_with_cart(
+    resolved_selections: Optional[List[Dict[str, Any]]],
+    cart: List[Dict[str, Any]],
+    all_items: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Keeps active clarification's resolved_selections in sync after mid-clarification cart edits."""
+    cart_by_id: Dict[str, Dict[str, Any]] = {
+        str(c.get("id") or c.get("item_id")): c
+        for c in (cart or [])
+        if isinstance(c, dict) and (c.get("id") or c.get("item_id"))
+    }
+    synced: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for r in resolved_selections or []:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        rid = str(r["id"])
+        if rid in cart_by_id and rid not in seen_ids:
+            c_line = cart_by_id[rid]
+            cat_it = all_items.get(rid) or {}
+            synced.append({
+                "id": rid,
+                "name": c_line.get("name") or cat_it.get("name") or r.get("name"),
+                "quantity": int(c_line.get("quantity") or 1),
+                "unit_price": float(c_line.get("price") or r.get("unit_price") or 0.0),
+            })
+            seen_ids.add(rid)
+    for iid, c_line in cart_by_id.items():
+        if iid not in seen_ids:
+            cat_it = all_items.get(iid) or {}
+            synced.append({
+                "id": iid,
+                "name": c_line.get("name") or cat_it.get("name") or iid,
+                "quantity": int(c_line.get("quantity") or 1),
+                "unit_price": float(c_line.get("price") or 0.0),
+            })
+            seen_ids.add(iid)
+    return synced
 
 
 def _slim_clarification_for_llm(
@@ -1489,6 +346,35 @@ def _slim_clarification_for_llm(
 # ==============================================================================
 # Per-Turn Tool Execution Coordinator & POS Tool Handlers
 # ==============================================================================
+
+@dataclass
+class TurnDecision:
+    """Single authoritative per-turn interaction decision driving UI state, actions, and spoken reply."""
+
+    decision_type: str  # navigate | clarify | add_item | update_cart | checkout | conversational_response
+    target_screen: str
+    intent: str
+    category_id: Optional[str] = None
+    section_id: Optional[str] = None
+    clarification: Optional[Dict[str, Any]] = None
+    actions: List[Dict[str, Any]] = field(default_factory=list)
+    cart_outcome: Dict[str, Any] = field(default_factory=dict)
+    provenance: List[str] = field(default_factory=list)
+    allowed_facts: Dict[str, Any] = field(default_factory=dict)
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "decision_type": self.decision_type,
+            "target_screen": self.target_screen,
+            "intent": self.intent,
+            "category_id": self.category_id,
+            "section_id": self.section_id,
+            "has_clarification": bool(isinstance(self.clarification, dict) and self.clarification.get("active")),
+            "actions_count": len(self.actions),
+            "cart_outcome": dict(self.cart_outcome),
+            "provenance": list(self.provenance),
+        }
+
 
 class TurnExecutionContext:
     """
@@ -1519,31 +405,9 @@ class TurnExecutionContext:
         self.memory = memory
         self.state = state
 
-        self.section_meta: Dict[str, Dict[str, str]] = {}
-        self.category_meta: Dict[str, Dict[str, Any]] = {}
-        self.menu_order_map: Dict[str, int] = {}
-        order_idx = 0
-        for grp in menu_structure or []:
-            gid = grp["id"]
-            self.category_meta[gid] = {
-                "id": gid,
-                "title_english": grp.get("title_english"),
-                "title_kannada": grp.get("title_kannada"),
-                "sections": [s["id"] for s in grp.get("sections", [])],
-            }
-            for sec in grp.get("sections", []):
-                sid = sec["id"]
-                self.section_meta[sid] = {
-                    "id": sid,
-                    "parent_category": gid,
-                    "canonical_name": sec.get("canonical_name"),
-                    "kannada_name": sec.get("kannada_name"),
-                }
-                for raw_it in (section_items_db.get(sid) or []):
-                    iid = raw_it.get("id")
-                    if iid and iid not in self.menu_order_map:
-                        self.menu_order_map[iid] = order_idx
-                        order_idx += 1
+        self.section_meta, self.category_meta, self.menu_order_map = build_catalogue_metadata(
+            menu_structure, section_items_db
+        )
 
         self.ui_actions: List[Dict[str, Any]] = []
         self.tool_trace: List[Dict[str, Any]] = []
@@ -1562,7 +426,214 @@ class TurnExecutionContext:
         self._starting_screen: str = memory.active_screen or "home"
         self._clarification_refreshed_in_turn: bool = False
         self._browse_selection_in_turn: bool = False
+        self._extra_provenance: List[str] = []
+        self.pos_operations: List[Dict[str, Any]] = []
+        self.last_operation_state: str = "not_started"
         self.round_tool_outcomes: List[List[Dict[str, Any]]] = []
+        self.attribute_evidence: List[Dict[str, Any]] = []
+        self.evidence_flags: Dict[str, Any] = {}
+
+    def add_provenance(self, source: str) -> None:
+        if source and source not in self._extra_provenance:
+            self._extra_provenance.append(source)
+
+    def resolve_turn_decision(self, *, starting_screen: Optional[str] = None) -> TurnDecision:
+        """
+        Derives one authoritative structured TurnDecision from committed tool outcomes,
+        clarification state, cart mutations, and screen transitions so spoken text,
+        KioskResponse fields, and UI actions cannot diverge.
+        """
+        eff_start = starting_screen or self._starting_screen or "home"
+        cnt, tot = calculate_cart_totals(self.cart)
+        clar_payload = self.response_data_extras.get("clarification")
+        clar_active = bool(isinstance(clar_payload, dict) and clar_payload.get("active"))
+        has_nav_action = lambda acts: any(
+            isinstance(a, dict) and a.get("type") in {"navigate", "open_product", "go_back"}
+            for a in acts
+        )
+
+        if (
+            clar_active
+            or self.target_screen == "clarification"
+            or (self.last_intent == "clarify_item" and self.target_screen is None)
+            or (self._browse_selection_in_turn and self.target_screen in (None, "clarification"))
+        ):
+            decision_type = "clarify"
+            final_screen = "clarification"
+            active_clar = clar_payload if clar_active else self.memory.get_active_display_selection()
+            is_browse_sel = bool(
+                isinstance(active_clar, dict) and active_clar.get("display_mode") == "browse_selection"
+            )
+            final_intent = "menu_query" if is_browse_sel else "clarify_item"
+            final_cat = None
+            final_sec = None
+            if active_clar and not has_nav_action(self.ui_actions):
+                self.ui_actions.append({
+                    "type": "navigate",
+                    "payload": {"screen": "clarification", "clarification": active_clar},
+                })
+            if active_clar:
+                self.response_data_extras["clarification"] = active_clar
+        elif self.last_intent in ("checkout", "cancel_checkout", "checkout_empty"):
+            decision_type = "checkout"
+            final_intent = self.last_intent
+            final_screen = "cart" if final_intent == "checkout" else (self.target_screen or self.memory.active_screen or eff_start)
+            final_cat = self.target_category_id
+            final_sec = self.target_section_id
+            if final_intent == "checkout" and not has_nav_action(self.ui_actions):
+                self.ui_actions.append({"type": "navigate", "payload": {"screen": "cart"}})
+            active_clar = clar_payload
+        elif self.last_intent in (
+            "remove_from_cart",
+            "set_quantity",
+            "replace_item",
+            "clear_cart",
+            "clear_cart_confirmation",
+            "clear_cart_empty",
+        ):
+            decision_type = "update_cart"
+            final_intent = self.last_intent
+            final_screen = self.target_screen or self.memory.active_screen or eff_start
+            final_cat = self.target_category_id or (self.memory.active_category if final_screen in {"subcategories", "menu_items"} else None)
+            final_sec = self.target_section_id or (self.memory.active_section if final_screen == "menu_items" else None)
+            active_clar = clar_payload
+            if self.target_screen and not has_nav_action(self.ui_actions):
+                nav_payload: Dict[str, Any] = {"screen": final_screen}
+                if final_cat and final_screen in {"subcategories", "menu_items"}:
+                    nav_payload["category_id"] = final_cat
+                if final_sec and final_screen == "menu_items":
+                    nav_payload["section_id"] = final_sec
+                self.ui_actions.append({"type": "navigate", "payload": nav_payload})
+        elif self.last_intent == "add_to_cart" or self.cart_mutated_in_turn:
+            decision_type = "add_item"
+            final_intent = self.last_intent or "add_to_cart"
+            active_clar = clar_payload
+            if final_intent == "add_to_cart":
+                had_non_categories_target = self.target_screen not in (None, "categories")
+                final_screen = "categories"
+                final_cat = None
+                final_sec = None
+                self.memory.update_screen_context(screen="categories", category=None, section=None)
+                self.response_data_extras.pop("category_id", None)
+                self.response_data_extras.pop("section_id", None)
+                self.ui_actions = [
+                    a for a in self.ui_actions
+                    if not (
+                        isinstance(a, dict)
+                        and a.get("type") in {"navigate", "open_product", "go_back"}
+                        and (a.get("payload") or {}).get("screen") != "categories"
+                    )
+                ]
+                if (eff_start != "categories" or had_non_categories_target) and not has_nav_action(self.ui_actions):
+                    self.ui_actions.append({"type": "navigate", "payload": {"screen": "categories"}})
+            else:
+                final_screen = self.target_screen or self.memory.active_screen or eff_start
+                final_cat = self.target_category_id or (self.memory.active_category if final_screen in {"subcategories", "menu_items"} else None)
+                final_sec = self.target_section_id or (self.memory.active_section if final_screen == "menu_items" else None)
+                if self.target_screen and not has_nav_action(self.ui_actions):
+                    nav_payload = {"screen": final_screen}
+                    if final_cat and final_screen in {"subcategories", "menu_items"}:
+                        nav_payload["category_id"] = final_cat
+                    if final_sec and final_screen == "menu_items":
+                        nav_payload["section_id"] = final_sec
+                    self.ui_actions.append({"type": "navigate", "payload": nav_payload})
+        elif (
+            self.target_screen is not None
+            or self.ui_mutated_in_turn
+            or self.last_intent in {
+                "show_section",
+                "show_category",
+                "show_subcategories",
+                "product_details",
+                "go_back",
+                "navigation",
+                "cancel_clarification",
+            }
+        ):
+            decision_type = "navigate"
+            final_screen = self.target_screen or self.memory.active_screen or eff_start
+            final_intent = self.last_intent or "navigation"
+            final_cat = self.target_category_id or (self.memory.active_category if final_screen in {"subcategories", "menu_items"} else None)
+            final_sec = self.target_section_id or (self.memory.active_section if final_screen == "menu_items" else None)
+            active_clar = clar_payload
+            if self.target_screen and not has_nav_action(self.ui_actions):
+                nav_payload = {"screen": final_screen}
+                if final_cat and final_screen in {"subcategories", "menu_items"}:
+                    nav_payload["category_id"] = final_cat
+                    cat_meta_row = self.category_meta.get(final_cat) or {}
+                    if cat_meta_row.get("title_english"):
+                        self.response_data_extras.setdefault("category_name", cat_meta_row["title_english"])
+                if final_sec and final_screen == "menu_items":
+                    nav_payload["section_id"] = final_sec
+                    sec_meta_row = self.section_meta.get(final_sec) or {}
+                    if sec_meta_row.get("canonical_name"):
+                        self.response_data_extras.setdefault("section_name", sec_meta_row["canonical_name"])
+                self.ui_actions.append({"type": "navigate", "payload": nav_payload})
+        else:
+            decision_type = "conversational_response"
+            final_screen = self.memory.active_screen or eff_start
+            final_intent = self.last_intent or "conversational_response"
+            final_cat = self.memory.active_category if final_screen in {"subcategories", "menu_items"} else None
+            final_sec = self.memory.active_section if final_screen == "menu_items" else None
+            active_clar = None
+
+        provenance = [t["name"] for t in self.tool_trace if t.get("ok") and t.get("name")]
+        for ep in self._extra_provenance:
+            if ep not in provenance:
+                provenance.append(ep)
+        if not provenance:
+            provenance = ["llm_conversational_turn"]
+
+        verified_items: List[Dict[str, Any]] = []
+        seen_item_ids: set[str] = set()
+        for src_list in (
+            self.last_browse_options or [],
+            (active_clar.get("options") if isinstance(active_clar, dict) else []) or [],
+            ([self.response_data_extras["item"]] if isinstance(self.response_data_extras.get("item"), dict) else []),
+            self.cart or [],
+        ):
+            for it in src_list:
+                if not isinstance(it, dict):
+                    continue
+                iid = it.get("id") or it.get("item_id")
+                nm = it.get("name")
+                if iid and iid not in seen_item_ids and nm:
+                    seen_item_ids.add(iid)
+                    verified_items.append({
+                        "id": iid,
+                        "name": nm,
+                        "price": it.get("price"),
+                        "section_id": it.get("section_id"),
+                    })
+
+        return TurnDecision(
+            decision_type=decision_type,
+            target_screen=final_screen,
+            intent=final_intent,
+            category_id=final_cat,
+            section_id=final_sec,
+            clarification=active_clar if isinstance(active_clar, dict) else None,
+            actions=list(self.ui_actions),
+            cart_outcome={
+                "mutated": bool(self.cart_mutated_in_turn),
+                "cart_count": int(cnt),
+                "cart_total": float(tot),
+                "items_added": list(self.response_data_extras.get("items_added") or []),
+            },
+            provenance=provenance,
+            allowed_facts={
+                "has_tool_provenance": bool(self.tool_trace),
+                "verified_items": verified_items,
+                "section_id": final_sec,
+                "category_id": final_cat,
+                "cart_count": int(cnt),
+                "cart_total": float(tot),
+                "clarification_active": bool(isinstance(active_clar, dict) and active_clar.get("active")),
+                "pending_order_clarification": bool(self.memory.get_clarification_state()),
+                "evidence_records": list(self.attribute_evidence),
+                "evidence_flags": dict(self.evidence_flags),
+            },
+        )
 
     def _clarification_scope_sets(self, clar: Optional[Dict[str, Any]]) -> Tuple[set[str], set[str]]:
         """Derives the section and macro-category IDs associated with an active clarification."""
@@ -1715,6 +786,8 @@ class TurnExecutionContext:
         matched_items: List[Dict[str, Any]],
         label: str,
         query_text: str,
+        ingredient_matches: Optional[Dict[str, Dict[str, Any]]] = None,
+        pagination_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Builds an isolated filtered-browse payload without mutating cart or pending order clarification."""
         prior_browse = self.memory.get_browse_selection()
@@ -1737,9 +810,15 @@ class TurnExecutionContext:
             origin_cat = self.memory.active_category
             origin_sec = self.memory.active_section
 
+        ing_map = ingredient_matches or {}
         option_views = [
-            _build_clarification_option(it, self.section_meta, 1)
-            for it in matched_items[:35]
+            _build_clarification_option(
+                it,
+                self.section_meta,
+                1,
+                ingredient_match=ing_map.get(it["id"]),
+            )
+            for it in matched_items[:200]
         ]
         inferred_secs = sorted({opt.get("section_id") for opt in option_views if opt.get("section_id")})
         inferred_cats = sorted({
@@ -1767,6 +846,8 @@ class TurnExecutionContext:
             "pending_requests": [],
             "resolved_selections": [],
         }
+        if isinstance(pagination_meta, dict):
+            payload.update(pagination_meta)
         if isinstance(prior_clar, dict) and prior_clar.get("active"):
             payload["has_pending_order"] = True
             payload["pending_order_summary"] = {
@@ -1835,6 +916,14 @@ class TurnExecutionContext:
                 "cart_count": cnt,
                 "cart_total": tot,
             }
+            self.tool_trace.append({
+                "name": name,
+                "ok": True,
+                "status": "skipped",
+                "summary": dup_res["note"],
+                "args": _sanitize_tool_trace_args(raw_args),
+                "pos_mutation": False,
+            })
             self.record_external_tool_outcome(name, raw_args, dup_res)
             return dup_res
 
@@ -1856,23 +945,60 @@ class TurnExecutionContext:
             return err_res
 
         model_cls, fn = handlers[name]
+        sanitized_args = _sanitize_tool_trace_args(raw_args)
         try:
             parsed = model_cls.model_validate(raw_args or {})
         except Exception as exc:
             err_msg = f"Invalid arguments for {name}: {exc}"
-            self.tool_trace.append({"name": name, "ok": False, "summary": err_msg[:120]})
+            self.tool_trace.append({
+                "name": name,
+                "ok": False,
+                "status": "failed",
+                "summary": err_msg[:120],
+                "args": sanitized_args,
+                "pos_mutation": False,
+            })
             err_res = {"success": False, "error": err_msg}
             self.record_external_tool_outcome(name, raw_args, err_res)
             return err_res
 
         t_tool0 = time.perf_counter()
+        is_mutating_tool = name in {
+            "find_and_order_items",
+            "modify_cart",
+            "resolve_clarification",
+            "checkout_control",
+            "navigate_kiosk",
+        }
+        if is_mutating_tool:
+            self.last_operation_state = "executing"
         with perf_span("tool_execution", f"tool:{name}") as tool_meta:
-            result = fn(parsed)
+            try:
+                result = fn(parsed)
+            except Exception:
+                if is_mutating_tool and not any(op.get("state") == "completed" for op in self.pos_operations):
+                    self.last_operation_state = "failed"
+                raise
             if tool_meta is not None:
                 tool_meta.update({
                     "ok": bool(result.get("success", True)),
                     "summary": (result.get("_trace_summary") or "")[:120],
                 })
+        op_id: Optional[str] = None
+        op_ok = bool(result.get("success", False) or result.get("partial_success", False))
+        if is_mutating_tool:
+            if op_ok:
+                self.last_operation_state = "completed"
+            elif not any(op.get("state") == "completed" for op in self.pos_operations):
+                self.last_operation_state = "failed"
+            op_id = f"tool_{len(self.pos_operations) + 1}_{name}"
+            self.pos_operations.append({
+                "op_id": op_id,
+                "tool": name,
+                "state": "completed" if op_ok else "failed",
+                "summary": (result.get("_trace_summary") or "")[:120],
+                "ts": time.time(),
+            })
         tool_dur_ms = (time.perf_counter() - t_tool0) * 1000.0
         perf_rec = get_current_perf_record()
         if perf_rec:
@@ -1884,25 +1010,70 @@ class TurnExecutionContext:
             })
         if result.get("success") is True or result.get("partial_success") is True:
             self._dedupe_signatures.add(dedupe_key)
-        self.tool_trace.append({
+        pos_mut = bool(
+            op_ok and name in {"find_and_order_items", "modify_cart", "resolve_clarification", "checkout_control"}
+        )
+        res_count = result.get("count")
+        if res_count is None and isinstance(result.get("options"), list):
+            res_count = len(result["options"])
+        elif res_count is None and isinstance(result.get("items"), list):
+            res_count = len(result["items"])
+        trace_entry: Dict[str, Any] = {
             "name": name,
             "ok": bool(result.get("success", True)),
+            "status": "success" if bool(result.get("success", True)) else "failed",
             "summary": result.get("_trace_summary") or "",
-        })
+            "args": sanitized_args,
+            "pos_mutation": pos_mut,
+            "duration_ms": round(tool_dur_ms, 3),
+        }
+        if op_id is not None:
+            trace_entry["op_id"] = op_id
+        if res_count is not None:
+            trace_entry["count"] = int(res_count)
+        self.tool_trace.append(trace_entry)
         result.pop("_trace_summary", None)
         self.record_external_tool_outcome(name, raw_args, result)
         return result
 
     def _commit_cart_actions(self, actions: List[Dict[str, Any]]) -> Dict[str, Any]:
         t_cart0 = time.perf_counter()
+        cart_op = {
+            "op_id": f"cart_{len(self.pos_operations) + 1}",
+            "tool": "cart_mutation",
+            "state": "executing" if actions else "not_started",
+            "ops_count": len(actions),
+            "ts": time.time(),
+        }
+        if actions:
+            self.last_operation_state = "executing"
+            self.pos_operations.append(cart_op)
         with perf_span("cart_modification", "commit_cart_actions", meta={"ops_count": len(actions)}) as c_meta:
-            if self.cart_mutator is not None:
-                snapshot = self.cart_mutator(actions)
-            else:
-                snapshot = apply_cart_actions(self.cart, actions, self.all_items)
+            try:
+                if self.cart_mutator is not None:
+                    snapshot = self.cart_mutator(actions)
+                else:
+                    snapshot = apply_cart_actions(self.cart, actions, self.all_items)
+            except Exception:
+                if actions:
+                    cart_op["state"] = "failed"
+                    if not any(op.get("state") == "completed" for op in self.pos_operations):
+                        self.last_operation_state = "failed"
+                raise
             self.cart = [dict(i) for i in snapshot.get("cart", [])]
             if self.cart_mutator is None:
                 self.state["offline_cart"] = list(self.cart)
+            if actions:
+                applied_ops = list(snapshot.get("applied") or [])
+                cart_op["state"] = "completed" if applied_ops else "failed"
+                cart_op["applied_count"] = len(applied_ops)
+                cart_op["rejected_count"] = len(snapshot.get("rejected") or [])
+                cart_op["cart_count"] = int(snapshot.get("cart_count") or 0)
+                cart_op["cart_total"] = float(snapshot.get("cart_total") or 0.0)
+                if applied_ops:
+                    self.last_operation_state = "completed"
+                elif not any(op.get("state") == "completed" for op in self.pos_operations):
+                    self.last_operation_state = "failed"
             if c_meta is not None:
                 c_meta.update({
                     "applied": len(snapshot.get("applied") or []),
@@ -1926,25 +1097,52 @@ class TurnExecutionContext:
 
     def _handle_browse_or_search(self, args: BrowseOrSearchMenuArgs) -> Dict[str, Any]:
         if args.section_id and args.section_id not in self.section_meta:
-            return {
-                "success": False,
-                "error": f"Unknown section_id '{args.section_id}'.",
-                "valid_sections": [
-                    {"id": s_id, "name": meta["canonical_name"]}
-                    for s_id, meta in self.section_meta.items()
-                ],
-                "_trace_summary": f"unknown section {args.section_id}",
-            }
+            if args.section_id in self.category_meta:
+                if args.category_id and args.category_id in self.section_meta:
+                    args = args.model_copy(
+                        update={
+                            "section_id": args.category_id,
+                            "category_id": args.section_id,
+                        }
+                    )
+                elif not args.category_id or args.category_id == args.section_id:
+                    args = args.model_copy(
+                        update={
+                            "category_id": args.section_id,
+                            "section_id": None,
+                        }
+                    )
+            if args.section_id and args.section_id not in self.section_meta:
+                return {
+                    "success": False,
+                    "error": f"Unknown section_id '{args.section_id}'.",
+                    "valid_sections": [
+                        {"id": s_id, "name": meta["canonical_name"]}
+                        for s_id, meta in self.section_meta.items()
+                    ],
+                    "_trace_summary": f"unknown section {args.section_id}",
+                }
         if args.category_id and args.category_id not in self.category_meta:
-            return {
-                "success": False,
-                "error": f"Unknown category_id '{args.category_id}'.",
-                "valid_categories": list(self.category_meta.keys()),
-                "_trace_summary": f"unknown category {args.category_id}",
-            }
+            if not args.section_id and args.category_id in self.section_meta:
+                args = args.model_copy(
+                    update={
+                        "section_id": args.category_id,
+                        "category_id": self.section_meta[args.category_id].get("parent_category"),
+                    }
+                )
+            else:
+                return {
+                    "success": False,
+                    "error": f"Unknown category_id '{args.category_id}'.",
+                    "valid_categories": list(self.category_meta.keys()),
+                    "_trace_summary": f"unknown category {args.category_id}",
+                }
 
         query = (args.query or "").strip()
         effective_section_id = args.section_id
+        effective_category_id = args.category_id
+        auto_locked_active_section = False
+        matched_sec_ids_pre: set[str] = set()
         if (
             not effective_section_id
             and args.mode == "browse"
@@ -1955,17 +1153,20 @@ class TurnExecutionContext:
             active_sec = self.memory.active_section
             active_cat = self.section_meta[active_sec].get("parent_category")
             q_toks_pre = _norm_tokens(query)
-            matched_sec_ids_pre = set()
             for s_id, s_meta in self.section_meta.items():
                 sec_en_pre = (s_meta.get("canonical_name") or "").lower()
                 sec_kn_pre = (s_meta.get("kannada_name") or "").lower()
                 sec_words_pre = _norm_tokens(f"{sec_en_pre} {sec_kn_pre}")
                 if max((_word_similarity(qt, sw) for qt in q_toks_pre for sw in sec_words_pre), default=0.0) >= 0.82:
                     matched_sec_ids_pre.add(s_id)
-            if (not args.category_id or args.category_id == active_cat) and (
-                not matched_sec_ids_pre or active_sec in matched_sec_ids_pre
-            ):
+            if (
+                not effective_category_id
+                or (effective_category_id == active_cat and active_sec in matched_sec_ids_pre)
+            ) and (not matched_sec_ids_pre or active_sec in matched_sec_ids_pre):
                 effective_section_id = active_sec
+                auto_locked_active_section = not matched_sec_ids_pre
+
+        widened_scope = False
 
         # Filter pool strictly from authoritative catalog
         t_db0 = time.perf_counter()
@@ -1986,7 +1187,25 @@ class TurnExecutionContext:
         if perf_rec:
             perf_rec.record_db_query("catalog_pool_lookup", db_ms, count=len(full_pool))
 
-        def _passes_filters(it: Dict[str, Any], allow_unavail: bool) -> bool:
+        merged_excl_args = list(args.exclude_keywords or []) + list(args.exclude_ingredients or [])
+        base_ing_conditions = parse_ingredient_conditions(
+            query or "",
+            include_ingredients=args.include_ingredients,
+            exclude_ingredients=merged_excl_args,
+            require_definite=bool(args.require_definite),
+            allow_optional=bool(args.allow_optional),
+            optional_only=bool(args.optional_only),
+            category_id=args.category_id,
+            section_id=effective_section_id,
+        )
+        excluded_toks = _norm_tokens(" ".join(str(x) for x in merged_excl_args if x))
+        has_any_excl = bool(
+            excluded_toks
+            or base_ing_conditions.excluded_ingredients
+            or base_ing_conditions.unknown_excluded_terms
+        )
+
+        def _passes_non_exclusion_filters(it: Dict[str, Any], allow_unavail: bool) -> bool:
             if not allow_unavail and (it.get("available") is False or it.get("requires_review") is True):
                 return False
             if args.dietary_filter == "jain":
@@ -2004,11 +1223,41 @@ class TurnExecutionContext:
                 return False
             return True
 
+        def _passes_filters(it: Dict[str, Any], allow_unavail: bool) -> bool:
+            if not _passes_non_exclusion_filters(it, allow_unavail=allow_unavail):
+                return False
+            if excluded_toks:
+                pk = it.get("product_knowledge") or {}
+                ex_haystack = " ".join([
+                    str(it.get("name") or ""),
+                    str(it.get("id") or "").replace("_", " "),
+                    str(it.get("description") or ""),
+                    " ".join(pk.get("common_ingredients") or []),
+                    str(pk.get("preparation_method") or ""),
+                ])
+                ex_item_toks = _norm_tokens(ex_haystack)
+                if any(
+                    _word_similarity(ext, it_tok, allow_translit=False) >= 0.88
+                    for ext in excluded_toks
+                    for it_tok in ex_item_toks
+                ):
+                    return False
+            return True
+
         matching_sections: List[Dict[str, Any]] = []
         matching_categories: List[Dict[str, Any]] = []
         resolution_info: Dict[str, Any] = {}
+        cond_state: Dict[str, Any] = {}
+        pure_veg_narrows = (args.dietary_filter == "pure_veg") and any(
+            it.get("is_veg", True) is False for it in self.all_items.values()
+        )
+        narrows_dietary = bool(
+            args.dietary_filter and (args.dietary_filter != "pure_veg" or pure_veg_narrows)
+        )
         has_explicit_filters = bool(
-            args.dietary_filter
+            narrows_dietary
+            or has_any_excl
+            or base_ing_conditions.has_ingredient_filter
             or args.spice_level
             or args.serving_temperature
             or args.max_price is not None
@@ -2016,6 +1265,147 @@ class TurnExecutionContext:
         )
         subset_toks: List[str] = []
         is_subset_filter = False
+
+        def _resolve_exclusion_outcome(
+            candidate_pool: List[Dict[str, Any]],
+            *,
+            cond: Optional[IngredientFilterConditions] = None,
+        ) -> Tuple[List[Dict[str, Any]], int, Dict[str, Any]]:
+            avail_pool = [
+                it for it in candidate_pool
+                if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
+            ]
+            active_cond = cond or base_ing_conditions
+            if cond is not None and (active_cond.excluded_ingredients or active_cond.unknown_excluded_terms):
+                res = evaluate_pool_with_ingredient_conditions(
+                    avail_pool,
+                    active_cond,
+                    section_meta=self.section_meta,
+                    menu_order_map=self.menu_order_map,
+                    include_unavailable=args.include_unavailable,
+                    sort_by=args.sort_by or "relevance",
+                    apply_extra_tokens=bool(active_cond.extra_tokens and active_cond.required_ingredients),
+                )
+                matched = list(res["confirmed_matches"])
+                unknown_cands = list(res["unknown_candidates"])
+                conf_excl = list(res["confirmed_excluded"])
+                excl_terms = list(active_cond.excluded_ingredients) + list(active_cond.unknown_excluded_terms)
+                ev_summary = {
+                    "constraint_type": "exclude_attribute",
+                    "excluded_terms": excl_terms,
+                    "required_terms": list(active_cond.required_ingredients),
+                    "total_evaluated": int(res.get("total_evaluated", 0)),
+                    "confirmed_match_count": len(matched),
+                    "unknown_count": len(unknown_cands),
+                    "confirmed_excluded_count": len(conf_excl),
+                    "absence_proven": bool(res.get("absence_proven")),
+                    "knowledge_basis": KNOWLEDGE_BASIS,
+                    "unknown_candidate_names": [it["name"] for it in unknown_cands[:8] if it.get("name")],
+                    "confirmed_excluded_names": [it["name"] for it in conf_excl[:6] if it.get("name")],
+                }
+                match_meta_map = dict(res.get("match_meta_by_id") or {})
+            else:
+                excl_terms_arg = list(active_cond.excluded_ingredients) + list(active_cond.unknown_excluded_terms) or excluded_toks
+                excl_eval = evaluate_exclusion_evidence(avail_pool, excl_terms_arg, self.section_meta)
+                ev_summary = excl_eval["evidence_summary"]
+                matched = list(excl_eval["confirmed_matches"])
+                unknown_cands = list(excl_eval["unknown_candidates"])
+                conf_excl = list(excl_eval["confirmed_excluded"])
+                match_meta_map = dict(excl_eval.get("match_meta_by_id") or {})
+                res = {
+                    "definite_count": 0,
+                    "optional_or_variable_count": 0,
+                    "explicitly_absent_count": len(matched),
+                }
+
+            self.attribute_evidence.append(ev_summary)
+            self.evidence_flags["absence_proven"] = ev_summary["absence_proven"]
+            if ev_summary["unknown_count"] > 0:
+                self.evidence_flags["has_unknown_attributes"] = True
+            if ev_summary["confirmed_match_count"] == 0 and not ev_summary["absence_proven"]:
+                self.evidence_flags["unverified_exclusion"] = True
+
+            if args.sort_by == "price_asc":
+                matched.sort(key=lambda it: (float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
+            elif args.sort_by == "price_desc":
+                matched.sort(key=lambda it: (-float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
+            start_off = max(0, int(getattr(args, "offset", 0) or 0))
+            sel = matched[start_off : start_off + args.limit]
+            tot = len(matched)
+            cond_state["conditions"] = active_cond
+            cond_state["match_meta_by_id"] = match_meta_map
+            cond_state["eval"] = res
+            cond_state["evidence_summary"] = ev_summary
+
+            if sel:
+                info = {
+                    "resolution_status": "browse_subset_ready",
+                    "ambiguous": False,
+                    "exact_item_id": None,
+                    "effective_quantity": None,
+                    "intended_quantity": args.intended_quantity,
+                    "clarification_question": None,
+                    "evidence_summary": ev_summary,
+                    "next_action_guidance": (
+                        f"{tot} item(s) match your criteria based on explicit menu records; "
+                        f"{ev_summary['unknown_count']} other item(s) have unconfirmed kitchen preparation. "
+                        "Do not claim kitchen-verified allergen or cross-contamination guarantees; advise confirming with counter staff."
+                    ),
+                }
+            elif ev_summary["absence_proven"]:
+                info = {
+                    "resolution_status": "confirmed_absent",
+                    "ambiguous": False,
+                    "exact_item_id": None,
+                    "effective_quantity": None,
+                    "intended_quantity": args.intended_quantity,
+                    "clarification_question": None,
+                    "evidence_summary": ev_summary,
+                    "next_action_guidance": (
+                        f"All {ev_summary['total_evaluated']} evaluated items explicitly involve the excluded ingredient in catalogue reference records ({', '.join(ev_summary['confirmed_excluded_names'][:5])}). "
+                        "Do not promise kitchen omission or allergen safety; advise checking with counter staff."
+                    ),
+                }
+            else:
+                unk_names = ", ".join(ev_summary["unknown_candidate_names"][:6])
+                info = {
+                    "resolution_status": "unverified_attribute",
+                    "ambiguous": False,
+                    "exact_item_id": None,
+                    "effective_quantity": None,
+                    "intended_quantity": args.intended_quantity,
+                    "clarification_question": None,
+                    "evidence_summary": ev_summary,
+                    "unknown_candidates": [
+                        {
+                            **_compact_item_view(
+                                it,
+                                self.section_meta,
+                                include_description=True,
+                                culinary_fields=("common_allergens_in_standard_recipe",),
+                                ingredient_match=match_meta_map.get(it["id"]) or {
+                                    "badge_type": "unknown",
+                                    "confidence": "unknown",
+                                    "status": "unknown",
+                                    "matched_ingredients": list(active_cond.required_ingredients),
+                                    "knowledge_basis": KNOWLEDGE_BASIS,
+                                    "kitchen_verified": False,
+                                    "absence_guarantee": False,
+                                },
+                            ),
+                            "evidence_status": "unknown",
+                        }
+                        for it in unknown_cands[:10]
+                    ],
+                    "next_action_guidance": (
+                        f"UNVERIFIED EXCLUSION EVIDENCE: Evaluated {ev_summary['total_evaluated']} item(s); "
+                        f"{ev_summary['confirmed_excluded_count']} explicitly list {', '.join(ev_summary['excluded_terms'])}, "
+                        f"while {ev_summary['unknown_count']} item(s) ({unk_names}) have variable or unspecified kitchen preparation "
+                        "(public culinary reference, NOT kitchen-verified absence). Do NOT claim none exist or guarantee any dish is free of it; "
+                        "state honestly what the menu explicitly lists vs what is unconfirmed, and advise confirming with counter staff."
+                    ),
+                }
+            return sel, tot, info
 
         if query:
             q_toks = _norm_tokens(query)
@@ -2061,196 +1451,407 @@ class TurnExecutionContext:
                         "sections": c_meta.get("sections", []),
                     })
 
-            filtered_pool = [it for it in full_pool if _passes_filters(it, allow_unavail=True)]
-            subset_toks = _extract_browse_subset_tokens(
-                query,
-                section_id=effective_section_id,
-                category_id=args.category_id,
-                section_meta=self.section_meta,
-                category_meta=self.category_meta,
-                matching_sections=matching_sections,
-                matching_categories=matching_categories,
-            )
-            is_subset_filter = args.mode == "browse" and bool(subset_toks or has_explicit_filters)
+            selected: List[Dict[str, Any]] = []
+            total_matches_count = 0
 
-            if is_subset_filter:
-                if subset_toks:
-                    subset_candidates = _filter_browse_subset_items(
-                        subset_toks,
-                        filtered_pool,
-                        self.section_meta,
-                        self.category_meta,
-                        self.menu_order_map,
-                        include_unavailable=args.include_unavailable,
-                    )
-                else:
-                    subset_candidates = [
-                        it for it in filtered_pool
-                        if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
-                    ]
-                if args.sort_by == "price_asc":
-                    subset_candidates.sort(key=lambda it: (float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
-                elif args.sort_by == "price_desc":
-                    subset_candidates.sort(key=lambda it: (-float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
-                selected = subset_candidates[: args.limit]
-                total_matches_count = len(subset_candidates)
-                if not selected:
-                    resolution_status = "not_found"
-                    guidance = (
-                        f"No matching dishes found for '{query}'. "
-                        "Keep the current screen intact, do NOT navigate to clarification, and honestly tell the customer what is or isn't available."
-                    )
-                else:
-                    resolution_status = "browse_subset_ready"
-                    guidance = None
-                resolution_info = {
-                    "resolution_status": resolution_status,
-                    "ambiguous": False,
-                    "exact_item_id": None,
-                    "effective_quantity": None,
-                    "intended_quantity": args.intended_quantity,
-                    "clarification_question": None,
-                    "next_action_guidance": guidance,
-                }
-            else:
-                has_attribute_filters = has_explicit_filters
-                t_match0 = time.perf_counter()
-                with perf_span(
-                    "product_matching",
-                    "_match_products_for_order",
-                    meta={"mode": args.mode, "pool_size": len(filtered_pool), "query_chars": len(query)},
-                ) as m_meta:
-                    match_res = _match_products_for_order(
-                        query,
-                        filtered_pool,
-                        self.section_meta,
-                        self.menu_order_map,
-                        intended_quantity=args.intended_quantity,
-                        include_unavailable=True,
-                        include_attr_matches=has_attribute_filters,
-                    )
-                    if m_meta is not None:
-                        m_meta.update({
-                            "status": match_res.get("resolution_status"),
-                            "candidates": len(match_res.get("candidates") or []),
-                        })
-                match_ms = (time.perf_counter() - t_match0) * 1000.0
-                if perf_rec:
-                    perf_rec.record_product_match({
-                        "mode": args.mode,
-                        "pool_size": len(filtered_pool),
-                        "query_chars": len(query),
-                        "status": match_res.get("resolution_status"),
-                        "candidates": len(match_res.get("candidates") or []),
-                        "duration_ms": round(match_ms, 3),
-                    })
-                resolution_status = match_res["resolution_status"]
-                candidates = list(match_res["candidates"])
+            def _evaluate_query_pool(
+                pool_items: List[Dict[str, Any]],
+                cur_sec_id: Optional[str],
+                cur_cat_id: Optional[str],
+            ) -> Tuple[List[Dict[str, Any]], int, Dict[str, Any], bool, List[str]]:
+                f_pool = [it for it in pool_items if _passes_non_exclusion_filters(it, allow_unavail=True)]
+                s_toks = _extract_browse_subset_tokens(
+                    query,
+                    section_id=cur_sec_id,
+                    category_id=cur_cat_id,
+                    section_meta=self.section_meta,
+                    category_meta=self.category_meta,
+                    matching_sections=matching_sections,
+                    matching_categories=matching_categories,
+                )
+                pool_cond = parse_ingredient_conditions(
+                    query,
+                    include_ingredients=args.include_ingredients,
+                    exclude_ingredients=merged_excl_args,
+                    require_definite=bool(args.require_definite),
+                    allow_optional=bool(args.allow_optional),
+                    optional_only=bool(args.optional_only),
+                    category_id=cur_cat_id,
+                    section_id=cur_sec_id,
+                    subset_tokens=s_toks,
+                )
+                sub_filter = args.mode == "browse" and bool(s_toks or has_explicit_filters or pool_cond.has_ingredient_filter)
 
-                if args.mode == "browse":
-                    avail_only = [
-                        it for it in candidates
-                        if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
-                    ]
-                    selected = (avail_only or candidates)[: args.limit]
-                    total_matches_count = len(avail_only or candidates)
-                    if not selected and not matching_sections and not matching_categories:
-                        resolution_status = "not_found"
-                        guidance = (
-                            f"No matching category or dish found for '{query}' on the Prasadam menu. "
-                            "Do NOT open clarification; politely inform the customer it is not on our menu and suggest available categories."
+                if sub_filter:
+                    if pool_cond.has_ingredient_filter:
+                        if pool_cond.excluded_ingredients or pool_cond.unknown_excluded_terms:
+                            sel_excl, tot_excl, r_excl = _resolve_exclusion_outcome(f_pool, cond=pool_cond)
+                            return sel_excl, tot_excl, r_excl, bool(sel_excl), s_toks
+                        ing_res = evaluate_pool_with_ingredient_conditions(
+                            f_pool,
+                            pool_cond,
+                            section_meta=self.section_meta,
+                            menu_order_map=self.menu_order_map,
+                            include_unavailable=args.include_unavailable,
+                            sort_by=args.sort_by or "relevance",
+                            apply_extra_tokens=True,
+                        )
+                        sub_cands = list(ing_res["confirmed_matches"])
+                        cond_state["conditions"] = pool_cond
+                        cond_state["match_meta_by_id"] = dict(ing_res["match_meta_by_id"])
+                        cond_state["eval"] = ing_res
+                    elif s_toks:
+                        sub_cands = _filter_browse_subset_items(
+                            s_toks,
+                            f_pool,
+                            self.section_meta,
+                            self.category_meta,
+                            self.menu_order_map,
+                            include_unavailable=args.include_unavailable,
                         )
                     else:
-                        resolution_status = "category_browse"
-                        guidance = (
-                            "Category/menu discovery results (customer is browsing, NOT ordering an individual SKU yet). "
-                            "Do NOT navigate to 'clarification'. If a matching section_id or category_id applies, call "
-                            "navigate_kiosk(target_screen='menu_items', section_id=...) or navigate_kiosk(target_screen='subcategories', category_id=...) "
-                            "to show the existing menu page, then describe the options and ask what they would like."
+                        sub_cands = [
+                            it for it in f_pool
+                            if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
+                        ]
+                    if excluded_toks:
+                        sel_excl, tot_excl, r_excl = _resolve_exclusion_outcome(sub_cands, cond=pool_cond)
+                        return sel_excl, tot_excl, r_excl, bool(sel_excl), s_toks
+                    if args.sort_by == "price_asc":
+                        sub_cands.sort(key=lambda it: (float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
+                    elif args.sort_by == "price_desc":
+                        sub_cands.sort(key=lambda it: (-float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
+                    start_off = max(0, int(getattr(args, "offset", 0) or 0))
+                    sel_out = sub_cands[start_off : start_off + args.limit]
+                    tot_out = len(sub_cands)
+                    if not sel_out:
+                        r_stat = "not_found"
+                        self.evidence_flags["absence_proven"] = False
+                        self.evidence_flags["has_unknown_attributes"] = True
+                        self.attribute_evidence.append({
+                            "constraint_type": "subset_query_no_match",
+                            "query": query,
+                            "total_evaluated": len(f_pool),
+                            "confirmed_match_count": 0,
+                            "absence_proven": False,
+                            "knowledge_basis": "public_culinary_reference",
+                        })
+                        g_txt = (
+                            f"No catalogue entries explicitly matched '{query}'. "
+                            "Keep the current screen intact, do NOT navigate to clarification, and state honestly what the menu does or does not list without claiming unverified kitchen absence."
                         )
-                    resolution_info = {
-                        "resolution_status": resolution_status,
+                    else:
+                        r_stat = "browse_subset_ready"
+                        g_txt = None
+                    r_info = {
+                        "resolution_status": r_stat,
                         "ambiguous": False,
                         "exact_item_id": None,
                         "effective_quantity": None,
                         "intended_quantity": args.intended_quantity,
                         "clarification_question": None,
-                        "next_action_guidance": guidance,
+                        "next_action_guidance": g_txt,
                     }
-                else:
-                    if resolution_status in ("ambiguous", "pack_ambiguity", "unavailable_only"):
-                        selected = candidates[: max(args.limit, min(len(candidates), 35))]
-                        total_matches_count = len(candidates)
-                    elif args.sort_by == "price_asc":
-                        scored_pairs = list(match_res["all_scores"])
-                        if not args.include_unavailable:
-                            scored_pairs = [
-                                p for p in scored_pairs
-                                if (p[1].get("available") is not False and p[1].get("requires_review") is not True) or p[0] >= 0.85
-                            ]
-                        scored_pairs.sort(key=lambda pair: (float(pair[1]["price"]), -pair[0], self.menu_order_map.get(pair[1]["id"], 9999)))
-                        selected = [it for _, it in scored_pairs[: args.limit]]
-                        total_matches_count = len(scored_pairs)
-                    elif args.sort_by == "price_desc":
-                        scored_pairs = list(match_res["all_scores"])
-                        if not args.include_unavailable:
-                            scored_pairs = [
-                                p for p in scored_pairs
-                                if (p[1].get("available") is not False and p[1].get("requires_review") is not True) or p[0] >= 0.85
-                            ]
-                        scored_pairs.sort(key=lambda pair: (-float(pair[1]["price"]), -pair[0], self.menu_order_map.get(pair[1]["id"], 9999)))
-                        selected = [it for _, it in scored_pairs[: args.limit]]
-                        total_matches_count = len(scored_pairs)
-                    else:
+                    return sel_out, tot_out, r_info, sub_filter, s_toks
+
+                has_attr_filters = has_explicit_filters
+                t_m0 = time.perf_counter()
+                with perf_span(
+                    "product_matching",
+                    "_match_products_for_order",
+                    meta={"mode": args.mode, "pool_size": len(f_pool), "query_chars": len(query)},
+                ) as m_meta:
+                    m_res = _match_products_for_order(
+                        query,
+                        f_pool,
+                        self.section_meta,
+                        self.menu_order_map,
+                        intended_quantity=args.intended_quantity,
+                        include_unavailable=True,
+                        include_attr_matches=has_attr_filters,
+                    )
+                    if m_meta is not None:
+                        m_meta.update({
+                            "status": m_res.get("resolution_status"),
+                            "candidates": len(m_res.get("candidates") or []),
+                        })
+                match_ms = (time.perf_counter() - t_m0) * 1000.0
+                if perf_rec:
+                    perf_rec.record_product_match({
+                        "mode": args.mode,
+                        "pool_size": len(f_pool),
+                        "query_chars": len(query),
+                        "status": m_res.get("resolution_status"),
+                        "candidates": len(m_res.get("candidates") or []),
+                        "duration_ms": round(match_ms, 3),
+                    })
+                r_stat = m_res["resolution_status"]
+                cands = list(m_res["candidates"])
+
+                if args.mode == "browse":
+                    single_matched_sec_id = (
+                        matching_sections[0]["section_id"]
+                        if (
+                            len(matching_sections) == 1
+                            and matching_sections[0].get("section_id") in self.section_meta
+                            and (
+                                not cur_cat_id
+                                or cur_cat_id == matching_sections[0].get("parent_category")
+                            )
+                        )
+                        else None
+                    )
+                    if (
+                        not cur_sec_id
+                        and not sub_filter
+                        and single_matched_sec_id
+                    ):
+                        sec_pool = [
+                            self.all_items[it["id"]]
+                            for it in self.section_items_db.get(single_matched_sec_id, [])
+                            if it.get("id") in self.all_items
+                            and _passes_filters(
+                                self.all_items[it["id"]],
+                                allow_unavail=args.include_unavailable,
+                            )
+                        ]
                         avail_only = [
-                            it for it in candidates
+                            it for it in sec_pool
+                            if it.get("available") is not False and it.get("requires_review") is not True
+                        ]
+                        sel_out = (avail_only or sec_pool)[: args.limit]
+                        tot_out = len(avail_only or sec_pool)
+                    elif not sub_filter and not s_toks and (cur_sec_id or cur_cat_id):
+                        avail_only = [
+                            it for it in f_pool
                             if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
                         ]
-                        selected = (avail_only or candidates)[: args.limit]
-                        total_matches_count = len(avail_only or candidates)
-
-                    guidance = ""
-                    if resolution_status == "unambiguous":
-                        guidance = (
-                            f"Exact unambiguous match found: {match_res['exact_item_id']} "
-                            f"(recommended order quantity={match_res['effective_quantity']} for customer qty={args.intended_quantity}). "
-                            "You may add this directly via modify_cart when customer asked to order it."
+                        sel_out = (avail_only or f_pool)[: args.limit]
+                        tot_out = len(avail_only or f_pool)
+                    else:
+                        avail_only = [
+                            it for it in cands
+                            if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
+                        ]
+                        sel_out = (avail_only or cands)[: args.limit]
+                        tot_out = len(avail_only or cands)
+                    if not sel_out and not matching_sections and not matching_categories:
+                        r_stat = "not_found"
+                        g_txt = (
+                            f"No matching category or dish found for '{query}' on the Prasadam menu. "
+                            "Do NOT open clarification; politely inform the customer it is not on our menu and suggest available categories."
                         )
-                    elif resolution_status in ("ambiguous", "pack_ambiguity"):
-                        guidance = (
-                            f"AMBIGUOUS ORDER REQUEST ({len(selected)} plausible matches). "
-                            "Do NOT select a default/cheapest item or call modify_cart for this dish yet. "
-                            "Only if the customer was ordering a specific dish (not browsing a category), call "
-                            "navigate_kiosk(target_screen='clarification', clarification_query=..., intended_quantity=..., pending_requests=[...]) "
-                            "to show all matching options on the clarification page and ask the customer to choose."
-                        )
-                    elif resolution_status == "unavailable_only":
-                        guidance = (
-                            "All matching catalogue items are currently unavailable or pending review. "
-                            "Do NOT add to cart; honestly inform the customer."
-                        )
-                    elif resolution_status == "not_found":
-                        guidance = "No matching item found in the Prasadam catalogue; inform the customer honestly."
-
-                    resolution_info = {
-                        "resolution_status": resolution_status,
-                        "ambiguous": resolution_status in ("ambiguous", "pack_ambiguity"),
-                        "exact_item_id": match_res["exact_item_id"],
-                        "effective_quantity": match_res["effective_quantity"],
+                    else:
+                        r_stat = "category_browse"
+                        rec_section_id = cur_sec_id or single_matched_sec_id
+                        if not rec_section_id and cur_cat_id in self.category_meta:
+                            c_secs = self.category_meta[cur_cat_id].get("sections") or []
+                            if len(c_secs) == 1:
+                                rec_section_id = c_secs[0]
+                        if rec_section_id:
+                            g_txt = (
+                                "Category/menu discovery results (customer is browsing, NOT ordering an individual SKU yet). "
+                                f"Do NOT navigate to 'clarification' or 'subcategories'. Call navigate_kiosk(target_screen='menu_items', section_id='{rec_section_id}') "
+                                "to open the item-list page directly, then describe the options and ask what they would like."
+                            )
+                        else:
+                            g_txt = (
+                                "Category/menu discovery results (customer is browsing a multi-section group, NOT ordering an individual SKU yet). "
+                                "Do NOT navigate to 'clarification'. If the customer asked broadly for a multi-section group, call "
+                                "navigate_kiosk(target_screen='subcategories', category_id=...) and mention its subsections; if a single leaf section applies, call "
+                                "navigate_kiosk(target_screen='menu_items', section_id=...)."
+                            )
+                    r_info = {
+                        "resolution_status": r_stat,
+                        "ambiguous": False,
+                        "exact_item_id": None,
+                        "effective_quantity": None,
                         "intended_quantity": args.intended_quantity,
-                        "clarification_question": match_res["clarification_question"],
-                        "next_action_guidance": guidance or None,
+                        "clarification_question": None,
+                        "next_action_guidance": g_txt,
                     }
+                    return sel_out, tot_out, r_info, sub_filter, s_toks
+
+                if excluded_toks and args.mode != "browse":
+                    excl_pool = [
+                        it for it in cands
+                        if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
+                    ]
+                    sel_excl, tot_excl, r_excl = _resolve_exclusion_outcome(excl_pool)
+                    return sel_excl, tot_excl, r_excl, bool(sel_excl), s_toks
+
+                if r_stat in ("ambiguous", "pack_ambiguity", "unavailable_only"):
+                    sel_out = cands[: max(args.limit, min(len(cands), 35))]
+                    tot_out = len(cands)
+                elif args.sort_by == "price_asc":
+                    scored_pairs = list(m_res["all_scores"])
+                    if not args.include_unavailable:
+                        scored_pairs = [
+                            p for p in scored_pairs
+                            if (p[1].get("available") is not False and p[1].get("requires_review") is not True) or p[0] >= 0.85
+                        ]
+                    scored_pairs.sort(key=lambda pair: (float(pair[1]["price"]), -pair[0], self.menu_order_map.get(pair[1]["id"], 9999)))
+                    sel_out = [it for _, it in scored_pairs[: args.limit]]
+                    tot_out = len(scored_pairs)
+                elif args.sort_by == "price_desc":
+                    scored_pairs = list(m_res["all_scores"])
+                    if not args.include_unavailable:
+                        scored_pairs = [
+                            p for p in scored_pairs
+                            if (p[1].get("available") is not False and p[1].get("requires_review") is not True) or p[0] >= 0.85
+                        ]
+                    scored_pairs.sort(key=lambda pair: (-float(pair[1]["price"]), -pair[0], self.menu_order_map.get(pair[1]["id"], 9999)))
+                    sel_out = [it for _, it in scored_pairs[: args.limit]]
+                    tot_out = len(scored_pairs)
+                else:
+                    avail_only = [
+                        it for it in cands
+                        if args.include_unavailable or (it.get("available") is not False and it.get("requires_review") is not True)
+                    ]
+                    sel_out = (avail_only or cands)[: args.limit]
+                    tot_out = len(avail_only or cands)
+
+                g_txt = ""
+                if r_stat == "unambiguous":
+                    g_txt = (
+                        f"Exact unambiguous match found: {m_res['exact_item_id']} "
+                        f"(recommended order quantity={m_res['effective_quantity']} for customer qty={args.intended_quantity}). "
+                        "You may add this directly via modify_cart when customer asked to order it."
+                    )
+                elif r_stat in ("ambiguous", "pack_ambiguity"):
+                    g_txt = (
+                        f"AMBIGUOUS ORDER REQUEST ({len(sel_out)} plausible matches). "
+                        "Do NOT select a default/cheapest item or call modify_cart for this dish yet. "
+                        "Only if the customer was ordering a specific dish (not browsing a category), call "
+                        "navigate_kiosk(target_screen='clarification', clarification_query=..., intended_quantity=..., pending_requests=[...]) "
+                        "to show all matching options on the clarification page and ask the customer to choose."
+                    )
+                elif r_stat == "unavailable_only":
+                    g_txt = (
+                        "All matching catalogue items are currently unavailable or pending review. "
+                        "Do NOT add to cart; honestly inform the customer."
+                    )
+                elif r_stat == "not_found":
+                    g_txt = "No matching item found in the Prasadam catalogue; inform the customer honestly."
+
+                r_info = {
+                    "resolution_status": r_stat,
+                    "ambiguous": r_stat in ("ambiguous", "pack_ambiguity"),
+                    "exact_item_id": m_res["exact_item_id"],
+                    "effective_quantity": m_res["effective_quantity"],
+                    "intended_quantity": args.intended_quantity,
+                    "clarification_question": m_res["clarification_question"],
+                    "next_action_guidance": g_txt or None,
+                }
+                return sel_out, tot_out, r_info, sub_filter, s_toks
+
+            selected, total_matches_count, resolution_info, is_subset_filter, subset_toks = _evaluate_query_pool(
+                full_pool, effective_section_id, effective_category_id
+            )
+            cross_domain_match = bool(
+                any(
+                    ms.get("section_id") != effective_section_id
+                    and (not effective_category_id or ms.get("parent_category") != effective_category_id)
+                    for ms in matching_sections
+                )
+                or any(mc.get("category_id") != effective_category_id for mc in matching_categories)
+            )
+            if (auto_locked_active_section or (cross_domain_match and not has_explicit_filters)) and not selected:
+                # Active screen section/category context yielded no matches for a cross-domain query; widen to full catalogue cleanly.
+                effective_section_id = None
+                effective_category_id = None
+                widened_scope = True
+                selected, total_matches_count, resolution_info, is_subset_filter, subset_toks = _evaluate_query_pool(
+                    list(self.all_items.values()), None, None
+                )
         else:
-            pool = [it for it in full_pool if _passes_filters(it, allow_unavail=args.include_unavailable)]
-            if args.sort_by == "price_asc":
-                pool.sort(key=lambda it: (float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
-            elif args.sort_by == "price_desc":
-                pool.sort(key=lambda it: (-float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
-            selected = pool[: args.limit]
-            total_matches_count = len(pool)
-            if args.mode == "browse" and has_explicit_filters:
-                is_subset_filter = True
+            subset_toks = []
+            if has_any_excl:
+                pre_excl_pool = [
+                    it for it in full_pool
+                    if _passes_non_exclusion_filters(it, allow_unavail=args.include_unavailable)
+                ]
+                selected, total_matches_count, resolution_info = _resolve_exclusion_outcome(pre_excl_pool, cond=base_ing_conditions)
+                is_subset_filter = bool(selected)
+            elif base_ing_conditions.has_ingredient_filter:
+                pre_ing_pool = [
+                    it for it in full_pool
+                    if _passes_non_exclusion_filters(it, allow_unavail=args.include_unavailable)
+                ]
+                ing_res = evaluate_pool_with_ingredient_conditions(
+                    pre_ing_pool,
+                    base_ing_conditions,
+                    section_meta=self.section_meta,
+                    menu_order_map=self.menu_order_map,
+                    include_unavailable=args.include_unavailable,
+                    sort_by=args.sort_by or "relevance",
+                    apply_extra_tokens=False,
+                )
+                matched = list(ing_res["confirmed_matches"])
+                cond_state["conditions"] = base_ing_conditions
+                cond_state["match_meta_by_id"] = dict(ing_res["match_meta_by_id"])
+                cond_state["eval"] = ing_res
+                start_off = max(0, int(getattr(args, "offset", 0) or 0))
+                selected = matched[start_off : start_off + args.limit]
+                total_matches_count = len(matched)
+                is_subset_filter = bool(selected)
+                if not selected:
+                    self.evidence_flags["absence_proven"] = False
+                    self.evidence_flags["has_unknown_attributes"] = True
+                    resolution_info = {
+                        "resolution_status": "not_found",
+                        "ambiguous": False,
+                        "exact_item_id": None,
+                        "effective_quantity": None,
+                        "intended_quantity": args.intended_quantity,
+                        "clarification_question": None,
+                        "next_action_guidance": "No items matched those ingredient criteria. Keep the current screen intact and inform the customer honestly.",
+                    }
+                else:
+                    resolution_info = {
+                        "resolution_status": "browse_subset_ready",
+                        "ambiguous": False,
+                        "exact_item_id": None,
+                        "effective_quantity": None,
+                        "intended_quantity": args.intended_quantity,
+                        "clarification_question": None,
+                        "next_action_guidance": None,
+                    }
+            else:
+                pool = [it for it in full_pool if _passes_filters(it, allow_unavail=args.include_unavailable)]
+                if args.sort_by == "price_asc":
+                    pool.sort(key=lambda it: (float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
+                elif args.sort_by == "price_desc":
+                    pool.sort(key=lambda it: (-float(it["price"]), self.menu_order_map.get(it["id"], 9999)))
+                start_off = max(0, int(getattr(args, "offset", 0) or 0))
+                selected = pool[start_off : start_off + args.limit]
+                total_matches_count = len(pool)
+                if args.mode == "browse" and not has_explicit_filters and not effective_section_id and not args.category_id:
+                    # Unfiltered, unscoped browse (e.g. "Show me the menu" / "What options do you have?") -> full menu entry
+                    selected = []
+                    total_matches_count = len(self.category_meta)
+                    matching_categories = [
+                        {
+                            "category_id": cid,
+                            "title": c_meta.get("title_english"),
+                            "sections": c_meta.get("sections", []),
+                        }
+                        for cid, c_meta in self.category_meta.items()
+                    ]
+                    resolution_info = {
+                        "resolution_status": "full_menu_browse",
+                        "ambiguous": False,
+                        "exact_item_id": None,
+                        "effective_quantity": None,
+                        "intended_quantity": args.intended_quantity,
+                        "clarification_question": None,
+                        "next_action_guidance": (
+                            "Full menu exploration requested. Call navigate_kiosk(target_screen='categories') "
+                            "to display all main menu categories, then summarize them concisely."
+                        ),
+                    }
+            if not has_any_excl and not base_ing_conditions.has_ingredient_filter and args.mode == "browse" and (has_explicit_filters or effective_section_id or args.category_id):
+                is_subset_filter = has_explicit_filters
                 if not selected:
                     resolution_info = {
                         "resolution_status": "not_found",
@@ -2264,15 +1865,124 @@ class TurnExecutionContext:
                         ),
                     }
                 else:
+                    resolution_status = "browse_subset_ready" if has_explicit_filters else "category_browse"
+                    if resolution_status == "browse_subset_ready":
+                        guidance = None
+                    else:
+                        rec_section_id = effective_section_id
+                        if not rec_section_id and args.category_id in self.category_meta:
+                            c_secs = self.category_meta[args.category_id].get("sections") or []
+                            if len(c_secs) == 1:
+                                rec_section_id = c_secs[0]
+                            elif c_secs:
+                                matching_sections = [
+                                    {
+                                        "section_id": sid,
+                                        "name": self.section_meta[sid]["canonical_name"],
+                                        "parent_category": args.category_id,
+                                    }
+                                    for sid in c_secs
+                                    if sid in self.section_meta
+                                ]
+                        if rec_section_id:
+                            guidance = (
+                                "Category/menu discovery results (customer is browsing, NOT ordering an individual SKU yet). "
+                                f"Call navigate_kiosk with target_screen='menu_items' and section_id='{rec_section_id}' "
+                                "to open the item-list page directly, then describe the options and ask what they would like."
+                            )
+                        elif args.category_id:
+                            guidance = (
+                                "Category/menu discovery results (customer is browsing a multi-section group, NOT ordering an individual SKU yet). "
+                                f"Call navigate_kiosk with target_screen='subcategories' and category_id='{args.category_id}' "
+                                "to display its section tiles and summarize its subsections."
+                            )
+                        else:
+                            guidance = None
                     resolution_info = {
-                        "resolution_status": "browse_subset_ready",
+                        "resolution_status": resolution_status,
                         "ambiguous": False,
                         "exact_item_id": None,
                         "effective_quantity": None,
                         "intended_quantity": args.intended_quantity,
                         "clarification_question": None,
-                        "next_action_guidance": None,
+                        "next_action_guidance": guidance,
                     }
+
+        from ingredient_knowledge import (
+            evaluate_item_ingredient_match,
+            resolve_active_ingredient_ids,
+        )
+
+        active_cond = cond_state.get("conditions")
+        ing_matches_by_id: Dict[str, Dict[str, Any]] = dict(cond_state.get("match_meta_by_id") or {})
+        cond_eval_rec = cond_state.get("eval")
+        active_ing_ids: List[str] = list(active_cond.required_ingredients) if active_cond else []
+
+        if not ing_matches_by_id and is_subset_filter and subset_toks and selected:
+            prim_sel_cnt = 0
+            for it in selected:
+                nm_toks = _norm_tokens(it.get("name") or "")
+                if all(any(_word_similarity(t, nt) >= 0.85 for nt in nm_toks) for t in subset_toks):
+                    prim_sel_cnt += 1
+            active_ing_ids = resolve_active_ingredient_ids(subset_toks, primary_match_count=prim_sel_cnt)
+            if active_ing_ids:
+                for it in selected:
+                    m_info = evaluate_item_ingredient_match(it, active_ing_ids)
+                    if m_info:
+                        ing_matches_by_id[it["id"]] = m_info
+
+        definite_cnt = 0
+        opt_var_cnt = 0
+        absent_cnt = 0
+        if cond_eval_rec:
+            definite_cnt = int(cond_eval_rec.get("definite_count") or 0)
+            opt_var_cnt = int(cond_eval_rec.get("optional_or_variable_count") or 0)
+            absent_cnt = int(cond_eval_rec.get("explicitly_absent_count") or 0)
+        elif ing_matches_by_id and selected:
+            for it in selected:
+                m_info = ing_matches_by_id.get(it["id"])
+                if not m_info:
+                    continue
+                if m_info.get("confidence") == "optional_or_variable":
+                    opt_var_cnt += 1
+                elif m_info.get("confidence") == "explicitly_absent":
+                    absent_cnt += 1
+                else:
+                    definite_cnt += 1
+
+        start_off = max(0, int(getattr(args, "offset", 0) or 0))
+        returned_cnt = len(selected)
+        has_more = (start_off + returned_cnt) < total_matches_count
+        next_offset = (start_off + returned_cnt) if has_more else None
+        pagination_meta: Dict[str, Any] = {
+            "total_matches": total_matches_count,
+            "matched_count": total_matches_count,
+            "returned_count": returned_cnt,
+            "offset": start_off,
+            "limit": args.limit,
+            "has_more": has_more,
+            "next_offset": next_offset,
+        }
+        has_ing_filter_meta = bool(
+            ing_matches_by_id
+            or (active_cond and active_cond.has_ingredient_filter)
+        )
+        if has_ing_filter_meta:
+            excl_list = list(active_cond.excluded_ingredients) if active_cond else []
+            ev_sum = cond_state.get("evidence_summary") or {}
+            pagination_meta.update({
+                "matched_ingredients": active_ing_ids,
+                "excluded_ingredients": excl_list,
+                "ingredient_certainty": active_cond.certainty_mode if active_cond else "include_optional",
+                "ingredient_conditions": active_cond.to_dict() if active_cond else None,
+                "definite_match_count": definite_cnt,
+                "optional_or_variable_count": opt_var_cnt,
+                "explicitly_absent_count": absent_cnt,
+                "unknown_count": int(ev_sum.get("unknown_count") or 0),
+                "knowledge_basis": KNOWLEDGE_BASIS,
+                "kitchen_verified": False,
+                "absence_guarantee": False,
+            })
 
         culinary_fields_list: List[str] = []
         if args.spice_level:
@@ -2281,7 +1991,12 @@ class TurnExecutionContext:
             culinary_fields_list.append("serving_temperature")
         culinary_fields = tuple(culinary_fields_list) if culinary_fields_list else None
         views = [
-            _compact_item_view(it, self.section_meta, culinary_fields=culinary_fields)
+            _compact_item_view(
+                it,
+                self.section_meta,
+                culinary_fields=culinary_fields,
+                ingredient_match=ing_matches_by_id.get(it["id"]),
+            )
             for it in selected
         ]
 
@@ -2358,12 +2073,24 @@ class TurnExecutionContext:
             label_parts = []
             if query:
                 label_parts.append(query)
+            else:
+                if args.include_ingredients:
+                    label_parts.append(f"with {', '.join(args.include_ingredients)}")
+                if args.require_definite:
+                    label_parts.append("definite recipes only")
+                if args.optional_only:
+                    label_parts.append("optional ingredient recipes")
             if args.spice_level:
                 label_parts.append(f"{args.spice_level} items")
             if args.serving_temperature:
                 label_parts.append(f"{args.serving_temperature} items")
             if args.dietary_filter:
                 label_parts.append(f"{args.dietary_filter} items")
+            excl_labels = list((active_cond.excluded_ingredients if active_cond else ()) or ())
+            if not excl_labels and excluded_toks:
+                excl_labels = list(excluded_toks)
+            if excl_labels and not (query and "without" in query.lower()):
+                label_parts.append(f"without {', '.join(excl_labels)}")
             if args.max_price is not None:
                 label_parts.append(f"under ₹{int(args.max_price)}")
             if not label_parts:
@@ -2373,26 +2100,36 @@ class TurnExecutionContext:
                 matched_items=selected,
                 label=filter_label,
                 query_text=query or filter_label,
+                ingredient_matches=ing_matches_by_id,
+                pagination_meta=pagination_meta,
             )
             self._apply_browse_selection_to_turn(browse_selection_payload)
             resolution_info["resolution_status"] = "browse_selection"
             resolution_info["ambiguous"] = False
+            var_guidance = (
+                " Distinguish definite ingredient matches from optional/variable recipes "
+                "(marked optional_or_variable), never claim kitchen-verified ingredient presence or allergen safety, "
+                "and suggest counter confirmation for strict dietary needs."
+                if opt_var_cnt > 0
+                else ""
+            )
             resolution_info["next_action_guidance"] = (
                 "Filtered product selection is now displayed on the 'clarification' screen showing ONLY these matching products "
                 "(read-only display; no order placed and no cart item added). Do NOT call navigate_kiosk(clarification) or "
                 "navigate_kiosk(menu_items) and do NOT add items to the cart unless the customer explicitly orders one; "
                 "concisely mention the displayed options and ask which item they would like to view or order."
+                + var_guidance
             )
 
         if not clar_refreshed_payload and not browse_selection_payload:
-            if args.section_id and resolution_info.get("resolution_status") != "not_found":
+            if args.section_id and resolution_info.get("resolution_status") not in ("not_found", "unverified_attribute", "confirmed_absent"):
                 self.response_data_extras["section_id"] = args.section_id
-            if args.category_id and resolution_info.get("resolution_status") != "not_found":
+            if args.category_id and resolution_info.get("resolution_status") not in ("not_found", "unverified_attribute", "confirmed_absent"):
                 self.response_data_extras["category_id"] = args.category_id
 
         result_payload: Dict[str, Any] = {
             "success": True,
-            "total_matches": total_matches_count,
+            **pagination_meta,
             "items": views,
             "_trace_summary": (
                 f"clarify_refresh={query or 'filter'} -> {len(views)} opts"
@@ -2420,10 +2157,14 @@ class TurnExecutionContext:
             )
         if query:
             result_payload["query"] = query
-        if args.section_id:
-            result_payload["section_id"] = args.section_id
-        if args.category_id:
-            result_payload["category_id"] = args.category_id
+        if widened_scope:
+            result_payload["section_id"] = None
+            result_payload["category_id"] = None
+        else:
+            if args.section_id:
+                result_payload["section_id"] = args.section_id
+            if args.category_id:
+                result_payload["category_id"] = args.category_id
         for k, v in resolution_info.items():
             if v is not None:
                 result_payload[k] = v
@@ -2433,42 +2174,71 @@ class TurnExecutionContext:
             result_payload["matching_categories"] = matching_categories[:4]
         return result_payload
 
+    def _build_item_details_payload(
+        self,
+        item: Dict[str, Any],
+        *,
+        ingredient_query: Optional[str],
+        trace_summary: str,
+    ) -> Dict[str, Any]:
+        ing_check = check_item_ingredient(item, ingredient_query) if ingredient_query else None
+        view = _compact_item_view(
+            item,
+            self.section_meta,
+            include_full_knowledge=True,
+            include_description=True,
+            include_section_name=True,
+            ingredient_match=ing_check,
+        )
+        view["description_available"] = bool(item.get("description"))
+        view["knowledge_basis"] = (item.get("product_knowledge") or {}).get("knowledge_basis", "public_culinary_reference")
+        item_ev = build_item_attribute_evidence(item)
+        view["attribute_evidence"] = item_ev
+        if ing_check:
+            ing_payload = {"item_id": item["id"], "item_name": item["name"], **ing_check}
+            view["ingredient_check"] = ing_check
+            self.attribute_evidence.append({"constraint_type": "item_ingredient_check", **ing_payload})
+            self.response_data_extras["ingredient_check"] = ing_payload
+        else:
+            self.attribute_evidence.append({"constraint_type": "item_details", "item_id": item["id"], **item_ev})
+        self.evidence_flags["has_unknown_attributes"] = True
+        self.evidence_flags.setdefault("absence_proven", False)
+        if not view["available"]:
+            view["unavailable_reason"] = (
+                "Requires menu verification before ordering"
+                if item.get("requires_review")
+                else "Currently marked unavailable in catalogue"
+            )
+        self.memory.record_item_discussion(item["id"])
+        self.focused_item_id = item["id"]
+        return {
+            "success": True,
+            "item": view,
+            "fact_guard": (
+                "Describe the dish clearly from description, structured_ingredients, and ingredient_check "
+                "(public culinary reference). Distinguish Contains vs Optional/varies vs Explicitly absent vs "
+                "Not listed/unknown; never claim allergen-free or kitchen verification."
+            ),
+            "_trace_summary": trace_summary,
+        }
+
     def _handle_get_item_details(self, args: GetItemDetailsArgs) -> Dict[str, Any]:
-        if args.item_id:
-            item = self.all_items.get(args.item_id)
+        target_item_id = args.item_id
+        if not target_item_id and not args.item_name:
+            target_item_id = self.focused_item_id or self.memory.selected_item_id or self.memory.last_added_item_id
+        if target_item_id:
+            item = self.all_items.get(target_item_id)
             if not item:
                 return {
                     "success": False,
-                    "error": f"Menu item '{args.item_id}' does not exist in catalogue.",
-                    "_trace_summary": f"item_id={args.item_id} not_found",
+                    "error": f"Menu item '{target_item_id}' does not exist in catalogue.",
+                    "_trace_summary": f"item_id={target_item_id} not_found",
                 }
-            view = _compact_item_view(
+            return self._build_item_details_payload(
                 item,
-                self.section_meta,
-                include_full_knowledge=True,
-                include_description=True,
-                include_section_name=True,
+                ingredient_query=args.ingredient_query,
+                trace_summary=f"item={item['id']} avail={item.get('available') is not False and item.get('requires_review') is not True}",
             )
-            view["description_available"] = bool(item.get("description"))
-            view["knowledge_basis"] = (item.get("product_knowledge") or {}).get("knowledge_basis", "public_culinary_reference")
-            if not view["available"]:
-                view["unavailable_reason"] = (
-                    "Requires menu verification before ordering"
-                    if item.get("requires_review")
-                    else "Currently marked unavailable in catalogue"
-                )
-            self.memory.record_item_discussion(item["id"])
-            self.focused_item_id = item["id"]
-            return {
-                "success": True,
-                "item": view,
-                "fact_guard": (
-                    "Describe the dish clearly from description and product_knowledge (general culinary reference). "
-                    "Never invent exact restaurant quantities or guarantee allergen-free, cross-contamination-free, vegan, "
-                    "dairy-free, or gluten-free status; advise checking with counter staff for strict allergies."
-                ),
-                "_trace_summary": f"item={item['id']} avail={view['available']}",
-            }
 
         if not args.item_name:
             return {"success": False, "error": "Provide item_id or item_name."}
@@ -2492,43 +2262,21 @@ class TurnExecutionContext:
             match_res["resolution_status"] == "attribute_matches" and len(candidates) > 1
         ):
             cands = [_compact_item_view(c, self.section_meta) for c in candidates[:12]]
-            self.memory.set_pending_clarification([c["id"] for c in cands], prompt=args.item_name)
+            self.memory.set_last_options_shown(cands)
             return {
                 "success": True,
                 "ambiguous": True,
                 "candidates": cands,
+                "note": "Multiple matching dishes exist. Ask which dish the customer wants to know about, or call navigate_kiosk(clarification) only if they intend to order.",
                 "_trace_summary": f"name={args.item_name} -> ambiguous ({len(cands)})",
             }
 
         top_item = self.all_items.get(match_res["exact_item_id"] or "") or candidates[0]
-
-        view = _compact_item_view(
+        return self._build_item_details_payload(
             top_item,
-            self.section_meta,
-            include_full_knowledge=True,
-            include_description=True,
-            include_section_name=True,
+            ingredient_query=args.ingredient_query,
+            trace_summary=f"name={args.item_name} -> {top_item['id']}",
         )
-        view["description_available"] = bool(top_item.get("description"))
-        view["knowledge_basis"] = (top_item.get("product_knowledge") or {}).get("knowledge_basis", "public_culinary_reference")
-        if not view["available"]:
-            view["unavailable_reason"] = (
-                "Requires menu verification before ordering"
-                if top_item.get("requires_review")
-                else "Currently marked unavailable in catalogue"
-            )
-        self.memory.record_item_discussion(top_item["id"])
-        self.focused_item_id = top_item["id"]
-        return {
-            "success": True,
-            "item": view,
-            "fact_guard": (
-                "Describe the dish clearly from description and product_knowledge (general culinary reference). "
-                "Never invent exact restaurant quantities or guarantee allergen-free, cross-contamination-free, vegan, "
-                "dairy-free, or gluten-free status; advise checking with counter staff for strict allergies."
-            ),
-            "_trace_summary": f"name={args.item_name} -> {top_item['id']}",
-        }
 
     def _handle_get_cart_and_compare(self, args: GetCartAndCompareArgs) -> Dict[str, Any]:
         cart_count, cart_total = calculate_cart_totals(self.cart)
@@ -2612,6 +2360,10 @@ class TurnExecutionContext:
                 if it.get("available") is not False and it.get("requires_review") is not True
             ]
             self.last_intent = self.last_intent or "dietary_query"
+            self.evidence_flags["pure_veg_confirmed"] = True
+            self.evidence_flags["jain_policy_confirmed"] = True
+            self.evidence_flags["has_unknown_attributes"] = True
+            self.evidence_flags.setdefault("absence_proven", False)
             return {
                 "success": True,
                 "topic": topic,
@@ -2862,7 +2614,17 @@ class TurnExecutionContext:
 
         if applied:
             self.cart_mutated_in_turn = True
-            self.memory.clear_pending_clarification()
+            active_clar = self.memory.get_clarification_state()
+            if active_clar:
+                # Preserve active clarification and queued pending_requests across cart corrections
+                active_clar["resolved_selections"] = _sync_resolved_selections_with_cart(
+                    active_clar.get("resolved_selections"),
+                    self.cart,
+                    self.all_items,
+                )
+                self.memory.pending_clarification["resolved_selections"] = active_clar["resolved_selections"]
+                if "clarification" in self.response_data_extras and isinstance(self.response_data_extras["clarification"], dict):
+                    self.response_data_extras["clarification"]["resolved_selections"] = list(active_clar["resolved_selections"])
             if added_ids:
                 self.response_data_extras["items_added"] = added_ids
                 self.response_data_extras["item_id"] = added_ids[-1]
@@ -2889,6 +2651,151 @@ class TurnExecutionContext:
             "cart_count": int(snapshot["cart_count"]),
             "cart_total": float(snapshot["cart_total"]),
             "_trace_summary": f"applied={len(applied)} rejected={len(rejected)} total={snapshot['cart_total']:.0f}",
+        }
+
+    def _resolve_direct_section_for_category_nav(self, category_id: Optional[str]) -> Optional[str]:
+        """
+        Determines whether a macro-category navigation can go directly to a single leaf section:
+        1) Macro-groups with only 1 child section collapse automatically (e.g. indian_breads -> indian_breads_roti).
+        2) Same-turn browse_or_search_menu results that resolved exactly 1 matching leaf section inside
+           category_id promote directly to that section instead of stopping on an intermediate subcategories page.
+        """
+        if not category_id or category_id not in self.category_meta:
+            return None
+        cat_sections = [
+            sid
+            for sid in (self.category_meta[category_id].get("sections") or [])
+            if sid in self.section_meta
+        ]
+        if len(cat_sections) == 1:
+            return cat_sections[0]
+
+        cat_section_set = set(cat_sections)
+        for rnd in reversed(self.round_tool_outcomes):
+            for outcome in reversed(rnd):
+                if (
+                    outcome.get("name") == "browse_or_search_menu"
+                    and outcome.get("ok")
+                    and isinstance(outcome.get("result"), dict)
+                ):
+                    b_args = outcome.get("args") or {}
+                    b_res = outcome.get("result") or {}
+                    if b_res.get("resolution_status") == "not_found":
+                        continue
+                    arg_sec = b_args.get("section_id")
+                    if arg_sec and arg_sec in cat_section_set:
+                        return arg_sec
+                    matched_secs = list(
+                        dict.fromkeys(
+                            ms.get("section_id")
+                            for ms in (b_res.get("matching_sections") or [])
+                            if ms.get("section_id") in cat_section_set
+                        )
+                    )
+                    if len(matched_secs) == 1:
+                        return matched_secs[0]
+                    return None
+        return None
+
+    def _navigate_to_menu_items(self, section_id: str) -> Dict[str, Any]:
+        """Executes deterministic navigation to the item-list page for a validated canonical section."""
+        sec_meta = self.section_meta[section_id]
+        parent_cat = sec_meta.get("parent_category")
+        sec_items = [
+            _compact_item_view(self.all_items[it["id"]], self.section_meta)
+            for it in self.section_items_db.get(section_id, [])
+            if it.get("id") in self.all_items
+        ]
+        avail_items = [i for i in sec_items if i["available"]]
+
+        had_browse_opts = bool(self.last_browse_options)
+        self.target_screen = "menu_items"
+        self.target_section_id = section_id
+        self.target_category_id = parent_cat
+        self.memory.update_screen_context(screen="menu_items", category=parent_cat, section=section_id)
+        self.memory.set_last_options_shown(avail_items or sec_items)
+        self.last_browse_options = list(avail_items or sec_items)
+        self.memory.conversational_phase = "browsing"
+        self.ui_actions.append({
+            "type": "navigate",
+            "payload": {"screen": "menu_items", "section_id": section_id, "category_id": parent_cat},
+        })
+        sec_name = sec_meta.get("canonical_name")
+        cat_name = (self.category_meta.get(parent_cat or "") or {}).get("title_english")
+        self.response_data_extras["section_id"] = section_id
+        if sec_name:
+            self.response_data_extras["section_name"] = sec_name
+        self.response_data_extras["category_id"] = parent_cat
+        if cat_name:
+            self.response_data_extras["category_name"] = cat_name
+        self.response_data_extras["options"] = list(avail_items or sec_items)[:8]
+        self._set_nav_intent("show_section")
+        self.ui_mutated_in_turn = True
+        nav_result: Dict[str, Any] = {
+            "success": True,
+            "screen": "menu_items",
+            "category_id": parent_cat,
+            **({"category_name": cat_name} if cat_name else {}),
+            "section_id": section_id,
+            "section_name": sec_name,
+            "item_count": len(avail_items),
+            "summary": f"Showing {sec_name} ({len(avail_items)} available items).",
+            "_trace_summary": f"nav=menu_items:{section_id} ({len(avail_items)} avail)",
+        }
+        if not had_browse_opts:
+            nav_result["displayed_items"] = [
+                {
+                    "id": i["id"],
+                    "name": i["name"],
+                    "price": i["price"],
+                    **({"kannadaName": i["kannadaName"]} if i.get("kannadaName") else {}),
+                }
+                for i in avail_items[:25]
+            ]
+        return nav_result
+
+    def _navigate_to_subcategories(self, category_id: str) -> Dict[str, Any]:
+        """Executes deterministic navigation to a multi-section macro-category screen (or collapses single-section groups)."""
+        promoted_section_id = self._resolve_direct_section_for_category_nav(category_id)
+        if promoted_section_id:
+            return self._navigate_to_menu_items(promoted_section_id)
+        self.last_browse_options = None
+        self.target_screen = "subcategories"
+        self.target_category_id = category_id
+        self.target_section_id = None
+        self.memory.update_screen_context(screen="subcategories", category=category_id, section=None)
+        self.memory.active_section = None
+        self.memory.set_last_options_shown([])
+        self.ui_actions.append({
+            "type": "navigate",
+            "payload": {"screen": "subcategories", "category_id": category_id},
+        })
+        cat_name = (self.category_meta.get(category_id) or {}).get("title_english")
+        self.response_data_extras.pop("section_id", None)
+        self.response_data_extras.pop("section_name", None)
+        self.response_data_extras.pop("options", None)
+        self.response_data_extras["category_id"] = category_id
+        if cat_name:
+            self.response_data_extras["category_name"] = cat_name
+        self._set_nav_intent("show_category")
+        self.ui_mutated_in_turn = True
+        secs = [
+            {
+                "id": sid,
+                "name": self.section_meta[sid]["canonical_name"],
+                **({"kannada_name": self.section_meta[sid]["kannada_name"]} if self.section_meta[sid].get("kannada_name") else {}),
+            }
+            for sid in self.category_meta[category_id]["sections"]
+            if sid in self.section_meta
+        ]
+        return {
+            "success": True,
+            "screen": "subcategories",
+            "category_id": category_id,
+            **({"category_name": cat_name} if cat_name else {}),
+            "sections": secs,
+            "note": "Showing subcategory section tiles (no individual dish cards on this page yet); list ONLY these section names when asking the customer to choose.",
+            "_trace_summary": f"nav=subcategories:{category_id}",
         }
 
     def _set_nav_intent(self, nav_intent: str) -> None:
@@ -3069,91 +2976,35 @@ class TurnExecutionContext:
 
         if target == "subcategories":
             self.memory.clear_browse_selection()
-            if not args.category_id or args.category_id not in self.category_meta:
+            cat_id = args.category_id
+            if not cat_id and args.section_id:
+                cat_id = args.section_id
+            if cat_id and cat_id not in self.category_meta and cat_id in self.section_meta:
+                return self._navigate_to_menu_items(cat_id)
+            if not cat_id or cat_id not in self.category_meta:
                 return {
                     "success": False,
                     "error": f"Valid category_id required for 'subcategories'. Valid IDs: {list(self.category_meta.keys())}",
-                    "_trace_summary": f"nav=subcategories invalid_cat={args.category_id}",
+                    "_trace_summary": f"nav=subcategories invalid_cat={cat_id}",
                 }
-            self.target_screen = "subcategories"
-            self.target_category_id = args.category_id
-            self.target_section_id = None
-            self.memory.update_screen_context(screen="subcategories", category=args.category_id, section=None)
-            self.memory.active_section = None
-            self.ui_actions.append({
-                "type": "navigate",
-                "payload": {"screen": "subcategories", "category_id": args.category_id},
-            })
-            self.response_data_extras["category_id"] = args.category_id
-            self._set_nav_intent("show_category")
-            self.ui_mutated_in_turn = True
-            secs = [
-                {"id": sid, "name": self.section_meta[sid]["canonical_name"]}
-                for sid in self.category_meta[args.category_id]["sections"]
-                if sid in self.section_meta
-            ]
-            return {
-                "success": True,
-                "screen": "subcategories",
-                "category_id": args.category_id,
-                "sections": secs,
-                "_trace_summary": f"nav=subcategories:{args.category_id}",
-            }
+            return self._navigate_to_subcategories(cat_id)
 
         if target == "menu_items":
             self.memory.clear_browse_selection()
-            if not args.section_id or args.section_id not in self.section_meta:
-                return {
-                    "success": False,
-                    "error": f"Valid section_id required for 'menu_items'. Valid IDs: {list(self.section_meta.keys())}",
-                    "_trace_summary": f"nav=menu_items invalid_sec={args.section_id}",
-                }
-            sec_meta = self.section_meta[args.section_id]
-            parent_cat = sec_meta.get("parent_category")
-            sec_items = [
-                _compact_item_view(self.all_items[it["id"]], self.section_meta)
-                for it in self.section_items_db.get(args.section_id, [])
-                if it.get("id") in self.all_items
-            ]
-            avail_items = [i for i in sec_items if i["available"]]
-
-            self.target_screen = "menu_items"
-            self.target_section_id = args.section_id
-            self.target_category_id = parent_cat
-            self.memory.update_screen_context(screen="menu_items", category=parent_cat, section=args.section_id)
-            self.memory.set_last_options_shown(avail_items or sec_items)
-            self.memory.conversational_phase = "browsing"
-            self.ui_actions.append({
-                "type": "navigate",
-                "payload": {"screen": "menu_items", "section_id": args.section_id, "category_id": parent_cat},
-            })
-            self.response_data_extras["section_id"] = args.section_id
-            self.response_data_extras["category_id"] = parent_cat
-            self.response_data_extras["options"] = list(avail_items or sec_items)[:8]
-            self._set_nav_intent("show_section")
-            self.ui_mutated_in_turn = True
-            nav_result: Dict[str, Any] = {
-                "success": True,
-                "screen": "menu_items",
-                "category_id": parent_cat,
-                "section_id": args.section_id,
-                "section_name": sec_meta.get("canonical_name"),
-                "item_count": len(avail_items),
-                "summary": f"Showing {sec_meta.get('canonical_name')} ({len(avail_items)} available items).",
-                "_trace_summary": f"nav=menu_items:{args.section_id} ({len(avail_items)} avail)",
+            if args.section_id and args.section_id in self.section_meta:
+                return self._navigate_to_menu_items(args.section_id)
+            fallback_cat = (
+                args.section_id
+                if (args.section_id and args.section_id in self.category_meta)
+                else (args.category_id if (args.category_id and args.category_id in self.category_meta) else None)
+            )
+            if fallback_cat:
+                return self._navigate_to_subcategories(fallback_cat)
+            return {
+                "success": False,
+                "error": f"Valid section_id required for 'menu_items'. Valid IDs: {list(self.section_meta.keys())}",
+                "_trace_summary": f"nav=menu_items invalid_sec={args.section_id}",
             }
-            # Avoid echoing the entire section product list when browse already returned items in this turn
-            if not self.last_browse_options:
-                nav_result["displayed_items"] = [
-                    {
-                        "id": i["id"],
-                        "name": i["name"],
-                        "price": i["price"],
-                        **({"kannadaName": i["kannadaName"]} if i.get("kannadaName") else {}),
-                    }
-                    for i in avail_items[:25]
-                ]
-            return nav_result
 
         if target == "product":
             if not args.item_id or args.item_id not in self.all_items:
@@ -3186,6 +3037,12 @@ class TurnExecutionContext:
         # home / categories / cart
         self.memory.clear_browse_selection()
         self.target_screen = target
+        self.target_category_id = None
+        self.target_section_id = None
+        self.response_data_extras.pop("category_id", None)
+        self.response_data_extras.pop("category_name", None)
+        self.response_data_extras.pop("section_id", None)
+        self.response_data_extras.pop("section_name", None)
         self.memory.update_screen_context(screen=target)
         if target == "home":
             self.memory.active_category = None
@@ -3243,6 +3100,7 @@ class TurnExecutionContext:
                 }
 
             self.memory.pending_checkout = True
+            self.memory.checkout_order_confirmed = False
             self.memory.conversational_phase = "checkout_confirmation"
             self.target_screen = "cart"
             self.memory.update_screen_context(screen="cart")
@@ -3257,13 +3115,105 @@ class TurnExecutionContext:
                 "screen": "cart",
                 "cart_count": cnt,
                 "cart_total": tot,
-                "available_payment_methods": ["UPI (demo_upi)", "Card (demo_card)", "Pay at Counter (demo_cash)"],
-                "note": "Order is NOT yet placed. Ask customer to review their tray on screen and tap UPI, Card, or Cash to confirm.",
+                "available_payment_methods": ["Cash (demo_cash)", "Card (demo_card)", "UPI (demo_upi)"],
+                "note": (
+                    "Order is NOT yet placed. State item_count and cart_total, ask the customer to review the summary "
+                    "and confirm they are happy with it before choosing Cash, Card, or UPI."
+                ),
                 "_trace_summary": f"checkout=pending total={tot:.0f}",
+            }
+
+        if action == "confirm_checkout":
+            if cnt <= 0:
+                return {
+                    "success": False,
+                    "error": "Your cart is currently empty. Add at least one dish before confirming checkout.",
+                    "cart_count": 0,
+                    "cart_total": 0.0,
+                    "_trace_summary": "checkout_confirm=empty_rejected",
+                }
+            self.memory.pending_checkout = True
+            self.memory.checkout_order_confirmed = True
+            self.memory.conversational_phase = "payment_selection"
+            self.target_screen = "cart"
+            self.memory.update_screen_context(screen="cart")
+            self.ui_actions.append({"type": "navigate", "payload": {"screen": "cart"}})
+            self.requires_confirmation = True
+            self.last_intent = "checkout_confirmed"
+            self.ui_mutated_in_turn = True
+            return {
+                "success": True,
+                "action": "confirm_checkout",
+                "checkout_order_confirmed": True,
+                "screen": "cart",
+                "cart_count": cnt,
+                "cart_total": tot,
+                "available_payment_methods": ["Cash (demo_cash)", "Card (demo_card)", "UPI (demo_upi)"],
+                "note": "Order summary confirmed. Ask the customer which payment method they prefer: Cash, Card, or UPI.",
+                "_trace_summary": f"checkout=confirmed total={tot:.0f}",
+            }
+
+        if action == "select_payment_method":
+            if cnt <= 0:
+                return {
+                    "success": False,
+                    "error": "Your cart is currently empty. Add at least one dish before selecting a payment method.",
+                    "cart_count": 0,
+                    "cart_total": 0.0,
+                    "_trace_summary": "payment_select=empty_rejected",
+                }
+            raw_pm = str(args.payment_method or "").strip().lower()
+            pm_map = {
+                "cash": ("demo_cash", "Cash (Pay at Counter)"),
+                "demo_cash": ("demo_cash", "Cash (Pay at Counter)"),
+                "pay_at_counter": ("demo_cash", "Cash (Pay at Counter)"),
+                "counter": ("demo_cash", "Cash (Pay at Counter)"),
+                "card": ("demo_card", "Card"),
+                "demo_card": ("demo_card", "Card"),
+                "credit_card": ("demo_card", "Card"),
+                "debit_card": ("demo_card", "Card"),
+                "upi": ("demo_upi", "UPI"),
+                "demo_upi": ("demo_upi", "UPI"),
+            }
+            if raw_pm not in pm_map:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unsupported payment method '{args.payment_method}'. "
+                        "Supported payment methods are Cash, Card, or UPI."
+                    ),
+                    "available_payment_methods": ["Cash", "Card", "UPI"],
+                    "_trace_summary": f"payment_select=unsupported({raw_pm})",
+                }
+            canonical_pm, pm_label = pm_map[raw_pm]
+            self.memory.pending_checkout = True
+            self.memory.checkout_order_confirmed = True
+            self.memory.selected_payment_method = canonical_pm
+            self.memory.conversational_phase = "payment_selected"
+            self.target_screen = "cart"
+            self.memory.update_screen_context(screen="cart")
+            self.ui_actions.append({"type": "navigate", "payload": {"screen": "cart"}})
+            self.ui_actions.append({"type": "select_payment", "payload": canonical_pm})
+            self.response_data_extras["selected_payment_method"] = canonical_pm
+            self.last_intent = "select_payment"
+            self.ui_mutated_in_turn = True
+            return {
+                "success": True,
+                "action": "select_payment_method",
+                "payment_method": canonical_pm,
+                "payment_label": pm_label,
+                "payment_completed": False,
+                "screen": "cart",
+                "cart_count": cnt,
+                "cart_total": tot,
+                "note": f"{pm_label} selected. Payment is NOT yet completed; guide the customer to complete payment.",
+                "_trace_summary": f"payment_select={canonical_pm}",
             }
 
         if action == "cancel_checkout":
             self.memory.pending_checkout = False
+            self.memory.checkout_order_confirmed = False
+            self.memory.selected_payment_method = None
             self.memory.pending_clear_cart = False
             self.memory.conversational_phase = "browsing"
             self.last_intent = "cancel_checkout"
@@ -3356,7 +3306,7 @@ class TurnExecutionContext:
             })
             return {**res, "_trace_summary": "clarify=cancelled"}
 
-        if not args.item_id:
+        if args.action == "select" and not args.item_id:
             return {
                 "success": False,
                 "error": "Provide canonical 'item_id' when action='select'.",
@@ -3364,28 +3314,85 @@ class TurnExecutionContext:
             }
 
         clar_state = self.memory.get_clarification_state()
+        if args.action == "select" and not clar_state:
+            browse_sel = self.memory.get_browse_selection()
+            if isinstance(browse_sel, dict):
+                allowed_browse_ids = {o.get("id") for o in (browse_sel.get("options") or []) if o.get("id")}
+                if args.item_id in allowed_browse_ids and args.item_id in self.all_items:
+                    qty_to_add = max(1, min(99, int(args.order_quantity or 1)))
+                    clar_sig = f"resolve_browse:{args.item_id}:{qty_to_add}"
+                    if clar_sig not in self._mutated_op_signatures:
+                        snap_b = self._commit_cart_actions([
+                            {"type": "add_to_cart", "payload": {"id": args.item_id, "quantity": qty_to_add}}
+                        ])
+                        applied_b = list(snap_b.get("applied") or [])
+                        rejected_b = list(snap_b.get("rejected") or [])
+                        if not applied_b or rejected_b:
+                            reason_b = rejected_b[0].get("reason") if rejected_b else "Could not add selected item."
+                            return {"success": False, "error": reason_b, "_trace_summary": f"browse_sel_err={args.item_id}"}
+                        self._mutated_op_signatures.add(clar_sig)
+                        ap_b = applied_b[0]
+                        self.memory.set_last_added_item(args.item_id)
+                        self.cart_mutated_in_turn = True
+                        self.ui_mutated_in_turn = True
+                        self.last_intent = "add_to_cart"
+                        self.ui_actions.append({
+                            "type": "add_to_cart",
+                            "payload": {
+                                "id": args.item_id,
+                                "name": ap_b.get("name"),
+                                "price": ap_b.get("unit_price"),
+                                "quantity": ap_b.get("quantity", qty_to_add),
+                            },
+                        })
+                        self.response_data_extras["items_added"] = [args.item_id]
+                        self.response_data_extras["item_id"] = args.item_id
+                    self.memory.clear_browse_selection()
+                    self.memory.update_screen_context(screen="categories", category=None, section=None)
+                    self.target_screen = "categories"
+                    self.target_category_id = None
+                    self.target_section_id = None
+                    self.response_data_extras["clarification"] = None
+                    self.ui_actions.append({
+                        "type": "navigate",
+                        "payload": {"screen": "categories"},
+                    })
+                    cnt_b, tot_b = calculate_cart_totals(self.cart)
+                    return {
+                        "success": True,
+                        "added_items": [{"id": args.item_id, "name": self.all_items[args.item_id]["name"], "quantity": qty_to_add}],
+                        "screen": "categories",
+                        "cart_count": int(cnt_b),
+                        "cart_total": float(tot_b),
+                        "_trace_summary": f"browse_sel_add={args.item_id} total={tot_b:.0f}",
+                    }
         eff_qty: Optional[int] = args.order_quantity
-        if eff_qty is None and isinstance(clar_state, dict):
+        if args.action == "select" and eff_qty is None and isinstance(clar_state, dict):
             chosen_opt = next((o for o in (clar_state.get("options") or []) if o.get("id") == args.item_id), None)
             if chosen_opt and chosen_opt.get("default_order_quantity"):
                 eff_qty = int(chosen_opt["default_order_quantity"])
             else:
                 eff_qty = int(clar_state.get("original_requested_quantity") or clar_state.get("requested_quantity") or 1)
-        clar_sig = f"resolve_clar:{args.item_id}:{eff_qty}"
-        if clar_sig in self._mutated_op_signatures:
-            cnt, tot = calculate_cart_totals(self.cart)
-            return {
-                "success": True,
-                "duplicate_prevented": True,
-                "note": f"Clarification selection for '{args.item_id}' (qty={eff_qty}) was already applied in this turn.",
-                "cart_count": cnt,
-                "cart_total": tot,
-                "_trace_summary": f"clarify_dup={args.item_id}:{eff_qty}",
-            }
+        if args.action == "select":
+            clar_sig = f"resolve_clar:{args.item_id}:{eff_qty}"
+            if clar_sig in self._mutated_op_signatures:
+                cnt, tot = calculate_cart_totals(self.cart)
+                return {
+                    "success": True,
+                    "duplicate_prevented": True,
+                    "note": f"Clarification selection for '{args.item_id}' (qty={eff_qty}) was already applied in this turn.",
+                    "cart_count": cnt,
+                    "cart_total": tot,
+                    "_trace_summary": f"clarify_dup={args.item_id}:{eff_qty}",
+                }
+        else:
+            clar_sig = None
 
         res = resolve_session_clarification(
             item_id=args.item_id,
             order_quantity=args.order_quantity,
+            action=args.action,
+            pending_updates=args.pending_updates,
             all_items=self.all_items,
             menu_structure=self.menu_structure,
             section_items_db=self.section_items_db,
@@ -3395,13 +3402,16 @@ class TurnExecutionContext:
             menu_order_map=self.menu_order_map,
         )
         if not res.get("success"):
-            return {**res, "_trace_summary": f"clarify_err={args.item_id}"}
+            return {**res, "_trace_summary": f"clarify_err={args.item_id or args.action}"}
 
-        self._mutated_op_signatures.add(clar_sig)
+        if clar_sig:
+            self._mutated_op_signatures.add(clar_sig)
 
-        self.cart_mutated_in_turn = True
+        added_list = res.get("added_items") or []
+        if added_list:
+            self.cart_mutated_in_turn = True
         self.ui_mutated_in_turn = True
-        for added in res.get("added_items") or []:
+        for added in added_list:
             self.ui_actions.append({
                 "type": "add_to_cart",
                 "payload": {
@@ -3417,6 +3427,10 @@ class TurnExecutionContext:
             self.last_intent = "clarify_item"
             self.requires_confirmation = True
             self.response_data_extras["clarification"] = next_clar
+            self.ui_actions = [
+                a for a in self.ui_actions
+                if not (isinstance(a, dict) and a.get("type") == "navigate")
+            ]
             self.ui_actions.append({
                 "type": "navigate",
                 "payload": {"screen": "clarification", "clarification": next_clar},
@@ -3425,7 +3439,7 @@ class TurnExecutionContext:
             self.target_screen = res["screen"]
             self.target_category_id = res.get("category_id")
             self.target_section_id = res.get("section_id")
-            self.last_intent = "add_to_cart"
+            self.last_intent = "add_to_cart" if added_list else "clarification_resolved"
             self.requires_confirmation = False
             self.response_data_extras["clarification"] = None
             if res.get("category_id"):
@@ -3440,7 +3454,7 @@ class TurnExecutionContext:
                     **({"section_id": res["section_id"]} if res.get("section_id") else {}),
                 },
             })
-        added_ids = [a["id"] for a in (res.get("added_items") or [])]
+        added_ids = [a["id"] for a in added_list]
         if added_ids:
             self.response_data_extras["items_added"] = added_ids
             self.response_data_extras["item_id"] = added_ids[-1]
@@ -3458,9 +3472,15 @@ class TurnExecutionContext:
                 }
                 for c in res["cart"]
             ]
+        unavail_cnt = len(res.get("unavailable") or [])
+        not_found_cnt = len(res.get("not_found") or [])
         return {
             **llm_res,
-            "_trace_summary": f"clarify_resolved={','.join(added_ids)} next={'yes' if next_clar else 'done'} total={res.get('cart_total', 0):.0f}",
+            "_trace_summary": (
+                f"clarify_{args.action}={','.join(added_ids) or 'none'} "
+                f"next={'yes' if next_clar else 'done'} "
+                f"unavail={unavail_cnt} not_found={not_found_cnt} total={res.get('cart_total', 0):.0f}"
+            ),
         }
 
     def _handle_find_and_order_items(self, args: FindAndOrderItemsArgs) -> Dict[str, Any]:
@@ -3471,10 +3491,10 @@ class TurnExecutionContext:
         3. Commits all unambiguous additions immediately to cart (safe partial execution).
         4. Opens authoritative clarification UI for the first ambiguous/pack-uncertain item
            while queuing remaining ambiguous items without duplicating already-added items.
+           Preserves any previously active clarification queue when adding extra items mid-clarification.
         """
         self.memory.pending_clear_cart = False
 
-        full_pool = list(self.all_items.values())
         cart_actions: List[Dict[str, Any]] = []
         op_sigs: List[str] = []
         unavailable_items: List[Dict[str, Any]] = []
@@ -3484,61 +3504,33 @@ class TurnExecutionContext:
         browse_views: List[Dict[str, Any]] = []
 
         for spec in args.items:
-            q = (spec.query or "").strip()
-            qty = max(1, int(spec.quantity or 1))
-            pool = full_pool
-            if spec.dietary_filter or spec.spice_level or spec.serving_temperature:
-                pool = [
-                    it for it in full_pool
-                    if (not spec.dietary_filter or it.get("dietary_type") == spec.dietary_filter or (spec.dietary_filter == "jain" and it.get("section_id") == "north_indian_jain_items"))
-                    and (not spec.spice_level or (it.get("product_knowledge") or {}).get("spice_level") == spec.spice_level)
-                    and (not spec.serving_temperature or (it.get("product_knowledge") or {}).get("serving_temperature") == spec.serving_temperature)
-                ]
-
-            mres = _match_products_for_order(
-                q,
-                pool,
-                self.section_meta,
-                self.menu_order_map,
-                intended_quantity=qty,
-                include_unavailable=True,
-                include_attr_matches=bool(spec.dietary_filter or spec.spice_level or spec.serving_temperature),
+            resolved_spec = _resolve_order_request_spec(
+                spec, self.all_items, self.section_meta, self.menu_order_map
             )
-            status = mres["resolution_status"]
-            cands = list(mres.get("candidates") or [])
+            q = resolved_spec["query"]
+            qty = resolved_spec["quantity"]
+            outcome = resolved_spec["outcome"]
+            cands = resolved_spec.get("candidates") or []
 
-            if status == "unambiguous" and mres.get("exact_item_id"):
-                ex_id = mres["exact_item_id"]
-                eff_qty = int(mres.get("effective_quantity") or qty)
+            if outcome == "exact" and resolved_spec.get("item_id"):
+                ex_id = resolved_spec["item_id"]
                 cat_it = self.all_items.get(ex_id)
                 if cat_it:
                     browse_views.append(_compact_item_view(cat_it, self.section_meta))
-                sig = f"add:{ex_id}:{eff_qty}"
-                if sig in self._mutated_op_signatures or sig in op_sigs:
-                    duplicate_skipped.append({"id": ex_id, "name": (cat_it or {}).get("name", ex_id), "quantity": eff_qty})
-                    continue
-                cart_actions.append({"type": "add_to_cart", "payload": {"id": ex_id, "quantity": eff_qty}})
-                op_sigs.append(sig)
-            elif status in ("ambiguous", "pack_ambiguity") or (status == "attribute_matches" and len(cands) >= 2):
-                for c in cands[:12]:
-                    browse_views.append(_compact_item_view(c, self.section_meta))
-                ambiguous_queue.append({
-                    "query": q,
-                    "quantity": qty,
-                    "candidates": cands,
-                    "question": mres.get("clarification_question") or _build_clarification_question(q, qty),
-                })
-            elif status == "attribute_matches" and len(cands) == 1:
-                only = cands[0]
-                browse_views.append(_compact_item_view(only, self.section_meta))
-                ex_id = only["id"]
                 sig = f"add:{ex_id}:{qty}"
                 if sig in self._mutated_op_signatures or sig in op_sigs:
-                    duplicate_skipped.append({"id": ex_id, "name": only.get("name", ex_id), "quantity": qty})
+                    duplicate_skipped.append({"id": ex_id, "name": (cat_it or {}).get("name", ex_id), "quantity": qty})
                     continue
                 cart_actions.append({"type": "add_to_cart", "payload": {"id": ex_id, "quantity": qty}})
                 op_sigs.append(sig)
-            elif status == "unavailable_only":
+            elif outcome == "ambiguous":
+                for c in cands[:12]:
+                    browse_views.append(_compact_item_view(c, self.section_meta))
+                entry = _serialize_pending_entry(spec)
+                entry["candidates"] = cands
+                entry["question"] = resolved_spec["question"]
+                ambiguous_queue.append(entry)
+            elif outcome == "unavailable":
                 for c in cands[:3]:
                     browse_views.append(_compact_item_view(c, self.section_meta))
                 unavailable_items.append({
@@ -3602,22 +3594,135 @@ class TurnExecutionContext:
         if browse_views:
             self.last_browse_options = browse_views
 
+        prior_clar = self.memory.get_clarification_state()
         clar_llm: Optional[Dict[str, Any]] = None
-        if ambiguous_queue:
-            first_amb = ambiguous_queue[0]
-            rest_queue = [
-                {"query": a["query"], "quantity": a["quantity"]}
-                for a in ambiguous_queue[1:]
-            ]
-            prior_clar = self.memory.get_clarification_state() or {}
-            origin_screen = (
-                prior_clar.get("origin_screen")
-                if prior_clar.get("origin_screen")
-                else (self.memory.active_screen if self.memory.active_screen and self.memory.active_screen != "clarification" else "categories")
+
+        if isinstance(prior_clar, dict) and prior_clar.get("active") and (
+            ambiguous_queue or prior_clar.get("pending_requests") or not applied
+        ):
+            # Synchronize active clarification & pending_requests when additional items are ordered mid-clarification
+            updated_pending = list(prior_clar.get("pending_requests") or [])
+            prior_norm = " ".join(_norm_tokens(prior_clar.get("query") or ""))
+            prior_cand_ids = {str(c) for c in (prior_clar.get("candidates") or []) if c}
+
+            for extra_amb in ambiguous_queue:
+                extra_norm = " ".join(_norm_tokens(extra_amb["query"]))
+                extra_cand_ids = {c["id"] for c in (extra_amb.get("candidates") or []) if c.get("id")}
+                if prior_norm and (extra_norm == prior_norm or (extra_cand_ids and extra_cand_ids == prior_cand_ids)):
+                    new_qty = max(1, min(99, int(extra_amb["quantity"])))
+                    prior_clar["requested_quantity"] = new_qty
+                    prior_clar["original_requested_quantity"] = new_qty
+                    rebuilt_opts = []
+                    for opt in prior_clar.get("options") or []:
+                        cid = opt.get("id")
+                        cat_it = self.all_items.get(cid) if cid else None
+                        rebuilt_opts.append(_build_clarification_option(cat_it, self.section_meta, new_qty) if cat_it else opt)
+                    if rebuilt_opts:
+                        prior_clar["options"] = rebuilt_opts
+                    continue
+
+                matched_idx = next(
+                    (i for i, p in enumerate(updated_pending) if " ".join(_norm_tokens(p.get("query") or "")) == extra_norm),
+                    None,
+                )
+                if matched_idx is not None:
+                    updated_pending[matched_idx] = _serialize_pending_entry(extra_amb)
+                else:
+                    updated_pending.append(_serialize_pending_entry(extra_amb))
+
+            added_id_set = set(added_ids)
+            if added_id_set and updated_pending:
+                filtered_pending = []
+                for p in updated_pending:
+                    spec_p = _resolve_order_request_spec(p, self.all_items, self.section_meta, self.menu_order_map)
+                    cand_ids_p = {c.get("id") for c in (spec_p.get("candidates") or []) if isinstance(c, dict) and c.get("id")}
+                    if spec_p.get("item_id"):
+                        cand_ids_p.add(spec_p["item_id"])
+                    if cand_ids_p & added_id_set:
+                        continue
+                    filtered_pending.append(p)
+                updated_pending = filtered_pending
+
+            updated_resolved = _sync_resolved_selections_with_cart(
+                prior_clar.get("resolved_selections") or added_summary,
+                self.cart,
+                self.all_items,
             )
-            origin_cat = prior_clar.get("origin_category_id", self.memory.active_category)
-            origin_sec = prior_clar.get("origin_section_id", self.memory.active_section)
-            # Only carry already-added items in resolved_selections (not duplicates from pending_requests)
+            prior_clar["pending_requests"] = updated_pending
+            prior_clar["resolved_selections"] = updated_resolved
+
+            if prior_cand_ids & added_id_set:
+                adv = _advance_pending_clarification_queue(
+                    pending_queue=updated_pending,
+                    resolved_selections=updated_resolved,
+                    origin_screen=prior_clar.get("origin_screen") or "categories",
+                    origin_cat=prior_clar.get("origin_category_id"),
+                    origin_sec=prior_clar.get("origin_section_id"),
+                    all_items=self.all_items,
+                    sec_meta=self.section_meta,
+                    ord_map=self.menu_order_map,
+                    memory=self.memory,
+                    apply_actions_fn=self._commit_cart_actions,
+                    snapshot=snapshot,
+                )
+                snapshot = adv["snapshot"]
+                if adv["extra_added"]:
+                    self.cart_mutated_in_turn = True
+                    added_summary.extend(adv["extra_added"])
+                    for ex_rec in adv["extra_added"]:
+                        added_ids.append(ex_rec["id"])
+                        self.ui_actions.append({
+                            "type": "add_to_cart",
+                            "payload": {
+                                "id": ex_rec["id"],
+                                "name": ex_rec["name"],
+                                "price": ex_rec["unit_price"],
+                                "quantity": ex_rec["quantity"],
+                            },
+                        })
+                    self.response_data_extras["items_added"] = list(added_ids)
+                    self.response_data_extras["item_id"] = added_ids[-1]
+                unavailable_items.extend(adv["unavailable_list"])
+                not_found_items.extend(adv["not_found_list"])
+                next_clar = adv["next_clar"]
+                if next_clar is not None:
+                    self._apply_clarification_state_to_turn(next_clar, is_refresh=True)
+                    clar_llm = _slim_clarification_for_llm(next_clar, active_screen="clarification")
+                else:
+                    self.memory.clear_pending_clarification()
+                    self.memory.update_screen_context(
+                        screen="categories",
+                        category=None,
+                        section=None,
+                    )
+                    self.response_data_extras.pop("clarification", None)
+                    self.target_screen = "categories"
+                    self.target_category_id = None
+                    self.target_section_id = None
+                    self.requires_confirmation = False
+                    self.last_intent = "add_to_cart"
+            else:
+                self.memory.set_pending_clarification(
+                    [o.get("id") for o in (prior_clar.get("options") or []) if o.get("id")] or list(prior_clar.get("candidates") or []),
+                    prompt=prior_clar.get("query") or prior_clar.get("question") or "",
+                    clarification_data=prior_clar,
+                )
+                self.memory.set_last_options_shown(prior_clar.get("options") or [])
+                self.target_screen = "clarification"
+                self.last_intent = "clarify_item"
+                self.requires_confirmation = True
+                self.response_data_extras["clarification"] = prior_clar
+                clar_llm = _slim_clarification_for_llm(prior_clar, active_screen="clarification")
+        elif ambiguous_queue:
+            first_amb = ambiguous_queue[0]
+            rest_queue = [_serialize_pending_entry(a) for a in ambiguous_queue[1:]]
+            origin_screen = (
+                self.memory.active_screen
+                if self.memory.active_screen and self.memory.active_screen != "clarification"
+                else "categories"
+            )
+            origin_cat = self.memory.active_category
+            origin_sec = self.memory.active_section
             resolved_so_far = list(added_summary)
             first_qty = first_amb["quantity"]
             option_views = [
@@ -3639,7 +3744,23 @@ class TurnExecutionContext:
             self._apply_clarification_state_to_turn(clar_payload, is_refresh=False)
             clar_llm = _slim_clarification_for_llm(clar_payload, active_screen="clarification")
         elif applied:
+            had_clar = bool(self.memory.get_clarification_state()) or self.memory.active_screen == "clarification"
             self.memory.clear_pending_clarification()
+            browse_sel = self.memory.get_browse_selection()
+            was_browse_sel = isinstance(browse_sel, dict)
+            if was_browse_sel or had_clar:
+                if was_browse_sel:
+                    self.memory.clear_browse_selection()
+                self.memory.update_screen_context(screen="categories", category=None, section=None)
+                self.target_screen = "categories"
+                self.target_category_id = None
+                self.target_section_id = None
+                self.ui_mutated_in_turn = True
+                self.response_data_extras["clarification"] = None
+                self.ui_actions.append({
+                    "type": "navigate",
+                    "payload": {"screen": "categories"},
+                })
             self.last_intent = "add_to_cart"
         elif unavailable_items:
             self.last_intent = self.last_intent or "item_unavailable"
@@ -3668,6 +3789,225 @@ class TurnExecutionContext:
             res["success"] = True
         return res
 
+    def _resolve_browse_fallback_plan(
+        self,
+        *,
+        starting_screen: Optional[str],
+        starting_category: Optional[str],
+        starting_section: Optional[str],
+    ) -> Tuple[Optional[str], Optional[str], Optional[str], bool]:
+        """
+        Inspects turn tool outcomes to determine if browse_or_search_menu resolved a
+        unique navigation target not yet acted upon.
+        Returns (nav_target, nav_section_id, nav_category_id, already_on_target_or_scoped_stay).
+        """
+        if (
+            self.target_screen is not None
+            or self.ui_mutated_in_turn
+            or self.cart_mutated_in_turn
+            or self.last_intent not in (None, "menu_query", "view_cart", "dietary_query", "general", "order_status")
+        ):
+            return None, None, None, True
+
+        all_outcomes = [o for rnd in self.round_tool_outcomes for o in rnd]
+        if not all_outcomes:
+            return None, None, None, True
+
+        disallowed_for_fallback = {
+            "modify_cart",
+            "find_and_order_items",
+            "resolve_clarification",
+            "navigate_kiosk",
+            "checkout_control",
+        }
+        if any(o.get("name") in disallowed_for_fallback for o in all_outcomes):
+            return None, None, None, True
+
+        browse_outcomes = [
+            o for o in all_outcomes
+            if o.get("name") == "browse_or_search_menu" and o.get("ok") and (o.get("result") or {}).get("success")
+        ]
+        if not browse_outcomes:
+            return None, None, None, True
+
+        last_bo = browse_outcomes[-1]
+        b_args = last_bo.get("args") or {}
+        b_res = last_bo.get("result") or {}
+        b_mode = b_args.get("mode", "order")
+        r_status = b_res.get("resolution_status")
+
+        if (
+            b_args.get("spice_level")
+            or b_args.get("serving_temperature")
+            or b_args.get("exclude_keywords")
+            or b_args.get("max_price") is not None
+            or (b_args.get("sort_by") or "relevance") != "relevance"
+            or r_status in ("browse_selection", "clarification_refreshed", "not_found", "unverified_attribute", "confirmed_absent")
+        ):
+            return None, None, None, True
+
+        matched_secs = b_res.get("matching_sections") or []
+        matched_cats = b_res.get("matching_categories") or []
+        has_explicit_scope = bool(b_args.get("section_id") or b_args.get("category_id"))
+        arg_query = (b_args.get("query") or "").strip()
+        matched_sec_cats_count = len({
+            ms.get("parent_category") for ms in matched_secs if ms.get("parent_category") in self.category_meta
+        })
+        is_order_category_browse = bool(
+            b_mode == "order"
+            and r_status in ("ambiguous", "attribute_matches", "category_browse")
+            and int(b_res.get("total_matches") or 0) >= 3
+            and (
+                has_explicit_scope
+                or len(matched_secs) == 1
+                or len(matched_cats) == 1
+                or matched_sec_cats_count == 1
+            )
+        )
+        is_discovery = (
+            b_mode == "browse"
+            or r_status in ("category_browse", "full_menu_browse")
+            or (not arg_query and has_explicit_scope)
+            or (r_status == "attribute_matches" and (len(matched_secs) == 1 or len(matched_cats) == 1))
+            or is_order_category_browse
+        )
+        if not is_discovery:
+            return None, None, None, True
+
+        nav_target: Optional[str] = None
+        nav_section_id: Optional[str] = None
+        nav_category_id: Optional[str] = None
+
+        arg_sec = b_res["section_id"] if "section_id" in b_res else b_args.get("section_id")
+        arg_cat = b_res["category_id"] if "category_id" in b_res else b_args.get("category_id")
+        if arg_sec and arg_sec not in self.section_meta and arg_sec in self.category_meta and not arg_cat:
+            arg_cat = arg_sec
+            arg_sec = None
+
+        if r_status == "full_menu_browse" and not arg_sec and not arg_cat:
+            nav_target = "categories"
+        elif arg_sec and arg_sec in self.section_meta:
+            nav_target = "menu_items"
+            nav_section_id = arg_sec
+            nav_category_id = self.section_meta[arg_sec].get("parent_category")
+        elif len(matched_secs) == 1 and matched_secs[0].get("section_id") in self.section_meta:
+            nav_target = "menu_items"
+            nav_section_id = matched_secs[0]["section_id"]
+            nav_category_id = self.section_meta[nav_section_id].get("parent_category")
+        elif arg_cat and arg_cat in self.category_meta:
+            promoted_sec = self._resolve_direct_section_for_category_nav(arg_cat)
+            if promoted_sec:
+                nav_target = "menu_items"
+                nav_section_id = promoted_sec
+                nav_category_id = arg_cat
+            else:
+                nav_target = "subcategories"
+                nav_category_id = arg_cat
+        elif len(matched_cats) == 1 and matched_cats[0].get("category_id") in self.category_meta:
+            cand_cat = matched_cats[0]["category_id"]
+            promoted_sec = self._resolve_direct_section_for_category_nav(cand_cat)
+            if promoted_sec:
+                nav_target = "menu_items"
+                nav_section_id = promoted_sec
+                nav_category_id = cand_cat
+            else:
+                nav_target = "subcategories"
+                nav_category_id = cand_cat
+        else:
+            matched_sec_cats = list(
+                dict.fromkeys(
+                    ms.get("parent_category")
+                    for ms in matched_secs
+                    if ms.get("parent_category") in self.category_meta
+                )
+            )
+            item_secs = {
+                it.get("section_id")
+                for it in (b_res.get("items") or [])
+                if it.get("section_id") in self.section_meta
+            }
+            item_cats = {
+                (self.section_meta.get(sid) or {}).get("parent_category")
+                for sid in item_secs
+                if (self.section_meta.get(sid) or {}).get("parent_category") in self.category_meta
+            }
+            if len(matched_sec_cats) == 1:
+                cand_cat = matched_sec_cats[0]
+                promoted_sec = self._resolve_direct_section_for_category_nav(cand_cat)
+                if promoted_sec:
+                    nav_target = "menu_items"
+                    nav_section_id = promoted_sec
+                    nav_category_id = cand_cat
+                else:
+                    nav_target = "subcategories"
+                    nav_category_id = cand_cat
+            elif (b_mode == "browse" or is_order_category_browse) and starting_screen in (
+                "home", "categories", "subcategories", "menu_items", "product", "cart", "order_complete", "clarification"
+            ):
+                if len(item_secs) == 1:
+                    nav_target = "menu_items"
+                    nav_section_id = next(iter(item_secs))
+                    nav_category_id = self.section_meta[nav_section_id].get("parent_category")
+                elif len(item_cats) == 1:
+                    cand_cat = next(iter(item_cats))
+                    promoted_sec = self._resolve_direct_section_for_category_nav(cand_cat)
+                    if promoted_sec:
+                        nav_target = "menu_items"
+                        nav_section_id = promoted_sec
+                        nav_category_id = cand_cat
+                    else:
+                        nav_target = "subcategories"
+                        nav_category_id = cand_cat
+
+        if not nav_target:
+            return None, None, None, False
+        # Preserve navigation actions even when starting_screen/section/category already matches
+        # for explicit browse/category discovery turns so repeated asks or client/backend desyncs
+        # always emit the authoritative navigate action; the frontend safely deduplicates if already on target.
+        if (
+            b_mode != "browse"
+            and r_status not in ("category_browse", "full_menu_browse")
+            and (
+                (nav_target == "menu_items" and starting_screen == "menu_items" and starting_section == nav_section_id)
+                or (nav_target == "subcategories" and starting_screen == "subcategories" and starting_category == nav_category_id)
+            )
+        ):
+            return None, None, None, True
+
+        # Active order clarification guard: when the customer is actively on clarification,
+        # only navigate away when browse clearly targets another category outside its scope.
+        clar_actively_shown = starting_screen == "clarification" or self.memory.active_screen == "clarification"
+        active_order_clar = self.memory.get_clarification_state() if clar_actively_shown else None
+        if isinstance(active_order_clar, dict) and active_order_clar.get("active"):
+            _, clar_cats = self._clarification_scope_sets(active_order_clar)
+            dest_cat = nav_category_id or (
+                (self.section_meta.get(nav_section_id or "") or {}).get("parent_category")
+                if nav_section_id
+                else None
+            )
+            if clar_cats and (not dest_cat or dest_cat in clar_cats):
+                return None, None, None, True
+
+        return nav_target, nav_section_id, nav_category_id, False
+
+    def has_unresolved_browse_navigation(
+        self,
+        *,
+        starting_screen: Optional[str],
+        starting_category: Optional[str],
+        starting_section: Optional[str],
+    ) -> bool:
+        """
+        Returns True when a successful browse/discovery result still lacks a navigation action
+        and should not be short-circuited before Round 1 LLM tool selection.
+        """
+        nav_target, _, _, no_nav_needed = self._resolve_browse_fallback_plan(
+            starting_screen=starting_screen,
+            starting_category=starting_category,
+            starting_section=starting_section,
+        )
+        return not no_nav_needed and nav_target is None
+
     def maybe_apply_browse_fallback_navigation(
         self,
         *,
@@ -3680,93 +4020,17 @@ class TurnExecutionContext:
         via browse_or_search_menu resolves a unique destination but no explicit
         navigate_kiosk call was issued in that turn.
         """
-        if (
-            starting_screen in ("cart", "clarification", "order_complete")
-            or self.target_screen is not None
-            or self.ui_mutated_in_turn
-            or self.cart_mutated_in_turn
-            or self.focused_item_id is not None
-            or self.last_intent != "menu_query"
-        ):
-            return False
-
-        all_outcomes = [o for rnd in self.round_tool_outcomes for o in rnd]
-        if not all_outcomes or any(o.get("name") != "browse_or_search_menu" for o in all_outcomes):
-            return False
-
-        browse_outcomes = [
-            o for o in all_outcomes
-            if o.get("ok") and (o.get("result") or {}).get("success")
-        ]
-        if not browse_outcomes:
-            return False
-
-        last_bo = browse_outcomes[-1]
-        b_args = last_bo.get("args") or {}
-        b_res = last_bo.get("result") or {}
-        b_mode = b_args.get("mode", "order")
-        r_status = b_res.get("resolution_status")
-
-        if (
-            b_args.get("spice_level")
-            or b_args.get("serving_temperature")
-            or b_args.get("max_price") is not None
-            or (b_args.get("sort_by") or "relevance") != "relevance"
-            or r_status in ("browse_selection", "clarification_refreshed", "not_found")
-        ):
-            return False
-
-        has_explicit_scope = bool(b_args.get("section_id") or b_args.get("category_id"))
-        is_discovery = (
-            b_mode == "browse"
-            or r_status == "category_browse"
-            or (not (b_args.get("query") or "").strip() and has_explicit_scope)
-            or (r_status == "attribute_matches" and len(b_res.get("matching_sections") or []) == 1)
+        nav_target, nav_section_id, nav_category_id, _ = self._resolve_browse_fallback_plan(
+            starting_screen=starting_screen,
+            starting_category=starting_category,
+            starting_section=starting_section,
         )
-        if not is_discovery or r_status == "not_found":
-            return False
-
-        nav_target: Optional[str] = None
-        nav_section_id: Optional[str] = None
-        nav_category_id: Optional[str] = None
-
-        arg_sec = b_args.get("section_id")
-        arg_cat = b_args.get("category_id")
-        matched_secs = b_res.get("matching_sections") or []
-        matched_cats = b_res.get("matching_categories") or []
-
-        if arg_sec and arg_sec in self.section_meta:
-            nav_target = "menu_items"
-            nav_section_id = arg_sec
-            nav_category_id = self.section_meta[arg_sec].get("parent_category")
-        elif len(matched_secs) == 1 and matched_secs[0].get("section_id") in self.section_meta:
-            nav_target = "menu_items"
-            nav_section_id = matched_secs[0]["section_id"]
-            nav_category_id = self.section_meta[nav_section_id].get("parent_category")
-        elif arg_cat and arg_cat in self.category_meta:
-            nav_target = "subcategories"
-            nav_category_id = arg_cat
-        elif len(matched_cats) == 1 and matched_cats[0].get("category_id") in self.category_meta:
-            nav_target = "subcategories"
-            nav_category_id = matched_cats[0]["category_id"]
-        elif b_mode == "browse" and starting_screen in ("home", "categories", "subcategories"):
-            item_secs = {
-                it.get("section_id")
-                for it in (b_res.get("items") or [])
-                if it.get("section_id") in self.section_meta
-            }
-            if len(item_secs) == 1:
-                nav_target = "menu_items"
-                nav_section_id = next(iter(item_secs))
-                nav_category_id = self.section_meta[nav_section_id].get("parent_category")
-
         if not nav_target:
             return False
-        if nav_target == "menu_items" and starting_screen == "menu_items" and starting_section == nav_section_id:
-            return False
-        if nav_target == "subcategories" and starting_screen == "subcategories" and starting_category == nav_category_id:
-            return False
 
+        if self.last_intent == "view_cart":
+            self.last_intent = "menu_query"
+        self.add_provenance("browse_fallback_navigation")
         self._handle_navigate_kiosk(
             NavigateKioskArgs(
                 target_screen=nav_target,
@@ -3785,24 +4049,7 @@ def _build_section_meta_and_order(
     menu_structure: List[Dict[str, Any]],
     section_items_db: Dict[str, List[Dict[str, Any]]],
 ) -> Tuple[Dict[str, Dict[str, str]], Dict[str, int]]:
-    section_meta: Dict[str, Dict[str, str]] = {}
-    menu_order_map: Dict[str, int] = {}
-    idx = 0
-    for grp in menu_structure or []:
-        gid = grp["id"]
-        for sec in grp.get("sections", []):
-            sid = sec["id"]
-            section_meta[sid] = {
-                "id": sid,
-                "parent_category": gid,
-                "canonical_name": sec.get("canonical_name"),
-                "kannada_name": sec.get("kannada_name"),
-            }
-            for it in (section_items_db.get(sid) or []):
-                iid = it.get("id")
-                if iid and iid not in menu_order_map:
-                    menu_order_map[iid] = idx
-                    idx += 1
+    section_meta, _, menu_order_map = build_catalogue_metadata(menu_structure, section_items_db)
     return section_meta, menu_order_map
 
 
@@ -3867,116 +4114,75 @@ def cancel_session_clarification(
     }
 
 
-def resolve_session_clarification(
+def _advance_pending_clarification_queue(
     *,
-    item_id: str,
-    order_quantity: Optional[int],
+    pending_queue: List[Dict[str, Any]],
+    resolved_selections: List[Dict[str, Any]],
+    origin_screen: str,
+    origin_cat: Optional[str],
+    origin_sec: Optional[str],
     all_items: Dict[str, Dict[str, Any]],
-    menu_structure: List[Dict[str, Any]],
-    section_items_db: Dict[str, List[Dict[str, Any]]],
+    sec_meta: Dict[str, Dict[str, str]],
+    ord_map: Dict[str, int],
     memory: SessionConversationMemory,
     apply_actions_fn: Any,
-    section_meta: Optional[Dict[str, Dict[str, str]]] = None,
-    menu_order_map: Optional[Dict[str, int]] = None,
+    snapshot: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
-    Validates a customer's clarification choice, executes authoritative cart add
-    with preserved quantity (and pack-size awareness), and advances through any
-    pending queued ambiguous items cleanly without losing prior selections.
+    Advances through queued multi-item clarification requests: auto-adds unambiguous matches,
+    records unavailable/not_found notes, and returns the next active clarification or None.
     """
-    clar = memory.get_clarification_state()
-    if not clar:
-        return {"success": False, "error": "No active product clarification is pending."}
-
-    sec_meta = section_meta
-    ord_map = menu_order_map
-    if sec_meta is None or ord_map is None:
-        sec_meta, ord_map = _build_section_meta_and_order(menu_structure, section_items_db)
-
-    allowed_ids = {o.get("id") for o in (clar.get("options") or []) if o.get("id")}
-    if not allowed_ids or item_id not in allowed_ids:
-        return {"success": False, "error": f"Item '{item_id}' is not part of the active clarification options."}
-
-    cat_item = all_items.get(item_id)
-    if not cat_item:
-        return {"success": False, "error": f"Menu item '{item_id}' not found in catalogue."}
-    if cat_item.get("available") is False or cat_item.get("requires_review") is True:
-        return {"success": False, "error": f"{cat_item['name']} is currently unavailable for ordering."}
-
-    chosen_opt = next((o for o in (clar.get("options") or []) if o.get("id") == item_id), None)
-    if order_quantity is not None:
-        qty_to_add = int(order_quantity)
-    elif chosen_opt and chosen_opt.get("default_order_quantity"):
-        qty_to_add = int(chosen_opt["default_order_quantity"])
-    else:
-        qty_to_add = int(clar.get("original_requested_quantity") or clar.get("requested_quantity") or 1)
-
-    if qty_to_add <= 0 or qty_to_add > 99:
-        return {"success": False, "error": "Quantity must be between 1 and 99."}
-
-    snapshot = apply_actions_fn([{"type": "add_to_cart", "payload": {"id": item_id, "quantity": qty_to_add}}])
-    applied = list(snapshot.get("applied") or [])
-    rejected = list(snapshot.get("rejected") or [])
-    if not applied or rejected:
-        reason = rejected[0].get("reason") if rejected else "Could not add selected item."
-        return {"success": False, "error": reason}
-
-    memory.set_last_added_item(item_id)
-    added_items: List[Dict[str, Any]] = [{
-        "id": item_id,
-        "name": cat_item["name"],
-        "quantity": qty_to_add,
-        "unit_price": float(cat_item["price"]),
-    }]
-    resolved_selections = list(clar.get("resolved_selections") or []) + added_items
+    extra_added: List[Dict[str, Any]] = []
     unfulfilled_notes: List[str] = []
+    unavailable_list: List[Dict[str, Any]] = []
+    not_found_list: List[str] = []
+    next_clar: Optional[Dict[str, Any]] = None
 
-    origin_screen = clar.get("origin_screen") or "categories"
-    origin_cat = clar.get("origin_category_id")
-    origin_sec = clar.get("origin_section_id")
-    pending_queue = list(clar.get("pending_requests") or [])
-
-    # Advance through remaining queued items from a multi-item utterance
     while pending_queue:
         nxt = pending_queue.pop(0)
         nq = (nxt.get("query") or "").strip()
-        nqty = max(1, int(nxt.get("quantity") or 1))
         if not nq:
             continue
 
-        mres = _match_products_for_order(
-            nq,
-            list(all_items.values()),
-            sec_meta,
-            ord_map,
-            intended_quantity=nqty,
-            include_unavailable=True,
-        )
-        r_status = mres["resolution_status"]
+        resolved_spec = _resolve_order_request_spec(nxt, all_items, sec_meta, ord_map)
+        outcome = resolved_spec["outcome"]
+        cands = resolved_spec.get("candidates") or []
 
-        if r_status == "unambiguous" and mres.get("exact_item_id"):
-            ex_id = mres["exact_item_id"]
-            ex_qty = int(mres.get("effective_quantity") or nqty)
+        if outcome == "exact" and resolved_spec.get("item_id"):
+            ex_id = resolved_spec["item_id"]
+            ex_qty = int(resolved_spec["quantity"] or 1)
             snap2 = apply_actions_fn([{"type": "add_to_cart", "payload": {"id": ex_id, "quantity": ex_qty}}])
             if snap2.get("applied") and not snap2.get("rejected"):
                 ex_cat = all_items[ex_id]
                 memory.set_last_added_item(ex_id)
                 rec = {"id": ex_id, "name": ex_cat["name"], "quantity": ex_qty, "unit_price": float(ex_cat["price"])}
-                added_items.append(rec)
-                resolved_selections.append(rec)
+                extra_added.append(rec)
                 snapshot = snap2
+                resolved_selections = _sync_resolved_selections_with_cart(
+                    resolved_selections + [rec],
+                    snapshot.get("cart") or [],
+                    all_items,
+                )
             else:
                 rej_reason = (snap2.get("rejected") or [{}])[0].get("reason") or f"{nq} is unavailable."
                 unfulfilled_notes.append(rej_reason)
+                unavailable_list.append({"query": nq, "reason": rej_reason})
             continue
 
-        if r_status in ("ambiguous", "pack_ambiguity") and mres.get("candidates"):
+        if outcome == "ambiguous" and cands:
+            nqty = int(resolved_spec["quantity"] or 1)
             option_views = [
                 _build_clarification_option(it, sec_meta, nqty)
-                for it in mres["candidates"][:35]
+                for it in cands[:35]
             ]
-            question = mres.get("clarification_question") or _build_clarification_question(nq, nqty)
-            next_clar: Dict[str, Any] = {
+            inferred_secs = sorted({o.get("section_id") for o in option_views if o.get("section_id")})
+            inferred_cats = sorted({
+                (sec_meta.get(sid) or {}).get("parent_category")
+                for sid in inferred_secs
+                if (sec_meta.get(sid) or {}).get("parent_category")
+            })
+            question = resolved_spec.get("question") or _build_clarification_question(nq, nqty)
+            next_clar = {
                 "active": True,
                 "clarification_active": True,
                 "question": question,
@@ -3990,54 +4196,261 @@ def resolve_session_clarification(
                 "origin_screen": origin_screen,
                 "origin_category_id": origin_cat,
                 "origin_section_id": origin_sec,
+                "clarification_section_ids": inferred_secs,
+                "clarification_category_ids": inferred_cats,
                 "options": option_views,
                 "pending_requests": pending_queue,
                 "resolved_selections": resolved_selections,
             }
-            memory.set_pending_clarification(
-                [o["id"] for o in option_views],
-                prompt=nq,
-                clarification_data=next_clar,
-            )
-            memory.set_last_options_shown(option_views)
-            memory.update_screen_context(screen="clarification")
-            added_summary = ", ".join(f"{a['quantity']} {a['name']}" for a in added_items)
-            msg = f"Added {added_summary}. {question}"
-            return {
-                "success": True,
-                "added_items": added_items,
-                "clarification": next_clar,
-                "screen": "clarification",
-                "cart": list(snapshot.get("cart") or []),
-                "cart_count": int(snapshot.get("cart_count") or 0),
-                "cart_total": float(snapshot.get("cart_total") or 0.0),
-                "message": msg,
-            }
+            break
 
-        if r_status == "unavailable_only":
-            unavail_names = ", ".join(c["name"] for c in mres["candidates"][:3])
+        if outcome == "unavailable":
+            unavail_names = ", ".join(c["name"] for c in cands[:3])
             unfulfilled_notes.append(f"{unavail_names or nq} is currently unavailable.")
+            unavailable_list.append({
+                "query": nq,
+                "matches": [{"id": c["id"], "name": c["name"]} for c in cands[:3]],
+                "reason": "Currently unavailable or pending review",
+            })
         else:
             unfulfilled_notes.append(f"Could not find '{nq}' on the menu.")
+            not_found_list.append(nq)
 
-    # Queue complete: clear clarification state and return smoothly
+    return {
+        "next_clar": next_clar,
+        "extra_added": extra_added,
+        "resolved_selections": resolved_selections,
+        "unfulfilled_notes": unfulfilled_notes,
+        "unavailable_list": unavailable_list,
+        "not_found_list": not_found_list,
+        "snapshot": snapshot,
+    }
+
+
+def resolve_session_clarification(
+    *,
+    item_id: Optional[str] = None,
+    order_quantity: Optional[int] = None,
+    action: str = "select",
+    pending_updates: Optional[List[Any]] = None,
+    all_items: Dict[str, Dict[str, Any]],
+    menu_structure: List[Dict[str, Any]],
+    section_items_db: Dict[str, List[Dict[str, Any]]],
+    memory: SessionConversationMemory,
+    apply_actions_fn: Any,
+    section_meta: Optional[Dict[str, Dict[str, str]]] = None,
+    menu_order_map: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    """
+    Validates a customer's clarification choice (or skip/pending-queue update),
+    executes authoritative cart add with preserved quantity, and advances sequentially
+    through any remaining queued items without losing prior selections.
+    """
+    clar = memory.get_clarification_state()
+    if not clar:
+        return {"success": False, "error": "No active product clarification is pending."}
+
+    sec_meta = section_meta
+    ord_map = menu_order_map
+    if sec_meta is None or ord_map is None:
+        sec_meta, ord_map = _build_section_meta_and_order(menu_structure, section_items_db)
+
+    origin_screen = clar.get("origin_screen") or "categories"
+    origin_cat = clar.get("origin_category_id")
+    origin_sec = clar.get("origin_section_id")
+    raw_pending = list(clar.get("pending_requests") or [])
+    pending_queue, update_notes, update_errors = _apply_pending_request_updates(raw_pending, pending_updates)
+    resolved_selections = list(clar.get("resolved_selections") or [])
+    added_items: List[Dict[str, Any]] = []
+    unfulfilled_notes: List[str] = list(update_errors)
+    unavailable_list: List[Dict[str, Any]] = []
+    not_found_list: List[str] = []
+
+    if action == "update_pending":
+        updated_clar = dict(clar)
+        if order_quantity is not None and int(order_quantity) >= 1:
+            new_qty = min(99, int(order_quantity))
+            updated_clar["requested_quantity"] = new_qty
+            updated_clar["original_requested_quantity"] = new_qty
+            rebuilt_opts = []
+            for opt in clar.get("options") or []:
+                oid = opt.get("id")
+                cat_it = all_items.get(oid) if oid else None
+                if cat_it:
+                    rebuilt_opts.append(_build_clarification_option(cat_it, sec_meta, new_qty))
+                elif isinstance(opt, dict):
+                    rebuilt_opts.append(opt)
+            if rebuilt_opts:
+                updated_clar["options"] = rebuilt_opts
+        updated_clar["pending_requests"] = pending_queue
+        updated_clar["resolved_selections"] = resolved_selections
+        memory.set_pending_clarification(
+            [o["id"] for o in (updated_clar.get("options") or []) if o.get("id")],
+            prompt=updated_clar.get("query") or updated_clar.get("question") or "",
+            clarification_data=updated_clar,
+        )
+        memory.set_last_options_shown(updated_clar.get("options") or [])
+        memory.update_screen_context(screen="clarification")
+        snap_now = apply_actions_fn([])
+        msg = (
+            f"Updated ({'; '.join(update_notes)}). {updated_clar.get('question') or ''}".strip()
+            if update_notes
+            else str(updated_clar.get("question") or "Which option would you like?")
+        )
+        return {
+            "success": True,
+            "added_items": [],
+            "clarification": updated_clar,
+            "screen": "clarification",
+            "cart": list(snap_now.get("cart") or []),
+            "cart_count": int(snap_now.get("cart_count") or 0),
+            "cart_total": float(snap_now.get("cart_total") or 0.0),
+            "update_notes": update_notes,
+            "unfulfilled_notes": unfulfilled_notes,
+            "message": msg,
+        }
+
+    if action == "skip_current":
+        skipped_label = clar.get("query") or clar.get("original_query") or "current item"
+        unfulfilled_notes.append(f"Skipped {skipped_label}.")
+        snapshot = apply_actions_fn([])
+    else:
+        if not item_id:
+            return {"success": False, "error": "Provide canonical 'item_id' when action='select'."}
+        allowed_ids = {o.get("id") for o in (clar.get("options") or []) if o.get("id")}
+        if not allowed_ids or item_id not in allowed_ids:
+            return {"success": False, "error": f"Item '{item_id}' is not part of the active clarification options."}
+
+        cat_item = all_items.get(item_id)
+        if not cat_item:
+            return {"success": False, "error": f"Menu item '{item_id}' not found in catalogue."}
+        if cat_item.get("available") is False or cat_item.get("requires_review") is True:
+            return {"success": False, "error": f"{cat_item['name']} is currently unavailable for ordering."}
+
+        chosen_opt = next((o for o in (clar.get("options") or []) if o.get("id") == item_id), None)
+        if order_quantity is not None:
+            qty_to_add = int(order_quantity)
+        elif chosen_opt and chosen_opt.get("default_order_quantity"):
+            qty_to_add = int(chosen_opt["default_order_quantity"])
+        else:
+            qty_to_add = int(clar.get("original_requested_quantity") or clar.get("requested_quantity") or 1)
+
+        if qty_to_add <= 0 or qty_to_add > 99:
+            return {"success": False, "error": "Quantity must be between 1 and 99."}
+
+        snapshot = apply_actions_fn([{"type": "add_to_cart", "payload": {"id": item_id, "quantity": qty_to_add}}])
+        applied = list(snapshot.get("applied") or [])
+        rejected = list(snapshot.get("rejected") or [])
+        if not applied or rejected:
+            reason = rejected[0].get("reason") if rejected else "Could not add selected item."
+            return {"success": False, "error": reason}
+
+        memory.set_last_added_item(item_id)
+        added_items.append({
+            "id": item_id,
+            "name": cat_item["name"],
+            "quantity": qty_to_add,
+            "unit_price": float(cat_item["price"]),
+        })
+        resolved_selections = _sync_resolved_selections_with_cart(
+            resolved_selections + added_items,
+            snapshot.get("cart") or [],
+            all_items,
+        )
+
+    # Advance sequentially through remaining queued items from a multi-item utterance
+    adv = _advance_pending_clarification_queue(
+        pending_queue=pending_queue,
+        resolved_selections=resolved_selections,
+        origin_screen=origin_screen,
+        origin_cat=origin_cat,
+        origin_sec=origin_sec,
+        all_items=all_items,
+        sec_meta=sec_meta,
+        ord_map=ord_map,
+        memory=memory,
+        apply_actions_fn=apply_actions_fn,
+        snapshot=snapshot,
+    )
+    snapshot = adv["snapshot"]
+    added_items.extend(adv["extra_added"])
+    resolved_selections = adv["resolved_selections"]
+    unfulfilled_notes.extend(adv["unfulfilled_notes"])
+    unavailable_list.extend(adv["unavailable_list"])
+    not_found_list.extend(adv["not_found_list"])
+    next_clar = adv["next_clar"]
+
+    if next_clar is not None:
+        option_views = next_clar["options"]
+        nq = next_clar["query"]
+        question = next_clar["question"]
+        memory.set_pending_clarification(
+            [o["id"] for o in option_views],
+            prompt=nq,
+            clarification_data=next_clar,
+        )
+        memory.set_last_options_shown(option_views)
+        memory.update_screen_context(screen="clarification")
+        parts: List[str] = []
+        if added_items:
+            added_desc = ", ".join(f"{a['quantity']} {a['name']}" for a in added_items)
+            parts.append(f"Added {added_desc}.")
+        if unfulfilled_notes:
+            parts.append(" ".join(unfulfilled_notes))
+        parts.append(question)
+        out_next: Dict[str, Any] = {
+            "success": True,
+            "added_items": added_items,
+            "clarification": next_clar,
+            "screen": "clarification",
+            "cart": list(snapshot.get("cart") or []),
+            "cart_count": int(snapshot.get("cart_count") or 0),
+            "cart_total": float(snapshot.get("cart_total") or 0.0),
+            "message": " ".join(parts).strip(),
+        }
+        if unavailable_list:
+            out_next["unavailable"] = unavailable_list
+        if not_found_list:
+            out_next["not_found"] = not_found_list
+        if unfulfilled_notes:
+            out_next["unfulfilled_notes"] = unfulfilled_notes
+        if update_notes:
+            out_next["update_notes"] = update_notes
+        return out_next
+
+    # Queue complete: clear clarification state and return to categories if items were added
+    dest_screen = "categories" if added_items else origin_screen
+    dest_cat = None if added_items else origin_cat
+    dest_sec = None if added_items else origin_sec
     memory.clear_pending_clarification()
-    memory.update_screen_context(screen=origin_screen, category=origin_cat, section=origin_sec)
-    added_summary = ", ".join(f"{a['quantity']} {a['name']}" for a in added_items)
+    memory.update_screen_context(screen=dest_screen, category=dest_cat, section=dest_sec)
     total_val = float(snapshot.get("cart_total") or 0.0)
-    msg = f"Added {added_summary} to your cart (total ₹{total_val:.0f})."
+    if added_items:
+        added_summary = ", ".join(f"{a['quantity']} {a['name']}" for a in added_items)
+        msg = f"Added {added_summary} to your cart (total ₹{total_val:.0f})."
+    else:
+        msg = f"Your cart currently totals ₹{total_val:.0f}."
     if unfulfilled_notes:
         msg = f"{msg} {' '.join(unfulfilled_notes)}"
 
-    return {
+    out_done: Dict[str, Any] = {
         "success": True,
         "added_items": added_items,
         "clarification": None,
-        "screen": origin_screen,
-        "category_id": origin_cat,
-        "section_id": origin_sec,
+        "screen": dest_screen,
+        "category_id": dest_cat,
+        "section_id": dest_sec,
         "cart": list(snapshot.get("cart") or []),
         "cart_count": int(snapshot.get("cart_count") or 0),
         "cart_total": total_val,
         "message": msg,
     }
+    if unavailable_list:
+        out_done["unavailable"] = unavailable_list
+    if not_found_list:
+        out_done["not_found"] = not_found_list
+    if unfulfilled_notes:
+        out_done["unfulfilled_notes"] = unfulfilled_notes
+    if update_notes:
+        out_done["update_notes"] = update_notes
+    return out_done

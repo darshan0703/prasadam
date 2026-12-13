@@ -1,10 +1,13 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { Plus, Minus, Check, AlertCircle, ShoppingBag, ArrowLeft } from "lucide-react";
+import { Plus, Minus, Check, AlertCircle, ArrowLeft } from "lucide-react";
 import CompactHeader from "../components/CompactHeader";
 import CartSummaryDock from "../components/CartSummaryDock";
+import CartDrawer from "../components/CartDrawer";
+import IngredientMatchBadge from "../components/IngredientMatchBadge";
 import { useCart } from "../context/CartContext";
-import { findSectionById, MENU_GROUPS } from "../data/prasadamMenuStructure";
+import { useUIActionListener } from "../hooks/useUIActionListener";
+import { findSectionById } from "../data/prasadamMenuStructure";
 import { getMenuItemImage } from "../data/menuItemImageManifest";
 import { getSectionImage } from "../data/prasadamSectionImages";
 import { syncScreen } from "../services/screenService";
@@ -27,7 +30,8 @@ export function ProductPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
-  const { cart, total, clearCart, addToCart } = useCart();
+  const { addToCart, schedulePostFeedbackNavigation } = useCart();
+  const heroImgRef = useRef(null);
 
   // Route and context extraction
   const itemIdFromUrl = searchParams.get("id");
@@ -188,16 +192,24 @@ export function ProductPage() {
     setIsSubmitting(true);
     setAddError(null);
 
+    const imgEl = heroImgRef.current;
+    const rect = imgEl && typeof imgEl.getBoundingClientRect === "function"
+      ? imgEl.getBoundingClientRect()
+      : null;
+    const sourceRect = rect && rect.width > 0 && rect.height > 0 ? rect : null;
+
     try {
-      const result = await addToCart(product, quantity);
+      const result = await addToCart(product, quantity, { sourceRect });
       if (result && result.success) {
         setIsSubmitting(false);
         setJustAdded(true);
         isNavigatingRef.current = true;
-        // Brief visual confirmation before returning to origin
-        setTimeout(() => {
-          navigate(origin);
-        }, 350);
+        // Navigate to Categories after the add-to-cart feedback animation finishes
+        schedulePostFeedbackNavigation(() => navigate("/Categories"), {
+          signature: "post_add_categories",
+        });
+      } else if (result && result.pending) {
+        setIsSubmitting(false);
       } else {
         throw new Error("Unable to add item to tray. Please try again.");
       }
@@ -215,40 +227,33 @@ export function ProductPage() {
   }, [targetItemId]);
 
   // Voice action listener for in-page actions
-  useEffect(() => {
-    const handleVoiceUIAction = (event) => {
-      const { action, value, backendCartSynced } = event.detail || {};
-      if (!action) return;
+  useUIActionListener((event) => {
+    const { action, value, backendCartSynced } = event.detail || {};
+    if (!action) return;
 
-      const isAlreadySynced = Boolean(backendCartSynced || value?.backendCartSynced);
+    const isAlreadySynced = Boolean(backendCartSynced || value?.backendCartSynced);
 
-      if (action === "go_back") {
-        handleGoBack();
-      } else if (action === "add_to_cart") {
-        // Backend /message already mutated session_carts and CartContext.syncCart updated state.
-        if (isAlreadySynced) return;
-        handleAddToCart();
-      } else if (action === "set_quantity") {
-        const newQty = Number(value?.quantity ?? value);
-        if (newQty && newQty > 0 && (!value?.id || value.id === targetItemId)) {
-          setQuantity(newQty);
-        }
-      } else if (action === "increase_quantity") {
-        const delta = Number(value?.delta ?? value) || 1;
-        setQuantity((prev) => prev + delta);
-      } else if (action === "decrease_quantity") {
-        const delta = Number(value?.delta ?? value) || 1;
-        setQuantity((prev) => Math.max(1, prev - delta));
-      } else if (action === "open_cart") {
-        navigate("/cart", { state: { origin } });
+    if (action === "go_back") {
+      handleGoBack();
+    } else if (action === "add_to_cart") {
+      // Backend /message already mutated session_carts and CartContext.syncCart updated state.
+      if (isAlreadySynced) return;
+      handleAddToCart();
+    } else if (action === "set_quantity") {
+      const newQty = Number(value?.quantity ?? value);
+      if (newQty && newQty > 0 && (!value?.id || value.id === targetItemId)) {
+        setQuantity(newQty);
       }
-    };
-
-    window.addEventListener("kiosk-ui-action", handleVoiceUIAction);
-    return () => {
-      window.removeEventListener("kiosk-ui-action", handleVoiceUIAction);
-    };
-  }, [origin, targetItemId, product, quantity]);
+    } else if (action === "increase_quantity") {
+      const delta = Number(value?.delta ?? value) || 1;
+      setQuantity((prev) => prev + delta);
+    } else if (action === "decrease_quantity") {
+      const delta = Number(value?.delta ?? value) || 1;
+      setQuantity((prev) => Math.max(1, prev - delta));
+    } else if (action === "open_cart") {
+      navigate("/cart", { state: { origin } });
+    }
+  });
 
   // Total price calculation for this product
   const currentPrice = Number(product?.price) || 0;
@@ -302,6 +307,8 @@ export function ProductPage() {
             <div className="product-hero-showcase">
               <div className="product-image-frame">
                 <img
+                  ref={heroImgRef}
+                  data-product-image-id={product.id}
                   src={resolvedImage}
                   alt={product.name}
                   className="product-hero-image"
@@ -369,6 +376,16 @@ export function ProductPage() {
                   <span className="price-suffix">/-</span>
                 </div>
               </div>
+
+              {/* Backend-Provided Ingredient Status Indicator (no client-side guessing) */}
+              {(product.ingredient_match || product.ingredient_check) && (
+                <div className="product-ingredient-status-block">
+                  <IngredientMatchBadge
+                    match={product.ingredient_match || product.ingredient_check}
+                    showExplanation
+                  />
+                </div>
+              )}
 
               {/* Description (strictly optional, omitted when null) */}
               {product.description && (
@@ -474,90 +491,11 @@ export function ProductPage() {
       <CartSummaryDock onViewCart={() => setShowCartDrawer(true)} />
 
       {/* Cart Review Drawer / Modal */}
-      {showCartDrawer && (
-        <div className="cart-drawer-overlay" onClick={() => setShowCartDrawer(false)}>
-          <div
-            className="cart-drawer-content"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-label="Your Order Tray"
-          >
-            <div className="drawer-header">
-              <div className="drawer-title-group">
-                <h3 className="drawer-title">Your Order Tray</h3>
-                <span className="drawer-kannada" lang="kn">ನಿಮ್ಮ ಆಹಾರ ತಟ್ಟೆ</span>
-              </div>
-              <button
-                type="button"
-                className="drawer-close-btn"
-                onClick={() => setShowCartDrawer(false)}
-              >
-                ✕ Close
-              </button>
-            </div>
-
-            <div className="drawer-items-list">
-              {cart.length === 0 ? (
-                <div className="drawer-empty-state">
-                  <p>Your cart is empty.</p>
-                  <span>Select items from any menu section to build your order.</span>
-                </div>
-              ) : (
-                cart.map((item) => (
-                  <div key={item._uniqueKey || item.id} className="drawer-item-row">
-                    <div className="drawer-item-info">
-                      <span className="drawer-item-name">{item.name}</span>
-                      <span className="drawer-item-price">
-                        ₹ {item.price} × {item.quantity}
-                      </span>
-                    </div>
-                    <span className="drawer-item-subtotal">
-                      ₹ {(Number(item.price) || 0) * (Number(item.quantity) || 1)}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <div className="drawer-footer">
-              <div className="drawer-total-row">
-                <span>Total Amount / ಒಟ್ಟು:</span>
-                <strong>₹ {total.toLocaleString("en-IN")}/-</strong>
-              </div>
-              <div className="drawer-action-buttons">
-                <button
-                  type="button"
-                  className="drawer-clear-btn"
-                  onClick={clearCart}
-                  disabled={cart.length === 0}
-                >
-                  Clear Cart
-                </button>
-                <button
-                  type="button"
-                  className="drawer-continue-btn"
-                  onClick={() => setShowCartDrawer(false)}
-                >
-                  Continue Browsing
-                </button>
-                {cart.length > 0 && (
-                  <button
-                    type="button"
-                    className="drawer-checkout-btn"
-                    onClick={() => {
-                      setShowCartDrawer(false);
-                      navigate("/cart", { state: { origin } });
-                    }}
-                  >
-                    <span>Review & Pay</span>
-                    <span>→</span>
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <CartDrawer
+        open={showCartDrawer}
+        onClose={() => setShowCartDrawer(false)}
+        cartOrigin={origin}
+      />
     </div>
   );
 }

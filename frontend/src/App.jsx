@@ -1,5 +1,6 @@
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import { CartProvider } from "./context/CartContext";
+import AddToCartAnimation from "./components/AddToCartAnimation";
 import KioskViewport from "./components/KioskViewport";
 import Home from "./Pages/Home";
 import Categories from "./Pages/Categories";
@@ -19,6 +20,7 @@ function App() {
         <UIActionProvider>
           <VoiceConversationProvider>
             <KioskViewport>
+              <AddToCartAnimation />
               <Routes>
                 <Route path="/" element={<Home />} />
                 <Route path="/Categories" element={<Categories />} />

@@ -4,13 +4,13 @@ import {
   ShoppingBag,
   ShieldCheck,
   Mic,
-  Sparkles,
   Volume2,
   AlertCircle,
 } from "lucide-react";
 import { useCart } from "../context/CartContext";
 import { useVoiceConversation } from "../context/VoiceConversationProvider";
 import { unlockAudio } from "../services/voice/ttsService";
+import { getStoredSessionId } from "../services/sessionStorage";
 import "./CompactHeader.css";
 
 export function CompactHeader({
@@ -27,12 +27,10 @@ export function CompactHeader({
   let voiceState = "idle";
   let lastTranscript = "";
   let errorMessage = "";
-  let languagePreference = "AUTO";
   let speakingMessage = "";
-  let setLanguagePreference = () => {};
-  let startVoiceConversation = () => {};
-  let stopVoiceConversation = () => {};
-  let listenForCustomer = () => {};
+  let startVoiceConversation = () => { };
+  let stopVoiceConversation = () => { };
+  let listenForCustomer = () => { };
 
   try {
     const voiceContext = useVoiceConversation();
@@ -42,8 +40,6 @@ export function CompactHeader({
       lastTranscript = voiceContext.lastTranscript;
       speakingMessage = voiceContext.speakingMessage || "";
       errorMessage = voiceContext.errorMessage;
-      languagePreference = voiceContext.languagePreference || "AUTO";
-      setLanguagePreference = voiceContext.setLanguagePreference;
       startVoiceConversation = voiceContext.startVoiceConversation;
       stopVoiceConversation = voiceContext.stopVoiceConversation;
       listenForCustomer = voiceContext.listenForCustomer;
@@ -52,10 +48,7 @@ export function CompactHeader({
     // Graceful fallback if outside provider
   }
 
-  const sessionId =
-    (typeof window !== "undefined" &&
-      (sessionStorage.getItem("session_id") || localStorage.getItem("session_id"))) ||
-    "";
+  const sessionId = getStoredSessionId("");
 
   const shortSession = sessionId ? `${sessionId.slice(0, 8)}...` : "";
 
@@ -64,7 +57,10 @@ export function CompactHeader({
     if (!voiceActive) {
       startVoiceConversation();
     } else if (voiceState === "speaking") {
-      stopVoiceConversation();
+      stopVoiceConversation({
+        caller: "CompactHeader.handleVoiceButtonClick",
+        reason: "header_voice_button_while_speaking",
+      });
     } else if (voiceState === "idle" || voiceState === "error") {
       listenForCustomer();
     }
@@ -107,36 +103,8 @@ export function CompactHeader({
           </div>
         </div>
 
-        {/* Right: Language Selector, Voice Cashier, Pure Veg & Cart */}
+        {/* Right: English Voice Cashier, Pure Veg & Cart */}
         <div className="header-right-col">
-          {/* Compact 3-way Language Selector */}
-          <div className="header-lang-selector" role="group" aria-label="Language Mode">
-            <button
-              type="button"
-              className={`lang-pill-btn ${languagePreference === "AUTO" ? "active" : ""}`}
-              onClick={() => setLanguagePreference("AUTO")}
-              title="Automatic Language Detection / ಸ್ವಯಂಚಾಲಿತ ಭಾಷೆ"
-            >
-              AUTO
-            </button>
-            <button
-              type="button"
-              className={`lang-pill-btn ${languagePreference === "kn" ? "active" : ""}`}
-              onClick={() => setLanguagePreference("kn")}
-              title="Strict Kannada / ಕನ್ನಡ ಮಾತ್ರ"
-            >
-              ಕನ್ನಡ
-            </button>
-            <button
-              type="button"
-              className={`lang-pill-btn ${languagePreference === "en" ? "active" : ""}`}
-              onClick={() => setLanguagePreference("en")}
-              title="Strict English / English Only"
-            >
-              ENG
-            </button>
-          </div>
-
           {/* Voice AI Cashier Trigger Button */}
           <button
             type="button"
@@ -158,10 +126,10 @@ export function CompactHeader({
               {voiceState === "listening"
                 ? "Listening..."
                 : voiceState === "processing"
-                ? "Thinking..."
-                : voiceState === "speaking"
-                ? "Speaking..."
-                : "Voice Cashier"}
+                  ? "Thinking..."
+                  : voiceState === "speaking"
+                    ? "Speaking..."
+                    : "Voice Cashier"}
             </span>
           </button>
 
@@ -207,7 +175,7 @@ export function CompactHeader({
                 <span className="pill-message-text">
                   {lastTranscript
                     ? `Hearing you: "${lastTranscript}"`
-                    : "Cashier listening... Speak naturally (English or ಕನ್ನಡ)"}
+                    : "Cashier listening... Speak naturally"}
                 </span>
               </div>
             )}

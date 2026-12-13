@@ -8,7 +8,6 @@ Checks:
 5. Calls the FastAPI /tts endpoint and inspects status, headers, and payload
 """
 
-import sys
 import io
 import soundfile as sf
 from fastapi.testclient import TestClient

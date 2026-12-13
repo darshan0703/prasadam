@@ -336,48 +336,6 @@
 }
 
 /* ====================================================
-   Compact 3-Way Language Selector
-   ==================================================== */
-.header-lang-selector {
-  display: inline-flex;
-  align-items: center;
-  background: #ECE6D8;
-  border: 1.5px solid var(--accent-gold);
-  border-radius: 9999px;
-  padding: 3px;
-  gap: 2px;
-  box-shadow: 0 2px 8px rgba(12, 56, 35, 0.08);
-}
-
-.lang-pill-btn {
-  border: none;
-  background: transparent;
-  padding: 6px 14px;
-  border-radius: 9999px;
-  font-family: var(--font-sans);
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.5px;
-  color: var(--primary-green);
-  cursor: pointer;
-  transition: all 0.16s ease;
-  min-height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.lang-pill-btn:hover {
-  background: rgba(197, 160, 89, 0.2);
-}
-
-.lang-pill-btn.active {
-  background: linear-gradient(135deg, #1B3B2B 0%, #0C281B 100%);
-  color: #FAF7F0;
-  box-shadow: 0 2px 6px rgba(12, 56, 35, 0.25);
-}
-
-/* ====================================================
    Non-Invasive Floating Compact Voice Pill
    ==================================================== */
 .compact-voice-pill-bar {

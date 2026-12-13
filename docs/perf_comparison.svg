@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <rect width="980" height="560" fill="#0f172a" rx="12" />
+
+  <!-- Title -->
+  <text x="36" y="42" fill="#f8fafc" font-size="20" font-weight="700">Prasadam AI Cashier — Live /message Latency Across Optimization Experiments</text>
+  <text x="36" y="66" fill="#94a3b8" font-size="13">Apple M2 (8 cores, 24 GB Unified Memory) · Warm P50 / P95 End-to-End Latency (ms) &amp; Workload A/B POS Accuracy</text>
+
+  <!-- Legend -->
+  <rect x="36" y="84" width="14" height="14" rx="3" fill="#38bdf8" />
+  <text x="56" y="96" fill="#cbd5e1" font-size="12">Warm P50 (ms)</text>
+  <rect x="166" y="84" width="14" height="14" rx="3" fill="#818cf8" />
+  <text x="186" y="96" fill="#cbd5e1" font-size="12">Workload B Complex P50 (ms)</text>
+  <line x1="382" y1="91" x2="412" y2="91" stroke="#22c55e" stroke-width="2.5" stroke-dasharray="6,4" />
+  <text x="420" y="96" fill="#4ade80" font-size="12" font-weight="600">2,000 ms Target</text>
+  <rect x="546" y="84" width="14" height="14" rx="3" fill="#ef4444" opacity="0.85" />
+  <text x="566" y="96" fill="#fca5a5" font-size="12">Accuracy Gate Fail (Rejected as Primary)</text>
+
+  <!-- Chart Area (log/segmented scale notes: capped visual bar + exact labels) -->
+  <!-- Wait: linear up to 10,000 ms with broken axis indicator for 27,449 ms Baseline -->
+  <g transform="translate(270, 130)">
+    <!-- Gridlines (0 to 10,000 ms = 500 px => 0.05 px/ms) -->
+    <line x1="0" y1="0" x2="0" y2="360" stroke="#334155" stroke-width="1" />
+    <line x1="100" y1="0" x2="100" y2="360" stroke="#22c55e" stroke-width="2" stroke-dasharray="6,4" />
+    <line x1="200" y1="0" x2="200" y2="360" stroke="#1e293b" stroke-width="1" />
+    <line x1="300" y1="0" x2="300" y2="360" stroke="#1e293b" stroke-width="1" />
+    <line x1="400" y1="0" x2="400" y2="360" stroke="#1e293b" stroke-width="1" />
+    <line x1="500" y1="0" x2="500" y2="360" stroke="#1e293b" stroke-width="1" />
+
+    <!-- X Axis Labels -->
+    <text x="0" y="382" fill="#94a3b8" font-size="11" text-anchor="middle">0 ms</text>
+    <text x="100" y="382" fill="#4ade80" font-size="11" font-weight="700" text-anchor="middle">2,000 ms Target</text>
+    <text x="200" y="382" fill="#94a3b8" font-size="11" text-anchor="middle">4,000 ms</text>
+    <text x="300" y="382" fill="#94a3b8" font-size="11" text-anchor="middle">6,000 ms</text>
+    <text x="400" y="382" fill="#94a3b8" font-size="11" text-anchor="middle">8,000 ms</text>
+    <text x="500" y="382" fill="#94a3b8" font-size="11" text-anchor="middle">10,000+ ms</text>
+
+    <!-- Row 1: Baseline exp01 (broken scale bar to 500px) -->
+    <text x="-14" y="22" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="end">exp01 Baseline (LM Studio 4B)</text>
+    <text x="-14" y="37" fill="#94a3b8" font-size="10.5" text-anchor="end">Uncached Prefix · 2.25 rds · 100% acc</text>
+    <rect x="0" y="8" width="520" height="14" rx="3" fill="#475569" />
+    <polygon points="480,6 490,24 496,24 486,6" fill="#0f172a" />
+    <polygon points="492,6 502,24 508,24 498,6" fill="#0f172a" />
+    <text x="528" y="19" fill="#e2e8f0" font-size="11.5" font-weight="700">27,448.9 ms (P95 37,481.1)</text>
+    <rect x="0" y="25" width="520" height="12" rx="3" fill="#64748b" />
+    <text x="528" y="35" fill="#cbd5e1" font-size="11">WB: 28,583.4 ms</text>
+
+    <!-- Row 2: exp02b llama-server 2-round -->
+    <text x="-14" y="78" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="end">exp02b llama-server 4B (2-round)</text>
+    <text x="-14" y="93" fill="#94a3b8" font-size="10.5" text-anchor="end">93.4% KV Cache · 15.0 tok/s · 3/4 WB</text>
+    <rect x="0" y="64" width="510" height="14" rx="3" fill="#38bdf8" opacity="0.6" />
+    <text x="518" y="75" fill="#bae6fd" font-size="11.5">10,389.3 ms</text>
+    <rect x="0" y="81" width="520" height="12" rx="3" fill="#818cf8" opacity="0.6" />
+    <text x="528" y="91" fill="#c7d2fe" font-size="11">WB: 22,766.4 ms</text>
+
+    <!-- Row 3: exp05b LM Studio Tuned -->
+    <text x="-14" y="134" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="end">exp05b LM Studio 4B (Tuned)</text>
+    <text x="-14" y="149" fill="#94a3b8" font-size="10.5" text-anchor="end">1-round fast reply · 16/16 (100% acc)</text>
+    <rect x="0" y="120" width="181.1" height="14" rx="3" fill="#38bdf8" />
+    <text x="188" y="131" fill="#e2e8f0" font-size="11.5" font-weight="600">3,621.4 ms (P95 4,899.1 · 7.58x)</text>
+    <rect x="0" y="137" width="343.4" height="12" rx="3" fill="#818cf8" />
+    <text x="350" y="147" fill="#c7d2fe" font-size="11">WB: 6,868.1 ms</text>
+
+    <!-- Row 4: exp08b llama-server 4B Solo (rep 3) -->
+    <text x="-14" y="190" fill="#f1f5f9" font-size="12" font-weight="600" text-anchor="end">exp08b llama-server 4B Solo (rep=3)</text>
+    <text x="-14" y="205" fill="#94a3b8" font-size="10.5" text-anchor="end">exp08 (rep=2): 3,012.2 ms · 20/20 (100%)</text>
+    <rect x="0" y="176" width="166.7" height="14" rx="3" fill="#38bdf8" />
+    <text x="174" y="187" fill="#e2e8f0" font-size="11.5" font-weight="600">3,333.1 ms (P95 4,425.4 · 8.24x)</text>
+    <rect x="0" y="193" width="307.7" height="12" rx="3" fill="#818cf8" />
+    <text x="315" y="203" fill="#c7d2fe" font-size="11">WB: 6,153.1 ms</text>
+
+    <!-- Row 5: exp11 / exp11b Speculative 4B + 0.8B (Recommended) -->
+    <text x="-14" y="246" fill="#4ade80" font-size="12" font-weight="700" text-anchor="end">exp11 Speculative 4B + 0.8B Draft</text>
+    <text x="-14" y="261" fill="#86efac" font-size="10.5" text-anchor="end">exp11b post-fix: 3,318.1 ms · 20/20 (100%)</text>
+    <rect x="0" y="232" width="151.5" height="14" rx="3" fill="#22c55e" />
+    <text x="159" y="243" fill="#bbf7d0" font-size="11.5" font-weight="700">3,029.2 ms (P95 4,130.1 · 9.06x)</text>
+    <rect x="0" y="249" width="242.5" height="12" rx="3" fill="#818cf8" />
+    <text x="250" y="259" fill="#c7d2fe" font-size="11" font-weight="600">WB: 4,850.9 ms (exp11b: 5,855.1)</text>
+
+    <!-- Row 6: exp12 Qwen3.5-2B (Under 2s, Failed Accuracy Gate) -->
+    <text x="-14" y="302" fill="#fca5a5" font-size="12" font-weight="600" text-anchor="end">exp12 llama-server 2B (Rejected)</text>
+    <text x="-14" y="317" fill="#f87171" font-size="10.5" text-anchor="end">exp10: 1,287.2 ms · Failed WB 3/4 Accuracy</text>
+    <rect x="0" y="288" width="68.5" height="14" rx="3" fill="#ef4444" />
+    <text x="76" y="299" fill="#fecaca" font-size="11.5" font-weight="600">1,369.2 ms (P95 1,994.3)</text>
+    <rect x="0" y="305" width="144.4" height="12" rx="3" fill="#f87171" opacity="0.7" />
+    <text x="152" y="315" fill="#fca5a5" font-size="11">WB: 2,888.9 ms (3/4 Fail)</text>
+  </g>
+
+  <!-- Footer Note -->
+  <text x="36" y="542" fill="#64748b" font-size="11">Note: Benchmark suite executed on live FastAPI /message + /perf/trace endpoints. Best 100%-accurate Turn-1 orders reached 1,714.8–2,198.7 ms (exp11).</text>
+</svg>

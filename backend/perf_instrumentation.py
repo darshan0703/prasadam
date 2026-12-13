@@ -18,6 +18,9 @@ import json
 import uuid
 import time
 import logging
+import resource
+import subprocess
+import sys
 import threading
 import contextvars
 from collections import OrderedDict
@@ -37,11 +40,11 @@ def is_perf_enabled() -> bool:
 
 
 def is_perf_verbose() -> bool:
-    """Controls per-span structured JSON log lines (enabled by default when perf is on)."""
+    """Controls per-span structured JSON log lines (disabled by default; enable via PRASADAM_PERF_VERBOSE=true)."""
     if not is_perf_enabled():
         return False
-    raw = os.getenv("PRASADAM_PERF_VERBOSE", "true").strip().lower()
-    return raw not in {"0", "false", "no", "off", "disabled"}
+    raw = os.getenv("PRASADAM_PERF_VERBOSE", "false").strip().lower()
+    return raw in {"1", "true", "yes", "on", "enabled"}
 
 
 def generate_interaction_id() -> str:
@@ -54,6 +57,48 @@ def sanitize_interaction_id(raw_id: Optional[str]) -> str:
         return generate_interaction_id()
     safe = "".join(ch for ch in candidate if ch.isalnum() or ch in "-_")
     return safe or generate_interaction_id()
+
+
+def _sample_memory_mb() -> Dict[str, Optional[float]]:
+    """Samples backend RSS (in MB) cleanly, plus optional local inference engine RSS."""
+    out: Dict[str, Optional[float]] = {}
+    try:
+        maxrss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        # macOS reports ru_maxrss in bytes; Linux reports KiB.
+        out["backend_rss_mb"] = round(maxrss / (1024.0 * 1024.0) if sys.platform == "darwin" else maxrss / 1024.0, 2)
+    except Exception:
+        out["backend_rss_mb"] = None
+
+    raw_mem = os.getenv("PRASADAM_PERF_MEMORY", "false").strip().lower()
+    if raw_mem in {"1", "true", "yes", "on"}:
+        try:
+            ps_out = subprocess.check_output(
+                ["ps", "-axo", "rss=,comm="],
+                text=True,
+                timeout=1.5,
+            )
+            llama_kb = 0.0
+            lmstudio_kb = 0.0
+            for line in ps_out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) != 2:
+                    continue
+                try:
+                    kb = float(parts[0])
+                except ValueError:
+                    continue
+                comm = parts[1].lower()
+                if "llama-server" in comm:
+                    llama_kb += kb
+                elif "lm studio" in comm or "llm_engine" in comm or ".lmstudio/" in comm:
+                    lmstudio_kb += kb
+            if llama_kb > 0:
+                out["llama_server_rss_mb"] = round(llama_kb / 1024.0, 1)
+            if lmstudio_kb > 0:
+                out["lm_studio_rss_mb"] = round(lmstudio_kb / 1024.0, 1)
+        except Exception:
+            pass
+    return out
 
 
 def _now_iso() -> str:
@@ -326,14 +371,47 @@ class InteractionPerfRecord:
             audio_delivery_backend_ms = round(self.stage_totals_ms.get("audio_delivery", 0.0), 3)
 
             message_ep_ms = round(
-                sum(float(e["duration_ms"]) for e in self.endpoints if e["path"] == "/message"),
+                sum(
+                    float(e["duration_ms"])
+                    for e in self.endpoints
+                    if e["path"] in {"/message", "/message/stream"}
+                ),
+                3,
+            )
+            stt_ep_ms = round(
+                sum(float(e["duration_ms"]) for e in self.endpoints if e["path"] == "/stt"),
                 3,
             )
             tts_ep_ms = round(
                 sum(float(e["duration_ms"]) for e in self.endpoints if e["path"] == "/tts"),
                 3,
             )
-            total_backend_processing_ms = round(message_ep_ms + tts_ep_ms + stt_total_ms, 3)
+            effective_stt_ms = stt_ep_ms if stt_ep_ms > 0 else stt_total_ms
+            total_backend_processing_ms = round(message_ep_ms + tts_ep_ms + effective_stt_ms, 3)
+            pos_execution_ms = round(tool_total_ms + cart_total_ms + match_total_ms, 3)
+
+            llm_round_totals: "OrderedDict[str, float]" = OrderedDict()
+            for idx, call in enumerate(self.llm_calls, start=1):
+                raw_round = call.get("round")
+                round_key = str(raw_round) if raw_round is not None else str(idx)
+                llm_round_totals[round_key] = round(
+                    llm_round_totals.get(round_key, 0.0) + float(call.get("duration_ms", 0.0)),
+                    3,
+                )
+            llm_rounds_breakdown = [
+                {"round": k, "duration_ms": v}
+                for k, v in llm_round_totals.items()
+            ]
+            tts_first_vals = [
+                float(t["tts_first_audio_ms"])
+                for t in self.tts_syntheses
+                if t.get("tts_first_audio_ms") is not None
+            ]
+            tts_first_audio_ms = round(tts_first_vals[0], 3) if tts_first_vals else (
+                round(float(self.tts_syntheses[0].get("duration_ms") or 0.0), 3)
+                if self.tts_syntheses
+                else None
+            )
 
             # Identify slowest atomic operation across all recorded leaf spans (excluding aggregate wrappers)
             leaf_candidates = [
@@ -352,8 +430,42 @@ class InteractionPerfRecord:
             output_tokens = sum(int(c.get("output_tokens") or 0) for c in self.llm_calls)
             reasoning_tokens = sum(int(c.get("reasoning_tokens") or 0) for c in self.llm_calls)
             total_tokens = sum(int(c.get("total_tokens") or 0) for c in self.llm_calls)
+            llm_prep_ms = round(sum(float(c.get("prep_ms") or 0.0) for c in self.llm_calls), 3)
+            ttft_vals = [float(c["ttft_ms"]) for c in self.llm_calls if c.get("ttft_ms") is not None]
+            prefill_vals = [float(c["prefill_ms"]) for c in self.llm_calls if c.get("prefill_ms") is not None]
+            decode_vals = [float(c["decode_ms"]) for c in self.llm_calls if c.get("decode_ms") is not None]
+            prompt_tps_vals = [float(c["prompt_tok_per_s"]) for c in self.llm_calls if c.get("prompt_tok_per_s") is not None]
+            gen_tps_vals = [float(c["gen_tok_per_s"]) for c in self.llm_calls if c.get("gen_tok_per_s") is not None]
+            first_ttft_ms = round(ttft_vals[0], 3) if ttft_vals else None
+            total_prefill_ms = round(sum(prefill_vals), 3) if prefill_vals else None
+            total_decode_ms = round(sum(decode_vals), 3) if decode_vals else None
+            uncached_prompt_tokens = max(0, prompt_tokens - cached_tokens)
+            avg_prompt_tps = (
+                round(sum(prompt_tps_vals) / len(prompt_tps_vals), 2)
+                if prompt_tps_vals
+                else (
+                    round(uncached_prompt_tokens / (total_prefill_ms / 1000.0), 2)
+                    if total_prefill_ms and total_prefill_ms > 0 and uncached_prompt_tokens > 0
+                    else None
+                )
+            )
+            avg_gen_tps = (
+                round(sum(gen_tps_vals) / len(gen_tps_vals), 2)
+                if gen_tps_vals
+                else (
+                    round(output_tokens / (total_decode_ms / 1000.0), 2)
+                    if total_decode_ms and total_decode_ms > 0 and output_tokens > 0
+                    else None
+                )
+            )
+            draft_rounds_total = sum(int(c.get("draft_rounds") or 0) for c in self.llm_calls)
+            draft_n_total = sum(int(c.get("draft_n") or 0) for c in self.llm_calls)
+            draft_acc_total = sum(int(c.get("draft_n_accepted") or 0) for c in self.llm_calls)
+            draft_kinds = sorted({str(c.get("draft_kind")) for c in self.llm_calls if c.get("draft_kind")})
+            request_prep_ms = round(validation_ms + context_load_ms + llm_prep_ms, 3)
             llm_rounds, tool_calling_rounds = self._compute_round_counts()
             provider_provenance = self._build_provider_provenance()
+            memory_mb = _sample_memory_mb()
 
             return {
                 "interaction_id": self.interaction_id,
@@ -363,33 +475,55 @@ class InteractionPerfRecord:
                 "stages_ms": {
                     "request_validation": validation_ms,
                     "context_load": context_load_ms,
+                    "request_prep": request_prep_ms,
                     "llm_processing": llm_total_ms,
+                    "llm_prefill": total_prefill_ms,
+                    "llm_decode": total_decode_ms,
+                    "ttft_first_call": first_ttft_ms,
                     "tool_execution": tool_total_ms,
                     "database_operations": db_total_ms,
                     "product_matching": match_total_ms,
                     "cart_modification": cart_total_ms,
+                    "pos_execution": pos_execution_ms,
                     "response_generation": response_gen_ms,
                     "response_serialization": serialization_ms,
+                    "tts_first_audio": tts_first_audio_ms,
                     "tts_synthesis": tts_total_ms,
                     "audio_delivery_backend": audio_delivery_backend_ms,
                     "stt_backend": stt_total_ms,
+                    "stt_endpoint_total": stt_ep_ms,
                     "message_endpoint_total": message_ep_ms,
                     "tts_endpoint_total": tts_ep_ms,
                     "total_backend_processing": total_backend_processing_ms,
                 },
+                "mtp_stats": {
+                    "draft_kind": draft_kinds[0] if len(draft_kinds) == 1 else (",".join(draft_kinds) if draft_kinds else None),
+                    "draft_rounds": draft_rounds_total,
+                    "draft_n": draft_n_total,
+                    "draft_n_accepted": draft_acc_total,
+                    "draft_accept_rate": round(draft_acc_total / draft_n_total, 4) if draft_n_total > 0 else None,
+                },
                 "llm_calls": list(self.llm_calls),
                 "llm_call_count": len(self.llm_calls),
                 "llm_rounds": llm_rounds,
+                "llm_rounds_breakdown": llm_rounds_breakdown,
                 "tool_calling_rounds": tool_calling_rounds,
                 "llm_models": models_used,
                 "provider_provenance": provider_provenance,
                 "token_usage": {
                     "prompt_tokens": prompt_tokens,
                     "cached_tokens": cached_tokens,
+                    "uncached_prompt_tokens": uncached_prompt_tokens,
                     "output_tokens": output_tokens,
                     "reasoning_tokens": reasoning_tokens,
                     "total_tokens": total_tokens,
                 },
+                "throughput": {
+                    "prompt_tok_per_s": avg_prompt_tps,
+                    "gen_tok_per_s": avg_gen_tps,
+                    "cache_hit_ratio": round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0,
+                },
+                "memory_mb": memory_mb,
                 "tool_calls": list(self.tool_calls),
                 "tool_call_count": len(self.tool_calls),
                 "db_queries": list(self.db_queries),
@@ -448,6 +582,60 @@ class InteractionPerfRecord:
                 f"fallback_attempted={prov.get('fallback_attempted')} "
                 f"fallback_provider={prov.get('fallback_provider')}"
             )
+        return "\n".join(lines)
+
+    def format_performance_summary(self) -> str:
+        """Formats one concise per-turn backend performance block for console logging."""
+        s = self.summarize()
+        st = s["stages_ms"]
+        stt_val = st["stt_backend"] if self.stt_calls else (st.get("stt_endpoint_total") or 0.0)
+        stt_str = f"{round(stt_val)} ms" if (self.stt_calls or stt_val > 0) else "N/A"
+
+        lines = [
+            f"[PRASADAM PERFORMANCE] Turn: {self.interaction_id}",
+            "Frontend → Backend: N/A",
+            f"STT: {stt_str}",
+        ]
+        breakdown = s.get("llm_rounds_breakdown") or []
+        rounds_map = {str(item.get("round") or ""): float(item.get("duration_ms") or 0.0) for item in breakdown}
+        lines.append(f"LLM Round 1: {round(rounds_map['1'])} ms" if "1" in rounds_map else "LLM Round 1: N/A")
+        lines.append(f"LLM Round 2: {round(rounds_map['2'])} ms" if "2" in rounds_map else "LLM Round 2: N/A")
+        for item in breakdown:
+            rlabel = str(item.get("round") or "")
+            if rlabel not in {"1", "2"}:
+                dur = round(float(item.get("duration_ms") or 0.0))
+                heading = f"LLM Round {rlabel}" if rlabel.isdigit() else f"LLM Round ({rlabel})"
+                lines.append(f"{heading}: {dur} ms")
+        lines.append(
+            f"LLM Total: {round(st['llm_processing'])} ms" if s["llm_call_count"] > 0 else "LLM Total: N/A"
+        )
+
+        pos_ms = st["tool_execution"] if s["tool_call_count"] > 0 else st["cart_modification"]
+        pos_str = f"{round(pos_ms)} ms" if (s["tool_call_count"] > 0 or pos_ms > 0) else "N/A"
+        lines.append(f"POS / Tools: {pos_str}")
+        lines.append(f"Backend Total: {round(st['total_backend_processing'])} ms")
+
+        tts_groups: "OrderedDict[tuple[str, str], float]" = OrderedDict()
+        lang_map = {"en": "English", "kn": "Kannada", "hi": "Hindi"}
+        eng_map = {"kokoro": "Kokoro", "google-cloud-tts": "Google", "macos-say": "macOS Say"}
+        for t in s.get("tts_syntheses") or []:
+            raw_lang = str(t.get("lang") or "en").strip().lower()
+            raw_eng = str(t.get("engine") or "unknown").strip().lower()
+            lang_lbl = lang_map.get(raw_lang, raw_lang.upper())
+            eng_lbl = eng_map.get(raw_eng, str(t.get("engine") or "unknown"))
+            k = (lang_lbl, eng_lbl)
+            tts_groups[k] = tts_groups.get(k, 0.0) + float(t.get("duration_ms") or 0.0)
+
+        kokoro_ms = tts_groups.get(("English", "Kokoro"))
+        google_ms = tts_groups.get(("Kannada", "Google"))
+        lines.append(f"TTS English / Kokoro: {round(kokoro_ms)} ms" if kokoro_ms is not None else "TTS English / Kokoro: N/A")
+        lines.append(f"TTS Kannada / Google: {round(google_ms)} ms" if google_ms is not None else "TTS Kannada / Google: N/A")
+        for (lang_lbl, eng_lbl), dur_ms in tts_groups.items():
+            if (lang_lbl, eng_lbl) not in {("English", "Kokoro"), ("Kannada", "Google")}:
+                lines.append(f"TTS {lang_lbl} / {eng_lbl}: {round(dur_ms)} ms")
+
+        lines.append("Backend → Frontend: N/A")
+        lines.append("Total → Audio Playback: N/A")
         return "\n".join(lines)
 
 
@@ -593,7 +781,12 @@ def _compact_llm_call_entry(c: Dict[str, Any]) -> Dict[str, Any]:
         "provider": c.get("provider"),
         "model": c.get("model"),
         "duration_ms": c.get("duration_ms"),
+        "prep_ms": c.get("prep_ms"),
         "http_ms": c.get("http_ms"),
+        "prefill_ms": c.get("prefill_ms"),
+        "decode_ms": c.get("decode_ms"),
+        "prompt_tok_per_s": c.get("prompt_tok_per_s"),
+        "gen_tok_per_s": c.get("gen_tok_per_s"),
         "prompt_tokens": c.get("prompt_tokens"),
         "cached_tokens": c.get("cached_tokens", 0),
         "output_tokens": c.get("output_tokens"),
@@ -610,6 +803,13 @@ def _compact_llm_call_entry(c: Dict[str, Any]) -> Dict[str, Any]:
     }
     if c.get("ttft_ms") is not None:
         item["ttft_ms"] = c.get("ttft_ms")
+    if c.get("draft_kind") is not None:
+        item["draft_kind"] = c.get("draft_kind")
+        item["draft_rounds"] = c.get("draft_rounds")
+        item["draft_n"] = c.get("draft_n")
+        item["draft_n_accepted"] = c.get("draft_n_accepted")
+    if c.get("exposed_tools") is not None:
+        item["exposed_tools"] = c.get("exposed_tools")
     return item
 
 
@@ -626,6 +826,7 @@ def build_compact_header_payload(rec: InteractionPerfRecord, endpoint_path: str)
         "stages_ms": st,
         "llm_call_count": s["llm_call_count"],
         "llm_rounds": s["llm_rounds"],
+        "llm_rounds_breakdown": s.get("llm_rounds_breakdown", []),
         "tool_calling_rounds": s["tool_calling_rounds"],
         "provider_provenance": s["provider_provenance"],
         "llm_calls": [_compact_llm_call_entry(c) for c in s["llm_calls"]],
@@ -640,6 +841,7 @@ def build_compact_header_payload(rec: InteractionPerfRecord, endpoint_path: str)
                 "voice": t.get("voice"),
                 "lang": t.get("lang"),
                 "duration_ms": t.get("duration_ms"),
+                "tts_first_audio_ms": t.get("tts_first_audio_ms"),
                 "cache_hit": t.get("cache_hit"),
                 "audio_bytes": t.get("audio_bytes"),
                 "provider_http_ms": t.get("provider_http_ms"),
@@ -648,7 +850,47 @@ def build_compact_header_payload(rec: InteractionPerfRecord, endpoint_path: str)
             for t in s["tts_syntheses"]
         ],
         "token_usage": s["token_usage"],
+        "mtp_stats": s.get("mtp_stats", {}),
+        "turn_meta": {
+            k: s["turn_meta"].get(k)
+            for k in ("pre_stream_setup_ms", "stream_iter_ms")
+            if s["turn_meta"].get(k) is not None
+        },
         "slowest_operation": s["slowest_operation"],
         "notes": s["notes"],
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def log_sla_breach_if_needed(
+    *,
+    interaction_id: str,
+    first_audio_ms: float,
+    threshold_ms: float = 3000.0,
+    stages_ms: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Logs the exact bottleneck stage(s) whenever customer-perceived first audio exceeds 3s."""
+    if first_audio_ms <= threshold_ms:
+        return False
+    stages = dict(stages_ms or {})
+    ranked = sorted(
+        (
+            (k, float(v))
+            for k, v in stages.items()
+            if isinstance(v, (int, float))
+            and k not in {"total_backend_processing", "message_endpoint_total", "tts_endpoint_total"}
+            and float(v) > 0
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    top_str = ", ".join(f"{k}={v:.1f}ms" for k, v in ranked[:4]) or "unknown"
+    perf_logger.warning(
+        "[PERF_SLA_BREACH] interaction=%s first_audio_ms=%.1f target_ms=%.1f exceeded_by=%.1fms top_stages=[%s]",
+        interaction_id,
+        first_audio_ms,
+        threshold_ms,
+        first_audio_ms - threshold_ms,
+        top_str,
+    )
+    return True

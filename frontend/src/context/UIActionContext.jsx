@@ -1,5 +1,6 @@
 import { createContext, useContext, useCallback } from "react";
 import { recordAuxPerfCall } from "../utils/perfTracker";
+import { isVoiceDebugEnabled } from "../services/voice/voiceLogger";
 
 const UIActionContext = createContext(null);
 
@@ -8,7 +9,9 @@ export function UIActionProvider({ children }) {
     if (typeof window === "undefined") return;
 
     const t0 = typeof performance !== "undefined" ? performance.now() : 0;
-    console.log("EXECUTING KIOSK UI ACTION:", action, value);
+    if (isVoiceDebugEnabled()) {
+      console.log("EXECUTING KIOSK UI ACTION:", action, value);
+    }
 
     window.dispatchEvent(
       new CustomEvent("kiosk-ui-action", {

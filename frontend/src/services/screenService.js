@@ -4,6 +4,7 @@
  */
 
 import { getActiveInteractionId, recordAuxPerfCall } from "../utils/perfTracker";
+import { getStoredSessionId } from "./sessionStorage";
 
 let screenSyncSeq = 0;
 let latestAcceptedSeq = 0;
@@ -21,17 +22,8 @@ function checkSession(sessionId) {
   }
 }
 
-export function resetScreenSyncSeq() {
-  screenSyncSeq = 0;
-  latestAcceptedSeq = 0;
-  inFlightRequests.clear();
-}
-
 export function syncScreen(screen, extra = {}) {
-  const sessionId =
-    (typeof window !== "undefined" &&
-      (sessionStorage.getItem("session_id") || localStorage.getItem("session_id"))) ||
-    "default";
+  const sessionId = getStoredSessionId("default");
   checkSession(sessionId);
 
   const seq = ++screenSyncSeq;

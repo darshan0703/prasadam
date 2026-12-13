@@ -15,7 +15,7 @@ ASSET_MENU_ITEMS = os.path.join(BASE_DIR, "frontend/src/assets/images/menu-items
 
 # Add backend directory to sys.path
 sys.path.insert(0, os.path.join(BASE_DIR, "backend"))
-from menu_data import SECTION_ITEMS_DB, REVIEW_ITEMS_DB
+from menu_data import SECTION_ITEMS_DB
 
 def audit_menu_images():
     print("==================================================================")

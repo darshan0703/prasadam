@@ -1,9 +1,10 @@
 import { useState, useEffect } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Check, Clock, Utensils, ArrowRight, ShieldCheck } from "lucide-react";
+import { Check, Clock, Utensils, ArrowRight } from "lucide-react";
 import CompactHeader from "../components/CompactHeader";
 import { useVoiceConversation } from "../context/VoiceConversationProvider";
 import { syncScreen } from "../services/screenService";
+import { clearStoredSessionId } from "../services/sessionStorage";
 import "./OrderCompletePage.css";
 import "./Categories.css";
 
@@ -25,7 +26,10 @@ export function OrderCompletePage() {
 
   useEffect(() => {
     syncScreen("order_complete");
-    stopVoiceConversation();
+    stopVoiceConversation({
+      caller: "OrderCompletePage.useEffect",
+      reason: "order_complete_mount",
+    });
   }, [stopVoiceConversation]);
 
   const order = location.state?.order || null;
@@ -51,15 +55,9 @@ export function OrderCompletePage() {
 
   const handleStartNewOrder = () => {
     // Retire completed session tokens
+    clearStoredSessionId({ clearGreetingMarker: true });
     if (typeof window !== "undefined") {
-      const oldSessionId =
-        sessionStorage.getItem("session_id") || localStorage.getItem("session_id");
-      if (oldSessionId) {
-        sessionStorage.removeItem(`kiosk_greeting_played_${oldSessionId}`);
-      }
-      sessionStorage.removeItem("session_id");
       sessionStorage.removeItem("prasadam_kiosk_cart");
-      localStorage.removeItem("session_id");
     }
     if (typeof resetGreetingState === "function") {
       resetGreetingState();

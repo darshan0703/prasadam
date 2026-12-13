@@ -1,9 +1,13 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { Plus, Minus, Check, Clock, Info, Sparkles, AlertCircle } from "lucide-react";
+import { Plus, Minus, Check, Clock, Info, AlertCircle } from "lucide-react";
 import { useCart } from "../context/CartContext";
 import { getSectionImage } from "../data/prasadamSectionImages";
 import { getMenuItemImage } from "../data/menuItemImageManifest";
+import {
+  useMenuDiscoveryScroll,
+  markProductDetailNavigation,
+} from "../hooks/useMenuDiscoveryScroll";
 import defaultFallbackImg from "../assets/images/prasadam_hero.jpg";
 import "./SectionItemsView.css";
 
@@ -22,11 +26,14 @@ import "./SectionItemsView.css";
 export function SectionItemsView({ section }) {
   const navigate = useNavigate();
   const location = useLocation();
-  const { cart, addItem, updateQuantity } = useCart();
+  const { cart, addToCart, updateQuantity, pendingItemIds, schedulePostFeedbackNavigation } = useCart();
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [activeFilter, setActiveFilter] = useState("all");
   const [justAddedId, setJustAddedId] = useState(null);
+  const [cardErrors, setCardErrors] = useState({});
+  const itemImageRefs = useRef({});
+  const scrollContainerRef = useRef(null);
 
   // Fallback section image
   const sectionFallbackImg = useMemo(() => {
@@ -95,16 +102,44 @@ export function SectionItemsView({ section }) {
     );
   }, [items, activeFilter]);
 
-  // Handle Add to Cart
-  const handleAddToCart = (e, item) => {
+  // Handle confirmation-first Add to Cart with coordinate capture
+  const handleAddToCart = async (e, item) => {
     e.stopPropagation();
     if (item.available === false || item.is_available === false) return;
+    if (pendingItemIds?.[item.id]) return;
 
-    addItem(item, 1);
-    setJustAddedId(item.id);
-    setTimeout(() => {
-      setJustAddedId(null);
-    }, 1200);
+    setCardErrors((prev) => {
+      if (!prev[item.id]) return prev;
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+
+    const imgEl = itemImageRefs.current[item.id];
+    const rect = imgEl && typeof imgEl.getBoundingClientRect === "function"
+      ? imgEl.getBoundingClientRect()
+      : null;
+    const sourceRect = rect && rect.width > 0 && rect.height > 0 ? rect : null;
+
+    try {
+      const result = await addToCart(item, 1, { sourceRect });
+      if (result && result.success) {
+        setJustAddedId(item.id);
+        setTimeout(() => {
+          setJustAddedId((curr) => (curr === item.id ? null : curr));
+        }, 1200);
+        if (typeof schedulePostFeedbackNavigation === "function") {
+          schedulePostFeedbackNavigation(() => navigate("/Categories"), {
+            signature: "post_add_categories",
+          });
+        }
+      }
+    } catch (err) {
+      setCardErrors((prev) => ({
+        ...prev,
+        [item.id]: err?.message || "Unable to add item. Please try again.",
+      }));
+    }
   };
 
   // Handle Stepper Increment
@@ -124,6 +159,7 @@ export function SectionItemsView({ section }) {
 
   // Open dedicated Product Details Page preserving originating menu route and section
   const handleOpenProduct = (item) => {
+    markProductDetailNavigation(section?.id);
     const origin = `${location.pathname}${location.search}`;
     navigate(`/product?id=${encodeURIComponent(item.id)}`, {
       state: {
@@ -135,10 +171,22 @@ export function SectionItemsView({ section }) {
     });
   };
 
+  useMenuDiscoveryScroll({
+    containerRef: scrollContainerRef,
+    sectionId: section?.id,
+    ready: Boolean(section?.id && !loading && displayedItems.length > 0),
+    isEmpty: Boolean(section?.id && !loading && displayedItems.length === 0),
+  });
+
   if (!section) return null;
 
   return (
-    <div className="section-items-container" role="region" aria-label={`${section.canonicalName} Menu Items`}>
+    <div
+      ref={scrollContainerRef}
+      className="section-items-container"
+      role="region"
+      aria-label={`${section.canonicalName} Menu Items`}
+    >
       {/* Dynamic Subcategory Banner */}
       <header className="section-header-banner">
         <div className="section-badge-row">
@@ -205,9 +253,11 @@ export function SectionItemsView({ section }) {
       ) : displayedItems.length > 0 ? (
         <div className="compact-menu-grid" role="grid" aria-label={`${section.canonicalName} Dishes`}>
           {displayedItems.map((item) => {
-            const cartItem = cart.find((i) => i.id === item.id);
+            const cartItem = cart.find((i) => i.id === item.id || i.item_id === item.id);
             const quantity = cartItem ? Number(cartItem.quantity) || 0 : 0;
             const isAdded = justAddedId === item.id;
+            const isPending = Boolean(pendingItemIds?.[item.id]);
+            const cardError = cardErrors[item.id] || null;
             const isUnavailable = item.available === false || item.is_available === false;
             const manifestImg = getMenuItemImage(item.id);
             const itemImage = item.image || manifestImg || item.image_url || sectionFallbackImg;
@@ -240,6 +290,14 @@ export function SectionItemsView({ section }) {
                 {/* Medium Landscape Food Image Container */}
                 <div className="card-media-wrapper">
                   <img
+                    ref={(el) => {
+                      if (el) {
+                        itemImageRefs.current[item.id] = el;
+                      } else {
+                        delete itemImageRefs.current[item.id];
+                      }
+                    }}
+                    data-product-image-id={item.id}
                     src={itemImage}
                     alt={item.name}
                     className="card-landscape-img"
@@ -286,6 +344,13 @@ export function SectionItemsView({ section }) {
                     <p className="card-dish-description">{item.description}</p>
                   )}
 
+                  {cardError && (
+                    <div className="card-add-error-hint" role="alert" onClick={(e) => e.stopPropagation()}>
+                      <AlertCircle size={14} />
+                      <span>{cardError}</span>
+                    </div>
+                  )}
+
                   {/* Price & Touch Controls Row */}
                   <div className="card-action-row">
                     <div className="card-price-display">
@@ -296,7 +361,7 @@ export function SectionItemsView({ section }) {
                       <span className="price-suffix">/-</span>
                     </div>
 
-                    <div className="card-controls-slot">
+                    <div className="card-controls-slot" onClick={(e) => e.stopPropagation()}>
                       {isUnavailable ? (
                         <button
                           type="button"
@@ -336,11 +401,15 @@ export function SectionItemsView({ section }) {
                       ) : (
                         <button
                           type="button"
-                          className={`card-add-touch-btn ${isAdded ? "added-animation" : ""}`}
+                          className={`card-add-touch-btn ${isAdded ? "added-animation" : ""} ${isPending ? "pending-request" : ""}`}
                           onClick={(e) => handleAddToCart(e, item)}
+                          disabled={isPending}
+                          aria-busy={isPending}
                           aria-label={`Add ${item.name} to order tray`}
                         >
-                          {isAdded ? (
+                          {isPending ? (
+                            <span className="add-btn-text">ADDING...</span>
+                          ) : isAdded ? (
                             <>
                               <Check size={20} className="add-btn-icon" />
                               <span className="add-btn-text">ADDED</span>

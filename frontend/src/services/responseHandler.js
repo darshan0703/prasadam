@@ -1,10 +1,20 @@
-import { getRoute } from "../utils/navigation";
-import { getActiveInteractionId, markPerf } from "../utils/perfTracker";
+import { getRoute, validateNavigationTarget } from "../utils/navigation";
+import {
+  getActiveInteractionId,
+  markPerf,
+  recordCashierStage,
+  recordCashierUiAction,
+} from "../utils/perfTracker";
+import { isVoiceDebugEnabled } from "./voice/voiceLogger";
 
 const NAVIGATION_INTENTS = new Set([
   "menu_query",
   "show_section",
+  "show_categories",
   "show_category",
+  "show_subcategories",
+  "show_home",
+  "show_previous",
   "clarify_item",
   "product_details",
   "view_cart",
@@ -25,8 +35,72 @@ export function handleKioskResponse(
 
   const iid = interactionId || getActiveInteractionId();
   markPerf(iid, "ui_action_start", { screen: data.screen, actions_count: (data.actions || []).length });
+  recordCashierStage(iid, "ui_action_requested");
+
+  const requestedActions = [];
+  if (data.data?.ui_action) requestedActions.push(String(data.data.ui_action));
+  if (Array.isArray(data.actions)) {
+    for (const a of data.actions) {
+      if (a && typeof a === "object" && a.type && !requestedActions.includes(String(a.type))) {
+        requestedActions.push(String(a.type));
+      }
+    }
+  }
+  const targetDisplay =
+    data.data?.section_id ||
+    data.data?.category_id ||
+    data.data?.item?.name ||
+    data.screen ||
+    null;
+  let appliedAction = false;
+  let alreadyOnTarget = false;
+  let targetDestination = null;
+  let targetScreen = data.screen || null;
+  let navigated = false;
+  const failureReasons = [];
+
+  const currentFull = `${location?.pathname || ""}${location?.search || ""}`;
+  const buildOutcome = () => ({
+    applied: navigated && appliedAction,
+    alreadyOnTarget: navigated && alreadyOnTarget,
+    failed: failureReasons.length > 0,
+    destination: targetDestination,
+    screen: targetScreen,
+    failureReasons: [...failureReasons],
+  });
+
+  const dispatchNavigate = (dest, opts, explicitScreen = null) => {
+    if (typeof navigate === "function") {
+      if (opts !== undefined) {
+        navigate(dest, opts);
+      } else {
+        navigate(dest);
+      }
+      appliedAction = true;
+      navigated = true;
+      targetDestination = dest;
+      if (explicitScreen) targetScreen = explicitScreen;
+    } else {
+      failureReasons.push("navigate callback unavailable");
+    }
+  };
+  const dispatchUIAction = (act, val, extra) => {
+    if (typeof executeUIAction === "function") {
+      if (extra !== undefined) {
+        executeUIAction(act, val, extra);
+      } else {
+        executeUIAction(act, val);
+      }
+      appliedAction = true;
+    } else {
+      failureReasons.push("executeUIAction callback unavailable");
+    }
+  };
+
   try {
-    console.log("HANDLING KIOSK RESPONSE:", data);
+    if (isVoiceDebugEnabled()) {
+      console.log("HANDLING KIOSK RESPONSE:", data);
+    }
 
     // 1. Process explicit UI action in data.data
     if (data.data?.ui_action && executeUIAction) {
@@ -35,22 +109,19 @@ export function handleKioskResponse(
       if (uiAct === "go_back") {
         const currentPath = location?.pathname || "";
         const origin = location?.state?.origin;
-        if (origin && origin !== currentPath) {
-          navigate?.(origin);
-        } else {
-          navigate?.(-1);
-        }
-        executeUIAction("go_back", data.data?.value, data.data);
-        return;
+        const backDest = origin && origin !== currentPath ? origin : -1;
+        dispatchNavigate(backDest, undefined, "previous");
+        dispatchUIAction("go_back", data.data?.value, data.data);
+        return buildOutcome();
       }
 
       if (uiAct === "open_cart" || uiAct === "checkout") {
-        navigate?.("/cart", { state: { origin: location?.pathname } });
-        executeUIAction("open_cart", data.data?.value, data.data);
-        return;
+        dispatchNavigate("/cart", { state: { origin: location?.pathname } }, "cart");
+        dispatchUIAction("open_cart", data.data?.value, data.data);
+        return buildOutcome();
       }
 
-      executeUIAction(uiAct, data.data?.value, data.data);
+      dispatchUIAction(uiAct, data.data?.value, data.data);
     }
 
     // 2. Process actions list from backend
@@ -67,43 +138,69 @@ export function handleKioskResponse(
         if (type === "go_back") {
           const currentPath = location?.pathname || "";
           const origin = location?.state?.origin;
-          if (origin && origin !== currentPath) {
-            navigate?.(origin);
-          } else {
-            navigate?.(-1);
+          const backDest = origin && origin !== currentPath ? origin : -1;
+          dispatchNavigate(backDest, undefined, "previous");
+          if (typeof executeUIAction === "function") {
+            dispatchUIAction("go_back", payload);
           }
-          executeUIAction?.("go_back", payload);
           handledNavigation = true;
         } else if (type === "open_product" && payload.item) {
-          navigate?.("/product", {
-            state: {
-              item: payload.item,
-              origin: location?.pathname || "/Categories",
+          dispatchNavigate(
+            "/product",
+            {
+              state: {
+                item: payload.item,
+                origin: location?.pathname || "/Categories",
+              },
             },
-          });
-          executeUIAction?.("open_product", payload.item, payload);
+            "product"
+          );
+          if (typeof executeUIAction === "function") {
+            dispatchUIAction("open_product", payload.item, payload);
+          }
           handledNavigation = true;
         } else if (type === "navigate" && payload.screen) {
-          const dest = getRoute(payload.screen, payload);
-          if (dest === -1) {
-            navigate?.(-1);
+          const check = validateNavigationTarget(payload.screen, payload);
+          const dest = check.valid ? check.destination : getRoute(payload.screen, payload);
+          if (!check.valid) {
+            failureReasons.push(check.reason || `invalid route for screen=${payload.screen}`);
+            console.warn("[KIOSK_CONTRACT_WARN] Invalid navigate action target blocked:", {
+              screen: payload.screen,
+              payload,
+              reason: check.reason,
+            });
+          } else if (dest === -1) {
+            dispatchNavigate(-1, undefined, payload.screen);
             handledNavigation = true;
           } else if (dest === "/clarification") {
             const originPath =
               location?.pathname && location.pathname !== "/clarification"
-                ? `${location.pathname}${location.search || ""}`
+                ? currentFull || "/Categories"
                 : location?.state?.origin || "/Categories";
-            navigate?.(dest, {
-              state: {
-                clarification: payload.clarification || data.data?.clarification || null,
-                origin: originPath,
+            dispatchNavigate(
+              dest,
+              {
+                state: {
+                  clarification: payload.clarification || data.data?.clarification || null,
+                  origin: originPath,
+                },
+                replace: location?.pathname === "/clarification",
               },
-              replace: location?.pathname === "/clarification",
-            });
+              "clarification"
+            );
             handledNavigation = true;
           } else if (dest) {
-            navigate?.(dest);
+            if (currentFull && currentFull === dest) {
+              alreadyOnTarget = true;
+              navigated = true;
+              targetDestination = dest;
+              targetScreen = payload.screen;
+            } else {
+              dispatchNavigate(dest, undefined, payload.screen);
+            }
             handledNavigation = true;
+          } else {
+            failureReasons.push(`unresolved route for screen=${payload.screen}`);
           }
         } else if (executeUIAction) {
           // Dispatch in-page cart/ui mutations; skip duplicate client HTTP writes
@@ -114,49 +211,83 @@ export function handleKioskResponse(
             type === "set_quantity" ||
             type === "clear_cart";
           if (hasBackendCartSnapshot && isCartMutation) {
-            executeUIAction(type, payload, { backendCartSynced: true });
+            dispatchUIAction(type, payload, { backendCartSynced: true });
           } else {
-            executeUIAction(type, payload);
+            dispatchUIAction(type, payload);
           }
         }
       }
     }
 
     if (handledNavigation) {
-      return;
+      return buildOutcome();
     }
 
-    // 3. Navigate based on data.screen if specified (never re-navigate blindly on outages, non-navigation turns, or incomplete updates)
-    const allowsFallbackNavigation = !data.intent || NAVIGATION_INTENTS.has(data.intent);
+    // 3. Validate contract coherence & navigate based on data.screen if specified
+    const decisionType = data.data?.decision?.decision_type;
+    if (
+      data.intent === "conversational_response" &&
+      (data.data?.clarification?.active || (decisionType && decisionType !== "conversational_response"))
+    ) {
+      console.warn("[KIOSK_CONTRACT_WARN] Contradictory conversational_response payload:", {
+        screen: data.screen,
+        intent: data.intent,
+        decision: data.data?.decision,
+        actions_count: (data.actions || []).length,
+      });
+    }
+
+    const allowsFallbackNavigation =
+      decisionType === "navigate" || decisionType === "clarify"
+        ? true
+        : decisionType === "conversational_response"
+          ? false
+          : !data.intent || NAVIGATION_INTENTS.has(data.intent);
+    if (!allowsFallbackNavigation && (decisionType === "navigate" || decisionType === "clarify")) {
+      failureReasons.push("actionable decision dropped by non-navigation intent");
+      console.warn("[KIOSK_CONTRACT_WARN] Actionable decision dropped by non-navigation intent:", {
+        screen: data.screen,
+        intent: data.intent,
+        decision: data.data?.decision,
+      });
+    }
     if (allowsFallbackNavigation && data.screen && !data.data?.provider_outage) {
       if (data.screen === "previous") {
         const currentPath = location?.pathname || "";
         const origin = location?.state?.origin;
-        if (origin && origin !== currentPath) {
-          navigate?.(origin);
-        } else {
-          navigate?.(-1);
-        }
-        return;
+        const backDest = origin && origin !== currentPath ? origin : -1;
+        dispatchNavigate(backDest, undefined, "previous");
+        return buildOutcome();
       }
 
       if (data.screen === "product") {
         if (data.data?.item) {
-          navigate?.("/product", {
-            state: {
-              item: data.data.item,
-              origin: location?.pathname || "/Categories",
+          dispatchNavigate(
+            "/product",
+            {
+              state: {
+                item: data.data.item,
+                origin: location?.pathname || "/Categories",
+              },
             },
-          });
+            "product"
+          );
+        } else {
+          failureReasons.push("screen='product' missing data.item");
+          console.warn("[KIOSK_CONTRACT_WARN] screen='product' missing data.item", data);
         }
-        return;
+        return buildOutcome();
       }
 
-      if (data.screen === "menu_items" && !data.data?.section_id) {
-        return;
-      }
-      if (data.screen === "subcategories" && !data.data?.category_id) {
-        return;
+      const fallbackCheck = validateNavigationTarget(data.screen, data.data || {});
+      if (!fallbackCheck.valid) {
+        failureReasons.push(fallbackCheck.reason || `invalid screen='${data.screen}'`);
+        console.warn("[KIOSK_CONTRACT_WARN] Fallback screen validation failed:", {
+          screen: data.screen,
+          data: data.data,
+          reason: fallbackCheck.reason,
+        });
+        return buildOutcome();
       }
 
       const currentParams = new URLSearchParams(location?.search || "");
@@ -168,7 +299,11 @@ export function handleKioskResponse(
         currentSection &&
         currentSection === data.data?.section_id
       ) {
-        return;
+        alreadyOnTarget = true;
+        navigated = true;
+        targetDestination = fallbackCheck.destination;
+        targetScreen = "menu_items";
+        return buildOutcome();
       }
       if (
         data.screen === "subcategories" &&
@@ -176,32 +311,62 @@ export function handleKioskResponse(
         !currentSection &&
         currentGroup === data.data?.category_id
       ) {
-        return;
+        alreadyOnTarget = true;
+        navigated = true;
+        targetDestination = fallbackCheck.destination;
+        targetScreen = "subcategories";
+        return buildOutcome();
       }
 
-      const route = getRoute(data.screen, data.data || {});
-      const currentFull = `${location?.pathname || ""}${location?.search || ""}`;
+      const route = fallbackCheck.destination;
       if (route) {
         if (route === -1) {
-          navigate?.(-1);
+          dispatchNavigate(-1, undefined, data.screen);
         } else if (route === "/clarification") {
           const originPath =
             location?.pathname && location.pathname !== "/clarification"
               ? currentFull || "/Categories"
               : location?.state?.origin || "/Categories";
-          navigate?.(route, {
-            state: {
-              clarification: data.data?.clarification || null,
-              origin: originPath,
+          dispatchNavigate(
+            route,
+            {
+              state: {
+                clarification: data.data?.clarification || null,
+                origin: originPath,
+              },
+              replace: location?.pathname === "/clarification",
             },
-            replace: location?.pathname === "/clarification",
-          });
+            "clarification"
+          );
         } else if (route !== currentFull) {
-          navigate?.(route);
+          dispatchNavigate(route, undefined, data.screen);
+        } else {
+          alreadyOnTarget = true;
+          navigated = true;
+          targetDestination = route;
+          targetScreen = data.screen;
         }
       }
     }
+    return buildOutcome();
   } finally {
+    const appliedStatus =
+      failureReasons.length > 0
+        ? "No"
+        : appliedAction || alreadyOnTarget
+          ? "Yes"
+          : requestedActions.length === 0
+            ? "N/A"
+            : "No";
+    recordCashierUiAction(iid, {
+      requestedActions,
+      targetDisplay,
+      appliedStatus,
+      reason: failureReasons.length > 0 ? failureReasons.join("; ") : null,
+    });
+    if (appliedAction || alreadyOnTarget) {
+      recordCashierStage(iid, "ui_action_applied");
+    }
     markPerf(iid, "ui_action_complete");
   }
 }

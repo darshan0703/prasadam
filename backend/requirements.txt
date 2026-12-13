@@ -11,3 +11,5 @@ requests>=2.34.2
 python-dotenv>=1.2.4
 python-multipart>=0.0.34
 httpx>=0.28.1
+openai-whisper>=20250625
+psycopg[binary]>=3.2.0

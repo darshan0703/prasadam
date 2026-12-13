@@ -197,7 +197,7 @@ describe("Prasadam Product Details Page", () => {
     });
   });
 
-  it("adds item with selected quantity to cart and navigates back to origin", async () => {
+  it("adds item with selected quantity to cart and navigates to Categories after animation", async () => {
     global.fetch = vi.fn().mockImplementation((url, options) => {
       if (url === "/cart/add") {
         const body = JSON.parse(options.body);
@@ -246,10 +246,13 @@ describe("Prasadam Product Details Page", () => {
       expect(screen.getByText("ADDED TO TRAY!")).toBeTruthy();
     });
 
-    // Navigates back to originating route
-    await waitFor(() => {
-      expect(mockNavigate).toHaveBeenCalledWith("/menu-items?section=dose_special");
-    });
+    // Navigates to /Categories after ~2s animation + dock collapse
+    await waitFor(
+      () => {
+        expect(mockNavigate).toHaveBeenCalledWith("/Categories");
+      },
+      { timeout: 2600 }
+    );
   });
 
   it("displays clear error and does not navigate away when cart addition fails", async () => {
@@ -353,5 +356,26 @@ describe("Prasadam Product Details Page", () => {
       expect(addCalls).toHaveLength(0);
     });
     expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it("renders backend-provided ingredient_check indicator and omits badges on ordinary browsing items", () => {
+    renderProductPage({
+      initialState: {
+        item: {
+          ...mockItemWithAllFields,
+          ingredient_check: {
+            badge_type: "unknown",
+            confidence: "unknown",
+            matched_ingredients: ["cheese"],
+            explanation:
+              "Cheese is not listed in the public culinary reference for Crispy Masala Dose, which does not prove its absence—please confirm with counter staff.",
+          },
+        },
+        origin: "/clarification",
+      },
+    });
+
+    expect(screen.getByText(/Cheese: Not listed \/ unknown/i)).toBeTruthy();
+    expect(screen.getByText(/please confirm with counter staff/i)).toBeTruthy();
   });
 });

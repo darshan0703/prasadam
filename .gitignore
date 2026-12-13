@@ -74,6 +74,13 @@ coverage/
 *.db
 *.sqlite
 *.sqlite3
+*.sqlite3-*
+
+# Local Experiments, Datasets, Exports & Session Reports
+experiments/
+datasets/
+exports/
+reports/
 
 # Local Model Weights
 *.gguf

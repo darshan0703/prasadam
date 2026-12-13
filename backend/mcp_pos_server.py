@@ -12,7 +12,6 @@ Important STDIO invariant:
 
 from __future__ import annotations
 
-import ast
 import copy
 import fcntl
 import hashlib
@@ -51,13 +50,17 @@ from dotenv import load_dotenv
 
 load_dotenv(BACKEND_DIR / ".env", override=False)
 
-from menu_data import SECTION_ITEMS_DB  # noqa: E402
+from menu_data import (  # noqa: E402
+    ALL_ITEMS_BY_ID,
+    MENU_STRUCTURE,
+    SECTION_ITEMS_DB,
+    build_section_items_index,
+)
 from conversation_memory import DialogueTurn, SessionConversationMemory  # noqa: E402
 from cashier_tools import (  # noqa: E402
     TOOL_DECLARATIONS,
     TurnExecutionContext,
     apply_cart_actions,
-    calculate_cart_totals,
 )
 
 MCP_SERVER_NAME = "prasadam-pos"
@@ -94,54 +97,13 @@ def sanitize_session_filename_stem(session_id: str) -> str:
 
 def load_canonical_catalogue() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]:
     """
-    Loads authoritative Prasadam catalogue structures without importing backend/api.py
-    (avoiding FastAPI app instantiation, static mounts, TTS, and LLM adapter startup).
-    Reuses SECTION_ITEMS_DB from menu_data.py and extracts the literal MENU_STRUCTURE
-    definition from api.py via AST inspection so zero menu data is duplicated.
+    Loads authoritative Prasadam catalogue structures directly from menu_data.py
+    without importing backend/api.py (avoiding FastAPI app instantiation, static
+    mounts, TTS, and LLM adapter startup).
     """
-    api_path = BACKEND_DIR / "api.py"
-    tree = ast.parse(api_path.read_text(encoding="utf-8"), filename=str(api_path))
-    menu_structure: Optional[List[Dict[str, Any]]] = None
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "MENU_STRUCTURE"
-        ):
-            menu_structure = ast.literal_eval(node.value)
-            break
-
-    if not isinstance(menu_structure, list) or not menu_structure:
-        raise RuntimeError(f"Failed to load MENU_STRUCTURE from {api_path}")
-
-    all_items_by_id: Dict[str, Dict[str, Any]] = {}
-    for sec_id, items in SECTION_ITEMS_DB.items():
-        for item in items:
-            all_items_by_id[item["id"]] = {
-                "id": item["id"],
-                "name": item["name"],
-                "kannadaName": item.get("kannadaName"),
-                "kannada_name": item.get("kannadaName"),
-                "price": float(item["price"]),
-                "category": item.get("category"),
-                "section_id": sec_id,
-                "description": item.get("description"),
-                "product_knowledge": item.get("product_knowledge"),
-                "image": item.get("image"),
-                "is_veg": item.get("is_veg", True),
-                "dietary_type": "pure_veg" if item.get("is_veg", True) else "non_veg",
-                "available": bool(item.get("available", True)),
-                "requires_review": bool(item.get("requires_review", False)),
-                **({"review_reason": item["review_reason"]} if item.get("review_reason") else {}),
-            }
-
-    section_items_db: Dict[str, List[Dict[str, Any]]] = {}
-    for sec_id, items in SECTION_ITEMS_DB.items():
-        matched = [all_items_by_id[it["id"]] for it in items if it.get("id") in all_items_by_id]
-        if matched:
-            section_items_db[sec_id] = matched
-
+    all_items_by_id = copy.deepcopy(ALL_ITEMS_BY_ID)
+    menu_structure = copy.deepcopy(MENU_STRUCTURE)
+    section_items_db = build_section_items_index(all_items_by_id, SECTION_ITEMS_DB)
     return all_items_by_id, menu_structure, section_items_db
 
 

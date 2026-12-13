@@ -6,6 +6,7 @@ import { useVoiceConversation } from "../context/VoiceConversationProvider";
 import { unlockAudio } from "../services/voice/voiceService";
 import { startSession } from "../services/api";
 import { syncScreen } from "../services/screenService";
+import { setStoredSessionId, clearStoredSessionId } from "../services/sessionStorage";
 import heroFoodImage from "../assets/images/prasadam_hero.jpg";
 import "./Home.css";
 
@@ -24,7 +25,10 @@ export function Home() {
 
   useEffect(() => {
     if (typeof resetConversationSession === "function") {
-      resetConversationSession();
+      resetConversationSession({
+        caller: "Home.useEffect",
+        reason: "home_screen_mount_reset",
+      });
     }
     syncScreen("home");
   }, [resetConversationSession]);
@@ -40,7 +44,10 @@ export function Home() {
       // Step 1: Execute the existing safe new-customer reset
       clearCart();
       if (typeof resetConversationSession === "function") {
-        resetConversationSession();
+        resetConversationSession({
+          caller: "Home.handleStart",
+          reason: "touch_to_start_reset",
+        });
       }
 
       // Step 2: Unlock browser audio synchronously within the user click gesture
@@ -57,8 +64,7 @@ export function Home() {
       }
 
       // Store session identifier in localStorage and sessionStorage
-      localStorage.setItem("session_id", session.session_id);
-      sessionStorage.setItem("session_id", session.session_id);
+      setStoredSessionId(session.session_id);
 
       // Step 5: Activate the microphone and voice services, play welcome greeting exactly once,
       // and begin listening for customer speech
@@ -72,12 +78,12 @@ export function Home() {
       navigate("/Categories");
     } catch (err) {
       if (typeof stopVoiceConversation === "function") {
-        stopVoiceConversation();
+        stopVoiceConversation({
+          caller: "Home.handleStart.catch",
+          reason: "session_start_failed",
+        });
       }
-      if (typeof window !== "undefined") {
-        sessionStorage.removeItem("session_id");
-        localStorage.removeItem("session_id");
-      }
+      clearStoredSessionId({ clearGreetingMarker: false });
       // If session creation fails, remain on welcome page and allow retry
       console.error("Session initialization failed:", err);
       setErrorMessage(

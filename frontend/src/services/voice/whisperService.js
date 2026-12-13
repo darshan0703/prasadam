@@ -25,10 +25,15 @@ export async function sendAudioToWhisper(
   }
 
   const start = typeof performance !== "undefined" ? performance.now() : 0;
-  const reqLang = language || "en";
+  const reqLang =
+    language === undefined
+      ? "en"
+      : typeof language === "string" && language.trim() && language.trim().toLowerCase() !== "auto"
+        ? language.trim()
+        : null;
   logVoiceEvent("STT_TRANSCRIPTION_STARTED", {
-    provider: "whisper_english",
-    requestedLanguage: reqLang,
+    provider: reqLang === "en" ? "whisper_english" : "whisper_multilingual",
+    requestedLanguage: reqLang || "auto",
     bytes: blob.size,
     mimeType: blob.type || "audio/wav",
   });
@@ -43,12 +48,12 @@ export async function sendAudioToWhisper(
       typeof performance !== "undefined" ? Math.round(performance.now() - start) : 0;
     const text = result?.text?.trim() ?? "";
     const success = Boolean(result?.success && text);
-    const detectedLanguage = result?.detected_language || result?.language || reqLang;
+    const detectedLanguage = result?.detected_language || result?.language || reqLang || "auto";
     const sttLatencyMs =
       typeof result?.stt_latency_ms === "number" ? result.stt_latency_ms : roundTripMs;
 
     logVoiceEvent("STT_TRANSCRIPT_RECEIVED", {
-      provider: "whisper_english",
+      provider: reqLang === "en" ? "whisper_english" : "whisper_multilingual",
       success,
       detectedLanguage,
       languageProbability: result?.language_probability ?? null,

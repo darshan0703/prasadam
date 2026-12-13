@@ -1,19 +1,22 @@
 /**
- * Unified 16-bit PCM WAV Recorder with Rolling 400ms Pre-Roll Ring Buffer
- * for Prasadam Multilingual Voice Input.
+ * Unified 16-bit PCM WAV Recorder with AudioWorklet Off-Main-Thread Capture
+ * & Rolling Pre-Roll Ring Buffer for Prasadam Multilingual Voice Input.
  *
- * Adapted from Third Wave Coffee's calibrated recorderService.js:
- * - Language-agnostic PCM capture; zero Chrome Web Speech kn-IN/en-IN forcing.
- * - Rolling 400ms pre-roll circular buffer preserves opening syllables.
- * - Encodes mono 16-bit PCM Little-Endian WAV (resampled to 16 kHz when source differs
- *   or native AudioContext sample rate) for fast backend multilingual Whisper STT.
+ * Enhancements:
+ * - Uses Web Audio AudioWorklet (`pcm-capture-processor.js`) when supported,
+ *   cleanly falling back to ScriptProcessorNode in legacy/test environments.
+ * - Publishes downsampled 16kHz PCM slices to subscribers (neural VAD) so capture
+ *   and neural speech detection share one persistent microphone stream.
+ * - Supports deferred playback capture + pre-roll flush so TTS echo reverb
+ *   never bloats idle playback recordings or leaks across turns.
  */
 
 import { setupAnalyser, getAudioContext, getAnalyserSource } from "./audioAnalyser";
-import { VOICE_CALIBRATION } from "./voiceCalibrationConfig";
+import { VOICE_CALIBRATION, getVoiceRuntimeConfig } from "./voiceCalibrationConfig";
 import { logVoiceEvent } from "./voiceLogger";
 
-let preRollProcessor = null;
+let preRollNode = null;
+let preRollMode = "none"; // "worklet" | "script_processor" | "none"
 let preRollSilentGain = null;
 let preRollContext = null;
 let preRollSource = null;
@@ -21,6 +24,7 @@ let preRollChunks = [];
 let preRollTotalSamples = 0;
 
 let isPcmRecording = false;
+let deferredUntilSpeech = false;
 let activePcmChunks = [];
 let activeSampleRate = 44100;
 
@@ -32,16 +36,14 @@ let recordingTimer = null;
 let recordingStartedPerf = null;
 let firstSpeechPerf = null;
 
+const pcm16kSubscribers = new Set();
+
 function writeAscii(view, offset, str) {
   for (let i = 0; i < str.length; i++) {
     view.setUint8(offset + i, str.charCodeAt(i));
   }
 }
 
-/**
- * Downsamples mono Float32 PCM from capture sampleRate (typically 48 kHz) to targetRate (16 kHz)
- * cleanly in-browser so backend Whisper STT bypasses FFmpeg subprocess conversion.
- */
 export function downsampleFloat32(samples, fromRate, toRate = 16000) {
   if (!samples || !samples.length || !fromRate || !toRate || fromRate <= toRate) {
     return samples;
@@ -49,7 +51,6 @@ export function downsampleFloat32(samples, fromRate, toRate = 16000) {
   const ratio = fromRate / toRate;
   const outLength = Math.max(1, Math.round(samples.length / ratio));
   const out = new Float32Array(outLength);
-  // Fast anti-aliased box-averaging step for integer decimation (e.g. 48kHz -> 16kHz = 3:1)
   if (Math.abs(ratio - Math.round(ratio)) < 1e-6) {
     const step = Math.round(ratio);
     for (let i = 0; i < outLength; i++) {
@@ -81,8 +82,8 @@ export function encodeWAV(samples, sampleRate) {
   writeAscii(view, 8, "WAVE");
   writeAscii(view, 12, "fmt ");
   view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // Mono
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
@@ -100,49 +101,138 @@ export function encodeWAV(samples, sampleRate) {
   return buffer;
 }
 
+export function subscribePcm16kFrames(callback) {
+  if (typeof callback !== "function") return () => { };
+  pcm16kSubscribers.add(callback);
+  return () => {
+    pcm16kSubscribers.delete(callback);
+  };
+}
+
+function handleCapturedPcmChunk(inputSamples, targetPreRollSamples) {
+  if (!inputSamples || inputSamples.length === 0) return;
+
+  const chunk = new Float32Array(inputSamples);
+  preRollChunks.push(chunk);
+  preRollTotalSamples += chunk.length;
+
+  while (
+    preRollChunks.length > 0 &&
+    preRollTotalSamples - preRollChunks[0].length >= targetPreRollSamples
+  ) {
+    const removed = preRollChunks.shift();
+    preRollTotalSamples -= removed.length;
+  }
+
+  if (isPcmRecording && !deferredUntilSpeech) {
+    activePcmChunks.push(chunk);
+  }
+
+  if (pcm16kSubscribers.size > 0) {
+    const pcm16k =
+      activeSampleRate > 16000
+        ? downsampleFloat32(chunk, activeSampleRate, 16000)
+        : chunk;
+    for (const subscriber of pcm16kSubscribers) {
+      try {
+        subscriber(pcm16k);
+      } catch {
+        // Isolate subscriber errors from audio thread callbacks
+      }
+    }
+  }
+}
+
+export function clearPreRollBuffer(reason = "manual_flush") {
+  const flushedSamples = preRollTotalSamples;
+  preRollChunks = [];
+  preRollTotalSamples = 0;
+  if (flushedSamples > 0) {
+    logVoiceEvent("PRE_ROLL_BUFFER_FLUSHED", {
+      samples: flushedSamples,
+      durationMs: Math.round((flushedSamples / (activeSampleRate || 16000)) * 1000),
+      reason,
+    });
+  }
+}
+
 export async function initPreRollBuffer() {
   const ctx = getAudioContext();
   const source = getAnalyserSource();
   if (!ctx || !source || ctx.state === "closed") return false;
 
-  if (preRollProcessor && preRollContext === ctx && preRollSource === source) {
+  if (preRollNode && preRollContext === ctx && preRollSource === source) {
     return true;
   }
 
   teardownPreRoll();
 
-  if (typeof ctx.createScriptProcessor !== "function") {
-    return false;
-  }
-
   activeSampleRate = ctx.sampleRate || 44100;
   const targetSamples = Math.round(
     activeSampleRate * (VOICE_CALIBRATION.RECORDER.preRollTargetMs / 1000)
   );
-
-  const processor = ctx.createScriptProcessor(VOICE_CALIBRATION.RECORDER.bufferSize, 1, 1);
   preRollChunks = [];
   preRollTotalSamples = 0;
 
+  const runtimeCfg = getVoiceRuntimeConfig();
+  const canTryWorklet =
+    VOICE_CALIBRATION.PREPROCESSING.enableWorkletCapture &&
+    ctx.audioWorklet &&
+    typeof ctx.audioWorklet.addModule === "function" &&
+    typeof AudioWorkletNode !== "undefined";
+
+  if (canTryWorklet) {
+    try {
+      await ctx.audioWorklet.addModule(runtimeCfg.workletModulePath);
+      const workletNode = new AudioWorkletNode(ctx, "prasadam-pcm-capture", {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 1,
+        processorOptions: {
+          chunkSize: VOICE_CALIBRATION.PREPROCESSING.workletChunkSize,
+        },
+      });
+      workletNode.port.onmessage = (event) => {
+        if (event?.data?.type === "pcm" && event.data.samples) {
+          handleCapturedPcmChunk(event.data.samples, targetSamples);
+        }
+      };
+
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+
+      source.connect(workletNode);
+      workletNode.connect(silentGain);
+      silentGain.connect(ctx.destination);
+
+      preRollNode = workletNode;
+      preRollMode = "worklet";
+      preRollSilentGain = silentGain;
+      preRollContext = ctx;
+      preRollSource = source;
+
+      logVoiceEvent("CAPTURE_PIPELINE_INITIALIZED", {
+        mode: "audio_worklet",
+        sampleRate: activeSampleRate,
+        chunkSize: VOICE_CALIBRATION.PREPROCESSING.workletChunkSize,
+      });
+      return true;
+    } catch (workletErr) {
+      logVoiceEvent("CAPTURE_WORKLET_FALLBACK", {
+        reason: workletErr?.message || "worklet_init_failed",
+        fallback: "script_processor",
+      });
+    }
+  }
+
+  if (typeof ctx.createScriptProcessor !== "function") {
+    return false;
+  }
+
+  const processor = ctx.createScriptProcessor(VOICE_CALIBRATION.RECORDER.bufferSize, 1, 1);
   processor.onaudioprocess = (event) => {
     const input = event.inputBuffer?.getChannelData?.(0);
-    if (!input || input.length === 0) return;
-
-    const chunk = new Float32Array(input);
-    preRollChunks.push(chunk);
-    preRollTotalSamples += chunk.length;
-
-    while (
-      preRollChunks.length > 0 &&
-      preRollTotalSamples - preRollChunks[0].length >= targetSamples
-    ) {
-      const removed = preRollChunks.shift();
-      preRollTotalSamples -= removed.length;
-    }
-
-    if (isPcmRecording) {
-      activePcmChunks.push(chunk);
-    }
+    handleCapturedPcmChunk(input, targetSamples);
   };
 
   const silentGain = ctx.createGain();
@@ -152,24 +242,41 @@ export async function initPreRollBuffer() {
   processor.connect(silentGain);
   silentGain.connect(ctx.destination);
 
-  preRollProcessor = processor;
+  preRollNode = processor;
+  preRollMode = "script_processor";
   preRollSilentGain = silentGain;
   preRollContext = ctx;
   preRollSource = source;
+
+  logVoiceEvent("CAPTURE_PIPELINE_INITIALIZED", {
+    mode: "script_processor",
+    sampleRate: activeSampleRate,
+    bufferSize: VOICE_CALIBRATION.RECORDER.bufferSize,
+  });
 
   return true;
 }
 
 export function teardownPreRoll() {
-  if (preRollProcessor) {
-    preRollProcessor.onaudioprocess = null;
+  if (preRollNode) {
+    if (preRollMode === "worklet" && preRollNode.port) {
+      try {
+        preRollNode.port.postMessage({ type: "stop" });
+        preRollNode.port.onmessage = null;
+      } catch {
+        // Ignore worklet port shutdown errors
+      }
+    } else if ("onaudioprocess" in preRollNode) {
+      preRollNode.onaudioprocess = null;
+    }
     try {
-      preRollProcessor.disconnect();
+      preRollNode.disconnect();
     } catch {
       // Ignore disconnect errors
     }
-    preRollProcessor = null;
+    preRollNode = null;
   }
+  preRollMode = "none";
   if (preRollSilentGain) {
     try {
       preRollSilentGain.disconnect();
@@ -192,13 +299,32 @@ export function getRecorderPerfSnapshot() {
   return {
     recordingStartedPerf,
     firstSpeechPerf,
+    captureMode: preRollMode,
   };
+}
+
+function appendCurrentPreRollToActive(isBargeIn = false) {
+  if (preRollChunks.length === 0) return;
+  let prependedSamples = 0;
+  for (const chunk of preRollChunks) {
+    activePcmChunks.push(new Float32Array(chunk));
+    prependedSamples += chunk.length;
+  }
+  if (isBargeIn && prependedSamples > 0) {
+    logVoiceEvent("PRE_ROLL_BUFFER_PREPENDED", {
+      samples: prependedSamples,
+      durationMs: Math.round((prependedSamples / activeSampleRate) * 1000),
+      sampleRate: activeSampleRate,
+    });
+  }
 }
 
 export async function startRecording({
   onComplete,
   onError,
   isBargeIn = false,
+  deferCaptureUntilSpeech = false,
+  enableSilenceTimeout = null,
 } = {}) {
   if (listening || isPcmRecording) {
     return;
@@ -223,24 +349,21 @@ export async function startRecording({
     }
 
     activePcmChunks = [];
-    if (preRollChunks.length > 0) {
-      let prependedSamples = 0;
-      for (const chunk of preRollChunks) {
-        activePcmChunks.push(new Float32Array(chunk));
-        prependedSamples += chunk.length;
-      }
-      if (isBargeIn && prependedSamples > 0) {
-        logVoiceEvent("PRE_ROLL_BUFFER_PREPENDED", {
-          samples: prependedSamples,
-          durationMs: Math.round((prependedSamples / activeSampleRate) * 1000),
-          sampleRate: activeSampleRate,
-        });
-      }
+    deferredUntilSpeech = Boolean(deferCaptureUntilSpeech);
+    if (!deferredUntilSpeech) {
+      appendCurrentPreRollToActive(isBargeIn);
     }
 
     isPcmRecording = true;
     listening = true;
 
+    logVoiceEvent("RECORDING_STARTED", {
+      format: "audio/wav",
+      sampleRate: activeSampleRate,
+      isBargeIn,
+      deferredUntilSpeech,
+      captureMode: preRollMode,
+    });
     logVoiceEvent("RECORDER_STARTED", {
       format: "audio/wav",
       sampleRate: activeSampleRate,
@@ -250,21 +373,32 @@ export async function startRecording({
     if (recordingTimer) {
       clearTimeout(recordingTimer);
     }
-    recordingTimer = setTimeout(() => {
-      if (isPcmRecording) {
-        stopRecording("initial_silence_timeout");
-      }
-    }, VOICE_CALIBRATION.RECORDER.initialSilenceTimeoutMs);
+    const shouldArmSilenceTimeout =
+      enableSilenceTimeout !== null ? Boolean(enableSilenceTimeout) : !deferredUntilSpeech;
+    if (shouldArmSilenceTimeout) {
+      recordingTimer = setTimeout(() => {
+        if (isPcmRecording) {
+          stopRecording("initial_silence_timeout");
+        }
+      }, VOICE_CALIBRATION.RECORDER.initialSilenceTimeoutMs);
+    }
   } catch (error) {
     listening = false;
     isPcmRecording = false;
+    deferredUntilSpeech = false;
     currentOnError?.(error);
     throw error;
   }
 }
 
-export function notifySpeechStarted() {
+export function notifySpeechStarted({ isBargeIn = false } = {}) {
   if (!isPcmRecording) return;
+
+  if (deferredUntilSpeech) {
+    deferredUntilSpeech = false;
+    activePcmChunks = [];
+    appendCurrentPreRollToActive(isBargeIn);
+  }
 
   if (firstSpeechPerf === null && typeof performance !== "undefined") {
     firstSpeechPerf = performance.now();
@@ -277,6 +411,7 @@ export function notifySpeechStarted() {
 
   logVoiceEvent("RECORDER_SPEECH_BEGAN", {
     maxDurationMs: VOICE_CALIBRATION.RECORDER.maxSpeechDurationMs,
+    isBargeIn,
   });
 
   recordingTimer = setTimeout(() => {
@@ -304,26 +439,41 @@ export function stopRecording(reason = "manual_stop") {
     }
 
     stopResolvers.push(resolve);
+    const wasDeferredOnly = deferredUntilSpeech;
     isPcmRecording = false;
     listening = false;
+    deferredUntilSpeech = false;
+
+    const skipEncoding =
+      wasDeferredOnly ||
+      reason === "playback_completed_rearm" ||
+      reason === "stop_listening" ||
+      reason === "tts_speaking" ||
+      reason === "session_teardown" ||
+      reason === "speak" ||
+      reason === "mic_disconnected" ||
+      reason === "speech_rejected";
 
     let totalSamples = 0;
-    for (const chunk of activePcmChunks) {
-      totalSamples += chunk.length;
+    if (!skipEncoding) {
+      for (const chunk of activePcmChunks) {
+        totalSamples += chunk.length;
+      }
     }
 
     let result;
-    if (totalSamples === 0) {
+    if (totalSamples === 0 || skipEncoding) {
       result = {
         blob: null,
         mimeType: "",
         reason,
         durationMs: 0,
       };
-      logVoiceEvent("CUSTOMER_UTTERANCE_CAPTURED", {
+      logVoiceEvent("RECORDING_STOPPED", {
         bytes: 0,
         durationMs: 0,
         reason,
+        discarded: skipEncoding,
       });
     } else {
       const flatSamples = new Float32Array(totalSamples);
@@ -349,6 +499,12 @@ export function stopRecording(reason = "manual_stop") {
         durationMs,
       };
 
+      logVoiceEvent("RECORDING_STOPPED", {
+        bytes: blob.size,
+        durationMs,
+        sampleRate: targetRate,
+        reason,
+      });
       logVoiceEvent("CUSTOMER_UTTERANCE_CAPTURED", {
         bytes: blob.size,
         mimeType: "audio/wav",
@@ -378,6 +534,7 @@ export function cleanupRecorder() {
   }
 
   isPcmRecording = false;
+  deferredUntilSpeech = false;
   listening = false;
   activePcmChunks = [];
   currentOnComplete = null;

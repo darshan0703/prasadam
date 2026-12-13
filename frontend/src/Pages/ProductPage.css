@@ -360,6 +360,13 @@
 }
 
 /* Description Block */
+.product-ingredient-status-block {
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: rgba(250, 247, 240, 0.9);
+  border: 1px solid rgba(197, 160, 89, 0.35);
+}
+
 .product-description-block {
   display: flex;
   flex-direction: column;

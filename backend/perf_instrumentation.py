@@ -40,11 +40,11 @@ def is_perf_enabled() -> bool:
 
 
 def is_perf_verbose() -> bool:
-    """Controls per-span structured JSON log lines (enabled by default when perf is on)."""
+    """Controls per-span structured JSON log lines (disabled by default; enable via PRASADAM_PERF_VERBOSE=true)."""
     if not is_perf_enabled():
         return False
-    raw = os.getenv("PRASADAM_PERF_VERBOSE", "true").strip().lower()
-    return raw not in {"0", "false", "no", "off", "disabled"}
+    raw = os.getenv("PRASADAM_PERF_VERBOSE", "false").strip().lower()
+    return raw in {"1", "true", "yes", "on", "enabled"}
 
 
 def generate_interaction_id() -> str:
@@ -90,7 +90,7 @@ def _sample_memory_mb() -> Dict[str, Optional[float]]:
                 comm = parts[1].lower()
                 if "llama-server" in comm:
                     llama_kb += kb
-                elif "lm studio" in comm or "llm_engine" in comm:
+                elif "lm studio" in comm or "llm_engine" in comm or ".lmstudio/" in comm:
                     lmstudio_kb += kb
             if llama_kb > 0:
                 out["llama_server_rss_mb"] = round(llama_kb / 1024.0, 1)
@@ -371,15 +371,37 @@ class InteractionPerfRecord:
             audio_delivery_backend_ms = round(self.stage_totals_ms.get("audio_delivery", 0.0), 3)
 
             message_ep_ms = round(
-                sum(float(e["duration_ms"]) for e in self.endpoints if e["path"] == "/message"),
+                sum(
+                    float(e["duration_ms"])
+                    for e in self.endpoints
+                    if e["path"] in {"/message", "/message/stream"}
+                ),
+                3,
+            )
+            stt_ep_ms = round(
+                sum(float(e["duration_ms"]) for e in self.endpoints if e["path"] == "/stt"),
                 3,
             )
             tts_ep_ms = round(
                 sum(float(e["duration_ms"]) for e in self.endpoints if e["path"] == "/tts"),
                 3,
             )
-            total_backend_processing_ms = round(message_ep_ms + tts_ep_ms + stt_total_ms, 3)
+            effective_stt_ms = stt_ep_ms if stt_ep_ms > 0 else stt_total_ms
+            total_backend_processing_ms = round(message_ep_ms + tts_ep_ms + effective_stt_ms, 3)
             pos_execution_ms = round(tool_total_ms + cart_total_ms + match_total_ms, 3)
+
+            llm_round_totals: "OrderedDict[str, float]" = OrderedDict()
+            for idx, call in enumerate(self.llm_calls, start=1):
+                raw_round = call.get("round")
+                round_key = str(raw_round) if raw_round is not None else str(idx)
+                llm_round_totals[round_key] = round(
+                    llm_round_totals.get(round_key, 0.0) + float(call.get("duration_ms", 0.0)),
+                    3,
+                )
+            llm_rounds_breakdown = [
+                {"round": k, "duration_ms": v}
+                for k, v in llm_round_totals.items()
+            ]
             tts_first_vals = [
                 float(t["tts_first_audio_ms"])
                 for t in self.tts_syntheses
@@ -469,6 +491,7 @@ class InteractionPerfRecord:
                     "tts_synthesis": tts_total_ms,
                     "audio_delivery_backend": audio_delivery_backend_ms,
                     "stt_backend": stt_total_ms,
+                    "stt_endpoint_total": stt_ep_ms,
                     "message_endpoint_total": message_ep_ms,
                     "tts_endpoint_total": tts_ep_ms,
                     "total_backend_processing": total_backend_processing_ms,
@@ -483,6 +506,7 @@ class InteractionPerfRecord:
                 "llm_calls": list(self.llm_calls),
                 "llm_call_count": len(self.llm_calls),
                 "llm_rounds": llm_rounds,
+                "llm_rounds_breakdown": llm_rounds_breakdown,
                 "tool_calling_rounds": tool_calling_rounds,
                 "llm_models": models_used,
                 "provider_provenance": provider_provenance,
@@ -558,6 +582,60 @@ class InteractionPerfRecord:
                 f"fallback_attempted={prov.get('fallback_attempted')} "
                 f"fallback_provider={prov.get('fallback_provider')}"
             )
+        return "\n".join(lines)
+
+    def format_performance_summary(self) -> str:
+        """Formats one concise per-turn backend performance block for console logging."""
+        s = self.summarize()
+        st = s["stages_ms"]
+        stt_val = st["stt_backend"] if self.stt_calls else (st.get("stt_endpoint_total") or 0.0)
+        stt_str = f"{round(stt_val)} ms" if (self.stt_calls or stt_val > 0) else "N/A"
+
+        lines = [
+            f"[PRASADAM PERFORMANCE] Turn: {self.interaction_id}",
+            "Frontend → Backend: N/A",
+            f"STT: {stt_str}",
+        ]
+        breakdown = s.get("llm_rounds_breakdown") or []
+        rounds_map = {str(item.get("round") or ""): float(item.get("duration_ms") or 0.0) for item in breakdown}
+        lines.append(f"LLM Round 1: {round(rounds_map['1'])} ms" if "1" in rounds_map else "LLM Round 1: N/A")
+        lines.append(f"LLM Round 2: {round(rounds_map['2'])} ms" if "2" in rounds_map else "LLM Round 2: N/A")
+        for item in breakdown:
+            rlabel = str(item.get("round") or "")
+            if rlabel not in {"1", "2"}:
+                dur = round(float(item.get("duration_ms") or 0.0))
+                heading = f"LLM Round {rlabel}" if rlabel.isdigit() else f"LLM Round ({rlabel})"
+                lines.append(f"{heading}: {dur} ms")
+        lines.append(
+            f"LLM Total: {round(st['llm_processing'])} ms" if s["llm_call_count"] > 0 else "LLM Total: N/A"
+        )
+
+        pos_ms = st["tool_execution"] if s["tool_call_count"] > 0 else st["cart_modification"]
+        pos_str = f"{round(pos_ms)} ms" if (s["tool_call_count"] > 0 or pos_ms > 0) else "N/A"
+        lines.append(f"POS / Tools: {pos_str}")
+        lines.append(f"Backend Total: {round(st['total_backend_processing'])} ms")
+
+        tts_groups: "OrderedDict[tuple[str, str], float]" = OrderedDict()
+        lang_map = {"en": "English", "kn": "Kannada", "hi": "Hindi"}
+        eng_map = {"kokoro": "Kokoro", "google-cloud-tts": "Google", "macos-say": "macOS Say"}
+        for t in s.get("tts_syntheses") or []:
+            raw_lang = str(t.get("lang") or "en").strip().lower()
+            raw_eng = str(t.get("engine") or "unknown").strip().lower()
+            lang_lbl = lang_map.get(raw_lang, raw_lang.upper())
+            eng_lbl = eng_map.get(raw_eng, str(t.get("engine") or "unknown"))
+            k = (lang_lbl, eng_lbl)
+            tts_groups[k] = tts_groups.get(k, 0.0) + float(t.get("duration_ms") or 0.0)
+
+        kokoro_ms = tts_groups.get(("English", "Kokoro"))
+        google_ms = tts_groups.get(("Kannada", "Google"))
+        lines.append(f"TTS English / Kokoro: {round(kokoro_ms)} ms" if kokoro_ms is not None else "TTS English / Kokoro: N/A")
+        lines.append(f"TTS Kannada / Google: {round(google_ms)} ms" if google_ms is not None else "TTS Kannada / Google: N/A")
+        for (lang_lbl, eng_lbl), dur_ms in tts_groups.items():
+            if (lang_lbl, eng_lbl) not in {("English", "Kokoro"), ("Kannada", "Google")}:
+                lines.append(f"TTS {lang_lbl} / {eng_lbl}: {round(dur_ms)} ms")
+
+        lines.append("Backend → Frontend: N/A")
+        lines.append("Total → Audio Playback: N/A")
         return "\n".join(lines)
 
 
@@ -748,6 +826,7 @@ def build_compact_header_payload(rec: InteractionPerfRecord, endpoint_path: str)
         "stages_ms": st,
         "llm_call_count": s["llm_call_count"],
         "llm_rounds": s["llm_rounds"],
+        "llm_rounds_breakdown": s.get("llm_rounds_breakdown", []),
         "tool_calling_rounds": s["tool_calling_rounds"],
         "provider_provenance": s["provider_provenance"],
         "llm_calls": [_compact_llm_call_entry(c) for c in s["llm_calls"]],
@@ -772,6 +851,11 @@ def build_compact_header_payload(rec: InteractionPerfRecord, endpoint_path: str)
         ],
         "token_usage": s["token_usage"],
         "mtp_stats": s.get("mtp_stats", {}),
+        "turn_meta": {
+            k: s["turn_meta"].get(k)
+            for k in ("pre_stream_setup_ms", "stream_iter_ms")
+            if s["turn_meta"].get(k) is not None
+        },
         "slowest_operation": s["slowest_operation"],
         "notes": s["notes"],
     }

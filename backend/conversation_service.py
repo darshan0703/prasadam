@@ -20,6 +20,7 @@ import re
 import time
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import Callable, Dict, Any, List, Optional
 from pydantic import BaseModel, Field
@@ -37,15 +38,21 @@ load_dotenv(Path(__file__).parent / ".env")
 logger = logging.getLogger("conversation_service")
 
 from model_adapter import ModelAdapter
+from ai_prompts import build_fast_post_tool_reply, build_system_prompt, format_verified_outcome_summary
+from cart_engine import calculate_cart_totals
 from conversation_memory import memory_manager, SessionConversationMemory
 from cashier_tools import (
     TOOL_DECLARATIONS,
     ToolCapabilityRegistry,
     TurnExecutionContext,
-    calculate_cart_totals,
-    apply_cart_actions,
 )
 from cashier_response_generator import CashierResponseGenerator
+import copy
+import uuid
+from datetime import datetime, timezone
+from menu_data import build_catalogue_metadata, build_section_items_index
+from text_utils import has_kannada_script, split_speech_clauses
+from interaction_archive import interaction_archive
 
 
 # ==============================================================================
@@ -72,12 +79,8 @@ class MessageRequest(BaseModel):
     stt_metadata: Optional[Dict[str, Any]] = None
     input_modality: Optional[str] = None
     ui_context: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
     interrupted_assistant_context: Optional[InterruptedAssistantContext] = None
-
-
-class UIAction(BaseModel):
-    type: str  # "navigate", "add_to_cart", "remove_from_cart", "set_quantity", "clear_cart", "open_product", "go_back"
-    payload: Dict[str, Any] = Field(default_factory=dict)
 
 
 class KioskResponse(BaseModel):
@@ -89,11 +92,6 @@ class KioskResponse(BaseModel):
     actions: List[Dict[str, Any]] = Field(default_factory=list)
     conversation_state: Dict[str, Any] = Field(default_factory=dict)
     requires_confirmation: bool = False
-
-
-def has_kannada_script(text: Optional[str]) -> bool:
-    """Checks Unicode Kannada block strictly for TTS / script detection."""
-    return bool(re.search(r"[\u0C80-\u0CFF]", text or ""))
 
 
 # ==============================================================================
@@ -121,37 +119,15 @@ class PrasadamConversationEngine:
             self.interactions_adapter = None
         self.memory_manager = memory_manager
         self.session_states: Dict[str, Dict[str, Any]] = {}
+        self._ledger_lock = threading.RLock()
+        self._inflight_turn_events: Dict[tuple[str, str], threading.Event] = {}
 
-        self.section_meta: Dict[str, Dict[str, str]] = {}
-        for grp in menu_structure or []:
-            gid = grp["id"]
-            for sec in grp.get("sections", []):
-                self.section_meta[sec["id"]] = {
-                    "id": sec["id"],
-                    "parent_category": gid,
-                    "canonical_name": sec.get("canonical_name") or sec["id"],
-                    "kannada_name": sec.get("kannada_name") or "",
-                }
+        self.section_meta, _, _ = build_catalogue_metadata(menu_structure)
 
     @staticmethod
     def _build_section_items_db(all_items_by_id: Dict[str, Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
         """Builds section-ordered item lists preserving canonical menu_data order when available."""
-        by_sec: Dict[str, List[Dict[str, Any]]] = {}
-        try:
-            from menu_data import SECTION_ITEMS_DB
-            for sec_id, items in SECTION_ITEMS_DB.items():
-                matched = [all_items_by_id[it["id"]] for it in items if it.get("id") in all_items_by_id]
-                if matched:
-                    by_sec[sec_id] = matched
-        except Exception:
-            pass
-
-        seen_ids = {it["id"] for sec_list in by_sec.values() for it in sec_list}
-        for item in all_items_by_id.values():
-            if item.get("id") not in seen_ids:
-                sec_id = item.get("section_id") or "other"
-                by_sec.setdefault(sec_id, []).append(item)
-        return by_sec
+        return build_section_items_index(all_items_by_id)
 
     def get_session_state(self, session_id: str) -> Dict[str, Any]:
         memory = self.memory_manager.get_memory(session_id)
@@ -295,10 +271,6 @@ class PrasadamConversationEngine:
             },
         ]
 
-    @staticmethod
-    def is_kannada_input(text: str) -> bool:
-        return has_kannada_script(text)
-
     # ------------------------------------------------------------------
     # Unified Conversation Orchestration (/message)
     # ------------------------------------------------------------------
@@ -320,6 +292,7 @@ class PrasadamConversationEngine:
         interaction_id: Optional[str] = None,
         prompt_variant: Optional[str] = None,
         gemini_adapter: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
         interrupted_assistant_context: Optional[Dict[str, Any]] = None,
     ) -> KioskResponse:
         """
@@ -330,33 +303,27 @@ class PrasadamConversationEngine:
         3. Validates spoken facts deterministically against authoritative POS outputs
         4. Handles full provider outages safely with localized touch guidance & zero replay
         """
-        own_perf_tok = None
-        if get_current_perf_record() is None:
-            started = start_perf_context(interaction_id, session_id)
-            if started is not None:
-                _, own_perf_tok = started
-
-        resolved_variant = (prompt_variant or os.getenv("PRASADAM_PROMPT_VARIANT", "A") or "A").strip().upper()
-        try:
-            return self._process_message_inner(
-                message=message,
-                session_id=session_id,
-                current_screen=current_screen,
-                cart_items=cart_items,
-                orders_store=orders_store,
-                language_preference=language_preference,
-                detected_language=detected_language,
-                stt_metadata=stt_metadata,
-                screen_context=screen_context,
-                cart_mutator=cart_mutator,
-                input_modality=input_modality,
-                ui_context=ui_context,
-                prompt_variant=resolved_variant,
-                gemini_adapter=gemini_adapter,
-                interrupted_assistant_context=interrupted_assistant_context,
-            )
-        finally:
-            end_perf_context(own_perf_tok)
+        return self.process_message_stream(
+            message=message,
+            session_id=session_id,
+            current_screen=current_screen,
+            cart_items=cart_items,
+            orders_store=orders_store,
+            language_preference=language_preference,
+            detected_language=detected_language,
+            stt_metadata=stt_metadata,
+            screen_context=screen_context,
+            cart_mutator=cart_mutator,
+            input_modality=input_modality,
+            ui_context=ui_context,
+            interaction_id=interaction_id,
+            prompt_variant=prompt_variant,
+            gemini_adapter=gemini_adapter,
+            emit_event=None,
+            cancel_check=None,
+            idempotency_key=idempotency_key,
+            interrupted_assistant_context=interrupted_assistant_context,
+        )
 
     def process_message_stream(
         self,
@@ -377,6 +344,7 @@ class PrasadamConversationEngine:
         gemini_adapter: Optional[str] = None,
         emit_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        idempotency_key: Optional[str] = None,
         interrupted_assistant_context: Optional[Dict[str, Any]] = None,
     ) -> KioskResponse:
         """Streaming turn wrapper emitting verified POS state & safe TTS clauses incrementally."""
@@ -405,6 +373,8 @@ class PrasadamConversationEngine:
                 gemini_adapter=gemini_adapter,
                 emit_event=emit_event,
                 cancel_check=cancel_check,
+                interaction_id=interaction_id,
+                idempotency_key=idempotency_key,
                 interrupted_assistant_context=interrupted_assistant_context,
             )
         finally:
@@ -456,6 +426,7 @@ class PrasadamConversationEngine:
             max_tokens=8,
             tool_choice="none",
             retry_transient=False,
+            record_backoff=False,
         )
         raw = str(res.get("content") or "").strip().upper()
         if res.get("ok") and "BACKCHANNEL" in raw and "INTERRUPT" not in raw:
@@ -492,6 +463,7 @@ class PrasadamConversationEngine:
             max_tokens=8,
             tool_choice="none",
             retry_transient=False,
+            record_backoff=False,
         )
         raw = str(res.get("content") or "").strip().upper()
         if res.get("ok") and "INCOMPLETE" in raw:
@@ -517,12 +489,13 @@ class PrasadamConversationEngine:
         gemini_adapter: Optional[str] = None,
         emit_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        interaction_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
         interrupted_assistant_context: Optional[Dict[str, Any]] = None,
     ) -> KioskResponse:
         with perf_span("context_load", "load_session_and_context"):
             state = self.get_session_state(session_id)
             memory = self.memory_manager.get_memory(session_id)
-            self._reconcile_interrupted_assistant_turn(memory, interrupted_assistant_context)
             raw_msg = (message or "").strip()
 
             if cart_items is not None:
@@ -530,64 +503,355 @@ class PrasadamConversationEngine:
             else:
                 effective_cart = [dict(i) for i in state.get("offline_cart", []) if isinstance(i, dict)]
 
-            merged_ui: Dict[str, Any] = {}
-            if isinstance(screen_context, dict):
-                merged_ui.update(screen_context)
-            if isinstance(ui_context, dict):
-                merged_ui.update(ui_context)
+        turn_key = (idempotency_key or interaction_id or "").strip() or None
+        norm_utterance = " ".join(raw_msg.lower().split())
+        my_inflight_ev: Optional[threading.Event] = None
 
-            eff_screen = current_screen if (current_screen and not str(current_screen).startswith("/")) else (memory.active_screen or "home")
-            cat_ctx = merged_ui.get("category_id") or merged_ui.get("category")
-            sec_ctx = merged_ui.get("section_id") or merged_ui.get("section")
-            item_ctx = merged_ui.get("item_id") or merged_ui.get("selected_item_id")
+        def _cleanup_inflight() -> None:
+            if turn_key and my_inflight_ev is not None:
+                with self._ledger_lock:
+                    cur = self._inflight_turn_events.get((session_id, turn_key))
+                    if cur is my_inflight_ev:
+                        self._inflight_turn_events.pop((session_id, turn_key), None)
+                    my_inflight_ev.set()
 
-            if sec_ctx and sec_ctx in self.section_meta and not cat_ctx:
-                cat_ctx = self.section_meta[sec_ctx].get("parent_category")
+        if raw_msg:
+            existing_record: Optional[Dict[str, Any]] = None
+            recovery_record: Optional[Dict[str, Any]] = None
+            while True:
+                wait_ev: Optional[threading.Event] = None
+                with self._ledger_lock:
+                    if turn_key:
+                        rec = memory.completed_turn_operations.get(turn_key)
+                        if isinstance(rec, dict) and rec.get("state") == "completed":
+                            existing_record = rec
+                            break
+                        if isinstance(rec, dict) and rec.get("state") == "cancelled":
+                            memory.completed_turn_operations.pop(turn_key, None)
+                        wait_ev = self._inflight_turn_events.get((session_id, turn_key))
+                        if wait_ev is None:
+                            pending = memory.pending_undelivered_operation
+                            if isinstance(pending, dict):
+                                age_s = time.time() - float(pending.get("updated_at") or 0.0)
+                                if age_s > 300.0:
+                                    memory.pending_undelivered_operation = None
+                                elif (
+                                    pending.get("normalized_utterance")
+                                    and pending.get("normalized_utterance") == norm_utterance
+                                ):
+                                    recovery_record = pending
+                                    memory.pending_undelivered_operation = None
+                                    break
+                            my_inflight_ev = threading.Event()
+                            self._inflight_turn_events[(session_id, turn_key)] = my_inflight_ev
+                            break
+                    else:
+                        pending = memory.pending_undelivered_operation
+                        if isinstance(pending, dict):
+                            age_s = time.time() - float(pending.get("updated_at") or 0.0)
+                            if age_s > 300.0:
+                                memory.pending_undelivered_operation = None
+                            elif (
+                                pending.get("normalized_utterance")
+                                and pending.get("normalized_utterance") == norm_utterance
+                            ):
+                                recovery_record = pending
+                                memory.pending_undelivered_operation = None
+                        break
+                if wait_ev is not None:
+                    if cancel_check is not None:
+                        while not wait_ev.wait(timeout=0.05):
+                            if cancel_check():
+                                raise TurnCancelledError("Turn cancelled while awaiting in-flight idempotent operation.")
+                    else:
+                        wait_ev.wait(timeout=30.0)
 
-            memory.update_screen_context(screen=eff_screen, category=cat_ctx, section=sec_ctx)
-            if eff_screen == "menu_items" and sec_ctx and sec_ctx in self.section_items_db and not memory.last_options_shown:
-                sec_list = self.section_items_db[sec_ctx]
-                avail = [it for it in sec_list if it.get("available") is not False and it.get("requires_review") is not True]
-                memory.set_last_options_shown(avail or sec_list)
-            if item_ctx and item_ctx in self.all_items:
-                memory.record_item_discussion(item_ctx)
-            if input_modality:
-                memory.last_input_modality = input_modality
-            if language_preference:
-                memory.language_preference = language_preference
-
-            if not raw_msg:
-                cnt, tot = calculate_cart_totals(effective_cart)
-                is_kn_empty = (language_preference or "").lower().startswith("kn")
-                msg = (
-                    "ನಮಸ್ಕಾರ! ನಾನು ನಿಮಗೆ ಇಂದು ಏನು ಸಹಾಯ ಮಾಡಲಿ?"
-                    if is_kn_empty
-                    else "Hello! What would you like to order or explore today?"
+            if existing_record is not None:
+                live_cart = self._resolve_live_cart(
+                    session_id=session_id,
+                    state=state,
+                    cart_items=cart_items,
+                    cart_mutator=cart_mutator,
                 )
-                return KioskResponse(
-                    message=msg,
-                    screen=memory.active_screen or "home",
-                    intent="greeting",
-                    language="kn" if is_kn_empty else "en",
-                    data={"cart": effective_cart, "cart_count": cnt, "cart_total": tot},
-                    actions=[],
-                    conversation_state=self.sync_state_snapshot(session_id),
+                return self._build_response_from_operation_record(
+                    session_id=session_id,
+                    memory=memory,
+                    state=state,
+                    record=existing_record,
+                    live_cart=live_cart,
+                    cart_items_is_none=(cart_items is None),
+                    language_preference=language_preference or "AUTO",
+                    emit_event=emit_event,
+                    raw_msg=raw_msg,
+                    input_modality=input_modality,
+                    turn_key=turn_key,
+                    is_recovery=bool(existing_record.get("was_interrupted")),
+                    same_turn_replay=True,
                 )
 
-            exec_ctx = TurnExecutionContext(
+            if recovery_record is not None:
+                live_cart = self._resolve_live_cart(
+                    session_id=session_id,
+                    state=state,
+                    cart_items=cart_items,
+                    cart_mutator=cart_mutator,
+                )
+                resp = self._build_response_from_operation_record(
+                    session_id=session_id,
+                    memory=memory,
+                    state=state,
+                    record=recovery_record,
+                    live_cart=live_cart,
+                    cart_items_is_none=(cart_items is None),
+                    language_preference=language_preference or "AUTO",
+                    emit_event=emit_event,
+                    raw_msg=raw_msg,
+                    input_modality=input_modality,
+                    turn_key=turn_key,
+                    is_recovery=True,
+                    same_turn_replay=False,
+                )
+                if turn_key:
+                    self._store_completed_turn_operation(
+                        memory=memory,
+                        turn_key=turn_key,
+                        record={
+                            **recovery_record,
+                            "turn_key": turn_key,
+                            "state": "completed",
+                            "response_delivered": (emit_event is None),
+                            "delivery_confirmed": (emit_event is None),
+                            "was_interrupted": False,
+                            "dialogue_turn_number": memory.last_turn_index(),
+                            "message": resp.message,
+                            "updated_at": time.time(),
+                        },
+                    )
+                return resp
+
+        try:
+            with perf_span("context_load", "apply_turn_screen_context"):
+                self._reconcile_interrupted_assistant_turn(memory, interrupted_assistant_context)
+
+                merged_ui: Dict[str, Any] = {}
+                if isinstance(screen_context, dict):
+                    merged_ui.update(screen_context)
+                if isinstance(ui_context, dict):
+                    merged_ui.update(ui_context)
+
+                eff_screen = current_screen if (current_screen and not str(current_screen).startswith("/")) else (memory.active_screen or "home")
+                req_ui_keys = set(ui_context.keys()) if isinstance(ui_context, dict) else set()
+                if eff_screen in ("home", "categories"):
+                    for k, keep_k in (("section_id", "section_id"), ("section", "section"), ("category_id", "category_id"), ("category", "category"), ("item_id", "item_id"), ("selected_item_id", "selected_item_id")):
+                        if keep_k not in req_ui_keys:
+                            merged_ui.pop(k, None)
+                elif eff_screen == "subcategories":
+                    for k, keep_k in (("section_id", "section_id"), ("section", "section"), ("item_id", "item_id"), ("selected_item_id", "selected_item_id")):
+                        if keep_k not in req_ui_keys:
+                            merged_ui.pop(k, None)
+                cat_ctx = merged_ui.get("category_id") or merged_ui.get("category")
+                sec_ctx = merged_ui.get("section_id") or merged_ui.get("section")
+                item_ctx = merged_ui.get("item_id") or merged_ui.get("selected_item_id")
+
+                if sec_ctx and sec_ctx in self.section_meta and not cat_ctx:
+                    cat_ctx = self.section_meta[sec_ctx].get("parent_category")
+
+                memory.update_screen_context(screen=eff_screen, category=cat_ctx, section=sec_ctx)
+                if eff_screen == "menu_items" and sec_ctx and sec_ctx in self.section_items_db and not memory.last_options_shown:
+                    sec_list = self.section_items_db[sec_ctx]
+                    avail = [it for it in sec_list if it.get("available") is not False and it.get("requires_review") is not True]
+                    memory.set_last_options_shown(avail or sec_list)
+                if item_ctx and item_ctx in self.all_items:
+                    memory.record_item_discussion(item_ctx)
+                if input_modality:
+                    memory.last_input_modality = input_modality
+                if language_preference:
+                    memory.language_preference = language_preference
+
+                if not raw_msg:
+                    cnt, tot = calculate_cart_totals(effective_cart)
+                    is_kn_empty = (language_preference or "").lower().startswith("kn")
+                    msg = (
+                        "ನಮಸ್ಕಾರ! ನಾನು ನಿಮಗೆ ಇಂದು ಏನು ಸಹಾಯ ಮಾಡಲಿ?"
+                        if is_kn_empty
+                        else "Hello! What would you like to order or explore today?"
+                    )
+                    return KioskResponse(
+                        message=msg,
+                        screen=memory.active_screen or "home",
+                        intent="greeting",
+                        language="kn" if is_kn_empty else "en",
+                        data={"cart": effective_cart, "cart_count": cnt, "cart_total": tot},
+                        actions=[],
+                        conversation_state=self.sync_state_snapshot(session_id),
+                    )
+
+                exec_ctx = TurnExecutionContext(
+                    session_id=session_id,
+                    all_items=self.all_items,
+                    menu_structure=self.menu_structure,
+                    section_items_db=self.section_items_db,
+                    initial_cart=effective_cart,
+                    cart_mutator=cart_mutator,
+                    orders_store=orders_store,
+                    memory=memory,
+                    state=state,
+                )
+                starting_screen = memory.active_screen or eff_screen
+                starting_category = memory.active_category
+                starting_section = memory.active_section
+
+            resp = self._execute_turn_pipeline(
                 session_id=session_id,
-                all_items=self.all_items,
-                menu_structure=self.menu_structure,
-                section_items_db=self.section_items_db,
-                initial_cart=effective_cart,
-                cart_mutator=cart_mutator,
-                orders_store=orders_store,
-                memory=memory,
                 state=state,
+                memory=memory,
+                exec_ctx=exec_ctx,
+                raw_msg=raw_msg,
+                effective_cart=effective_cart,
+                cart_items=cart_items,
+                merged_ui=merged_ui,
+                language_preference=language_preference,
+                detected_language=detected_language,
+                stt_metadata=stt_metadata,
+                input_modality=input_modality,
+                prompt_variant=prompt_variant,
+                gemini_adapter=gemini_adapter,
+                emit_event=emit_event,
+                cancel_check=cancel_check,
+                starting_screen=starting_screen,
+                starting_category=starting_category,
+                starting_section=starting_section,
             )
-            starting_screen = memory.active_screen or eff_screen
-            starting_category = memory.active_category
-            starting_section = memory.active_section
+
+            has_pos_ops = bool(
+                exec_ctx.cart_mutated_in_turn
+                or exec_ctx.ui_mutated_in_turn
+                or any(op.get("state") == "completed" for op in exec_ctx.pos_operations)
+            )
+            pos_delivery_critical = bool(
+                exec_ctx.cart_mutated_in_turn
+                or resp.intent in {"checkout", "clarify", "add_item", "update_cart", "remove_item"}
+                or any(
+                    op.get("state") == "completed" and op.get("tool") in {
+                        "find_and_order_items", "modify_cart", "resolve_clarification", "checkout_control"
+                    }
+                    for op in exec_ctx.pos_operations
+                )
+            )
+            last_turn_num = memory.last_turn_index()
+            decision_dict = resp.data.get("decision") if isinstance(resp.data, dict) else None
+            items_summary = self._summarize_exec_operations(exec_ctx)
+            op_record: Dict[str, Any] = {
+                "turn_key": turn_key,
+                "state": "completed",
+                "response_delivered": (emit_event is None),
+                "delivery_confirmed": (emit_event is None),
+                "was_interrupted": False,
+                "dialogue_turn_number": last_turn_num,
+                "message": resp.message,
+                "intent": resp.intent,
+                "screen": resp.screen,
+                "category_id": resp.data.get("category_id") if isinstance(resp.data, dict) else None,
+                "section_id": resp.data.get("section_id") if isinstance(resp.data, dict) else None,
+                "language": resp.language,
+                "actions": list(resp.actions or []),
+                "decision": dict(decision_dict) if isinstance(decision_dict, dict) else {},
+                "clarification": resp.data.get("clarification") if isinstance(resp.data, dict) else None,
+                "data_extras": dict(exec_ctx.response_data_extras),
+                "requires_confirmation": bool(resp.requires_confirmation),
+                "tool_trace": list(exec_ctx.tool_trace),
+                "tool_results_summary": "; ".join(
+                    f"{t['name']}({t['summary']})" if t.get("summary") else t["name"]
+                    for t in exec_ctx.tool_trace
+                ) or None,
+                "items_summary": items_summary,
+                "pos_operations": list(exec_ctx.pos_operations),
+                "pos_mutated": has_pos_ops,
+                "cart_mutated": bool(exec_ctx.cart_mutated_in_turn),
+                "ui_mutated": bool(exec_ctx.ui_mutated_in_turn),
+                "normalized_utterance": norm_utterance,
+                "updated_at": time.time(),
+            }
+            if turn_key:
+                self._store_completed_turn_operation(memory=memory, turn_key=turn_key, record=op_record)
+            with self._ledger_lock:
+                if emit_event is not None and pos_delivery_critical:
+                    memory.pending_undelivered_operation = dict(op_record)
+                elif emit_event is None:
+                    memory.pending_undelivered_operation = None
+            return resp
+        except TurnCancelledError:
+            interaction_archive.record_event(
+                session_id=session_id,
+                event_type="turn_cancelled",
+                source_component="conversation_service._process_message_inner",
+                channel="voice" if str(input_modality or "").strip().lower() in {"voice", "spoken", "mic"} else "touch",
+                payload={"utterance": raw_msg, "reason": "disconnect_or_barge_in"},
+            )
+            self._persist_incomplete_committed_ops(
+                memory=memory,
+                exec_ctx=exec_ctx if "exec_ctx" in locals() else None,
+                turn_key=turn_key,
+                raw_msg=raw_msg,
+                norm_utterance=norm_utterance,
+                input_modality=input_modality,
+                language_preference=language_preference,
+                starting_screen=starting_screen if "starting_screen" in locals() else (current_screen or "home"),
+                starting_category=starting_category if "starting_category" in locals() else None,
+                starting_section=starting_section if "starting_section" in locals() else None,
+                failure_reason="disconnect",
+            )
+            raise
+        except Exception as exc:
+            logger.exception("Unhandled error during turn processing (session=%s, turn_key=%s)", session_id, turn_key)
+            interaction_archive.record_event(
+                session_id=session_id,
+                event_type="turn_error",
+                source_component="conversation_service._process_message_inner",
+                channel="voice" if str(input_modality or "").strip().lower() in {"voice", "spoken", "mic"} else "touch",
+                payload={"utterance": raw_msg, "error_type": type(exc).__name__},
+                recording_status="partial",
+            )
+            self._persist_incomplete_committed_ops(
+                memory=memory,
+                exec_ctx=exec_ctx if "exec_ctx" in locals() else None,
+                turn_key=turn_key,
+                raw_msg=raw_msg,
+                norm_utterance=norm_utterance,
+                input_modality=input_modality,
+                language_preference=language_preference,
+                starting_screen=starting_screen if "starting_screen" in locals() else (current_screen or "home"),
+                starting_category=starting_category if "starting_category" in locals() else None,
+                starting_section=starting_section if "starting_section" in locals() else None,
+                failure_reason="post_pos_error",
+            )
+            raise
+        finally:
+            _cleanup_inflight()
+
+    def _execute_turn_pipeline(
+        self,
+        *,
+        session_id: str,
+        state: Dict[str, Any],
+        memory: SessionConversationMemory,
+        exec_ctx: TurnExecutionContext,
+        raw_msg: str,
+        effective_cart: List[Dict[str, Any]],
+        cart_items: Optional[List[Dict[str, Any]]],
+        merged_ui: Dict[str, Any],
+        language_preference: Optional[str],
+        detected_language: Optional[str],
+        stt_metadata: Optional[Dict[str, Any]],
+        input_modality: Optional[str],
+        prompt_variant: str,
+        gemini_adapter: Optional[str],
+        emit_event: Optional[Callable[[str, Dict[str, Any]], None]],
+        cancel_check: Optional[Callable[[], bool]],
+        starting_screen: str,
+        starting_category: Optional[str],
+        starting_section: Optional[str],
+    ) -> KioskResponse:
 
         primary_provider_cfg = self.model_adapter._get_primary_provider()
         fallback_enabled_cfg = self.model_adapter._is_fallback_enabled()
@@ -605,10 +869,15 @@ class PrasadamConversationEngine:
 
         with perf_span("response_generation", "build_system_prompt") as prompt_meta:
             system_prompt = self._build_system_prompt(variant=prompt_variant)
-            history_messages = self._build_layer_b_history_messages(
-                memory=memory,
+            history_max_turns = self._resolve_layer_b_max_turns(
                 variant=prompt_variant,
                 stable_cache=stable_tool_cache,
+            )
+            history_messages, retained_layer_c, pre_turn_last_idx = (
+                memory.build_history_and_retained_layer_c(
+                    max_turns=history_max_turns,
+                    preserve_prompt_user_content=stable_tool_cache,
+                )
             )
             layer_c_context = self._build_layer_c_live_context(
                 memory=memory,
@@ -618,10 +887,11 @@ class PrasadamConversationEngine:
                 detected_language=detected_language,
                 stt_metadata=stt_metadata,
             )
-            current_user_content = self._format_user_turn_with_layer_c(
+            current_user_content, layer_c_emitted_keys = self._format_user_turn_with_layer_c_delta(
                 raw_msg=raw_msg,
                 layer_c=layer_c_context,
                 language_preference=language_preference or "AUTO",
+                previous_layer_c=retained_layer_c,
             )
             if prompt_meta is not None:
                 prompt_meta.update({
@@ -634,6 +904,55 @@ class PrasadamConversationEngine:
                 })
 
         perf_rec = get_current_perf_record()
+        archive_turn_id = f"turn_{uuid.uuid4().hex[:12]}"
+        archive_ix_id = getattr(perf_rec, "interaction_id", None) if perf_rec else None
+        archive_channel = "voice" if str(input_modality or "").strip().lower() in {"voice", "spoken", "mic"} else "touch"
+        archive_inv_order = 0
+        archive_tool_order = 0
+        archive_last_inv_id: Optional[str] = None
+        archive_tool_exec_ids: List[str] = []
+
+        start_cnt, start_tot = calculate_cart_totals(effective_cart)
+        interaction_archive.record_event(
+            session_id=session_id,
+            turn_id=archive_turn_id,
+            event_type="customer_message",
+            source_component="conversation_service._execute_turn_pipeline",
+            interaction_id=archive_ix_id,
+            channel=archive_channel,
+            payload={
+                "utterance": raw_msg,
+                "language_preference": language_preference,
+                "detected_language": detected_language,
+                "stt_metadata": stt_metadata,
+                "starting_screen": starting_screen,
+                "starting_category": starting_category,
+                "starting_section": starting_section,
+            },
+        )
+        interaction_archive.record_pos_snapshot(
+            session_id=session_id,
+            turn_id=archive_turn_id,
+            boundary="turn_start",
+            cart_after=list(effective_cart),
+            item_count=start_cnt,
+            cart_total=start_tot,
+        )
+        interaction_archive.record_event(
+            session_id=session_id,
+            turn_id=archive_turn_id,
+            event_type="context_assembled",
+            source_component="conversation_service._execute_turn_pipeline",
+            interaction_id=archive_ix_id,
+            channel=archive_channel,
+            payload={
+                "prompt_variant": prompt_variant,
+                "history_turns": len(memory.dialogue_turns),
+                "history_messages_count": len(history_messages),
+                "layer_c_emitted_keys": list(layer_c_emitted_keys or []),
+                "cart_items_count": len(effective_cart),
+            },
+        )
         history_bytes = len(json.dumps(history_messages or [], ensure_ascii=False).encode("utf-8"))
         system_prompt_bytes = len((system_prompt or "").encode("utf-8"))
         live_context_bytes = len((current_user_content or "").encode("utf-8"))
@@ -661,6 +980,9 @@ class PrasadamConversationEngine:
         total_tool_calls = 0
         fact_correction_attempted = False
         fact_correction_pending = False
+        require_tool_call_retry = False
+        pos_state_emitted_in_turn = False
+        last_emitted_pos_sig: Optional[Tuple[Any, ...]] = None
         emitted_clauses: List[str] = []
         emitted_clause_chars = 0
 
@@ -671,6 +993,8 @@ class PrasadamConversationEngine:
                     return max(64, min(1024, int(raw_mt)))
                 except ValueError:
                     pass
+            if primary_provider_cfg == "lm_studio" and self.model_adapter._lm_studio_forces_reasoning():
+                return 512 if verbalize else 640
             if primary_provider_cfg in ("lm_studio", "llama_server"):
                 return 160 if verbalize else 220
             return 512
@@ -701,12 +1025,30 @@ class PrasadamConversationEngine:
                 cart_count=cur_cart_count,
                 exec_ctx=exec_ctx,
                 fact_correction_pending=fact_correction_pending,
+                require_tool_call=require_tool_call_retry,
             )
-            is_verbalization_only = (len(selected_tools) == 0 and round_idx >= 1 and not fact_correction_pending)
+            unresolved_nav_now = exec_ctx.has_unresolved_browse_navigation(
+                starting_screen=starting_screen,
+                starting_category=starting_category,
+                starting_section=starting_section,
+            )
+            is_verbalization_only = (
+                len(selected_tools) == 0
+                and round_idx >= 1
+                and not fact_correction_pending
+                and not require_tool_call_retry
+                and not unresolved_nav_now
+            )
             fact_correction_pending = False
+            require_tool_call_retry = False
 
             call_messages = messages
             llm_call_start_idx = len(perf_rec.llm_calls) if perf_rec else 0
+            inv_started_at = datetime.now(timezone.utc)
+            inv_t0 = time.perf_counter()
+            inv_tools_used: List[Dict[str, Any]] = selected_tools
+            inv_tool_choice_used: str = str(selected_tool_choice)
+            inv_max_tokens_used: int = 512
             if active_adapter == "interactions":
                 if self.interactions_adapter is None:
                     llm_res = {
@@ -791,17 +1133,75 @@ class PrasadamConversationEngine:
                     }]
                 elif stable_tool_cache and round_idx >= 1 and selected_tools:
                     allowed_csv = ", ".join(t["name"] for t in selected_tools)
+                    needs_action_step = bool(
+                        str(selected_tool_choice).lower() in ("required", "any")
+                        or exec_ctx.has_unresolved_browse_navigation(
+                            starting_screen=starting_screen,
+                            starting_category=starting_category,
+                            starting_section=starting_section,
+                        )
+                        or any(
+                            o.get("name") == "browse_or_search_menu"
+                            and (o.get("args") or {}).get("mode", "browse") == "order"
+                            and (o.get("result") or {}).get("resolution_status") in {"ambiguous", "pack_ambiguity"}
+                            for rnd in exec_ctx.round_tool_outcomes[-1:]
+                            for o in rnd
+                        )
+                    )
+                    step_instruction = (
+                        f"[SYSTEM]: Allowed tools for this step: {allowed_csv}. Call the required tool to complete the screen/order step before replying."
+                        if needs_action_step
+                        else f"[SYSTEM]: Allowed tools for this step: {allowed_csv}. Or reply concisely now."
+                    )
                     call_messages = messages + [{
                         "role": "user",
-                        "content": f"[SYSTEM]: Allowed tools for this step: {allowed_csv}. Or reply concisely now.",
+                        "content": step_instruction,
                     }]
 
                 llm_tools = list(TOOL_DECLARATIONS) if stable_tool_cache else selected_tools
                 llm_tool_choice = (
-                    "none"
-                    if tools_closed
-                    else ("auto" if stable_tool_cache else selected_tool_choice)
+                    "required"
+                    if (not tools_closed and str(selected_tool_choice).lower() in ("required", "any"))
+                    else (
+                        "auto"
+                        if stable_tool_cache
+                        else ("none" if tools_closed else selected_tool_choice)
+                    )
                 )
+                if is_verbalization_only and emit_event is not None and exec_ctx.tool_trace:
+                    # Emit any pending deterministic navigation pos_state BEFORE Round 2+ audio clauses stream
+                    if exec_ctx.maybe_apply_browse_fallback_navigation(
+                        starting_screen=starting_screen,
+                        starting_category=starting_category,
+                        starting_section=starting_section,
+                    ):
+                        pre_tts_dec = exec_ctx.resolve_turn_decision(starting_screen=starting_screen)
+                        pre_sig = (
+                            pre_tts_dec.target_screen,
+                            pre_tts_dec.intent,
+                            len(pre_tts_dec.actions),
+                            len(exec_ctx.cart),
+                            sum(int(c.get("quantity", 1)) for c in exec_ctx.cart if isinstance(c, dict)),
+                        )
+                        if pre_sig != last_emitted_pos_sig:
+                            pos_cnt, pos_tot = calculate_cart_totals(exec_ctx.cart)
+                            emit_event("pos_state", {
+                                "cart": list(exec_ctx.cart),
+                                "cart_count": pos_cnt,
+                                "cart_total": pos_tot,
+                                "actions": list(pre_tts_dec.actions),
+                                "screen": pre_tts_dec.target_screen,
+                                "intent": pre_tts_dec.intent,
+                                "decision": pre_tts_dec.to_summary_dict(),
+                                "tool_trace": list(exec_ctx.tool_trace),
+                                "pos_operations": list(exec_ctx.pos_operations),
+                                "pos_mutated": bool(exec_ctx.cart_mutated_in_turn),
+                                "operation_id": (exec_ctx.pos_operations[-1].get("op_id") if exec_ctx.pos_operations else None),
+                                "clarification_active": bool(memory.get_clarification_state()),
+                                **exec_ctx.response_data_extras,
+                            })
+                            pos_state_emitted_in_turn = True
+                            last_emitted_pos_sig = pre_sig
                 stream_buf = ""
                 stream_aborted_for_digits = False
 
@@ -825,17 +1225,86 @@ class PrasadamConversationEngine:
                             _emit_safe_clause(head)
                             stream_buf = tail
 
+                inv_tools_used = llm_tools
+                inv_tool_choice_used = str(llm_tool_choice)
+                inv_max_tokens_used = _resolve_turn_max_tokens(is_verbalization_only)
                 llm_res = self.model_adapter.generate_with_tools(
                     system_prompt=system_prompt,
                     messages=call_messages,
                     tools=llm_tools,
                     temperature=0.1,
-                    max_tokens=_resolve_turn_max_tokens(is_verbalization_only),
+                    max_tokens=inv_max_tokens_used,
                     tool_choice=llm_tool_choice,
                     retry_transient=True,
                     on_text_delta=_on_round_text_delta if (emit_event is not None and is_verbalization_only) else None,
                     cancel_check=cancel_check,
                 )
+            inv_ended_at = datetime.now(timezone.utc)
+            inv_dur_ms = round((time.perf_counter() - inv_t0) * 1000.0, 3)
+            archive_inv_order += 1
+            inv_usage = llm_res.get("usage") if isinstance(llm_res.get("usage"), dict) else {}
+            inv_parse_errors = [
+                tc["argument_error"]
+                for tc in (llm_res.get("tool_calls") or [])
+                if isinstance(tc, dict) and tc.get("argument_error")
+            ]
+            archive_last_inv_id = interaction_archive.record_model_invocation(
+                session_id=session_id,
+                turn_id=archive_turn_id,
+                interaction_id=archive_ix_id,
+                round_index=round_idx,
+                invocation_order=archive_inv_order,
+                provider=llm_res.get("provider") or primary_provider_cfg,
+                model=llm_res.get("model"),
+                prompt_variant=prompt_variant,
+                generation_settings={
+                    "temperature": 0.1,
+                    "max_tokens": inv_max_tokens_used,
+                    "tool_choice": inv_tool_choice_used,
+                    "adapter": active_adapter,
+                },
+                started_at=inv_started_at,
+                ended_at=inv_ended_at,
+                duration_ms=inv_dur_ms,
+                input_tokens=inv_usage.get("prompt_tokens"),
+                cached_tokens=inv_usage.get("cached_tokens"),
+                output_tokens=inv_usage.get("output_tokens"),
+                total_tokens=inv_usage.get("total_tokens"),
+                finish_reason=llm_res.get("finish_reason"),
+                system_prompt=system_prompt,
+                request_messages=call_messages,
+                available_tools=inv_tools_used,
+                kiosk_context=layer_c_context,
+                raw_response=llm_res.get("provider_opaque"),
+                parsed_response={
+                    "content": llm_res.get("content"),
+                    "tool_calls": llm_res.get("tool_calls") or [],
+                },
+                parse_errors=inv_parse_errors,
+                retry_info={
+                    "fallback_attempted": bool(llm_res.get("fallback_attempted")),
+                    "fallback_provider": llm_res.get("fallback_provider"),
+                    "primary_error": llm_res.get("primary_error"),
+                    "provider_errors": llm_res.get("provider_errors"),
+                },
+                ok=bool(llm_res.get("ok")),
+                error_detail=llm_res.get("error"),
+            )
+            interaction_archive.record_event(
+                session_id=session_id,
+                turn_id=archive_turn_id,
+                event_type="model_invocation",
+                source_component="conversation_service._execute_turn_pipeline",
+                interaction_id=archive_ix_id,
+                channel=archive_channel,
+                payload={
+                    "invocation_id": archive_last_inv_id,
+                    "round_index": round_idx,
+                    "ok": bool(llm_res.get("ok")),
+                    "finish_reason": llm_res.get("finish_reason"),
+                    "tool_call_count": len(llm_res.get("tool_calls") or []),
+                },
+            )
             if (cancel_check is not None and cancel_check()) or llm_res.get("cancelled"):
                 raise TurnCancelledError("Turn cancelled during LLM generation.")
 
@@ -901,9 +1370,11 @@ class PrasadamConversationEngine:
             candidate_text = (llm_res.get("content") or "").strip()
             allowed_names = {t["name"] for t in selected_tools}
 
+            blocked_unexposed_tools = False
             # Enforce capability boundary: never execute tools when this round exposed none
             if tool_calls and not selected_tools:
                 logger.warning("Blocked %d unexposed tool call(s) during 0-tool verbalization round.", len(tool_calls))
+                blocked_unexposed_tools = True
                 tool_calls = []
 
             if tool_calls:
@@ -915,22 +1386,57 @@ class PrasadamConversationEngine:
                     "tool_calls": tool_calls,
                     "provider_opaque": llm_res.get("provider_opaque") or {},
                 })
+                round_has_find_and_order = any(
+                    isinstance(t, dict) and t.get("name") == "find_and_order_items"
+                    for t in tool_calls
+                )
                 for tc in tool_calls:
                     tc_name = tc.get("name", "")
-                    if stable_tool_cache and tc_name not in allowed_names:
+                    tc_args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+                    archive_tool_order += 1
+                    te_started_at = datetime.now(timezone.utc)
+                    te_t0 = time.perf_counter()
+                    cart_before_tool = copy.deepcopy(exec_ctx.cart)
+                    val_outcome = "valid"
+                    val_error: Optional[str] = None
+                    te_exc_error: Optional[str] = None
+
+                    if (
+                        round_has_find_and_order
+                        and tc_name == "resolve_clarification"
+                        and tc_args.get("action") == "select"
+                    ):
+                        logger.warning(
+                            "Blocked stale resolve_clarification(select, item_id=%s) in same round as find_and_order_items.",
+                            tc_args.get("item_id"),
+                        )
+                        val_outcome = "disallowed_tool"
+                        val_error = (
+                            "Cannot call resolve_clarification(action='select') alongside a new find_and_order_items order. "
+                            "Only resolve a pending clarification when the customer explicitly selects one of its options."
+                        )
+                        tool_out = {"success": False, "error": val_error}
+                        exec_ctx.record_external_tool_outcome(tc_name, tc.get("arguments"), tool_out)
+                    elif stable_tool_cache and tc_name not in allowed_names:
                         logger.warning("Blocked disallowed tool call '%s' (allowed=%s)", tc_name, sorted(allowed_names))
+                        val_outcome = "disallowed_tool"
+                        val_error = f"Tool '{tc_name}' is not allowed right now; use {sorted(allowed_names)} or summarize verified state."
                         tool_out = {
                             "success": False,
-                            "error": f"Tool '{tc_name}' is not allowed right now; use {sorted(allowed_names)} or summarize verified state.",
+                            "error": val_error,
                         }
                         exec_ctx.record_external_tool_outcome(tc_name, tc.get("arguments"), tool_out)
                     elif total_tool_calls >= self.MAX_CALLS_PER_TURN:
+                        val_outcome = "budget_exceeded"
+                        val_error = "Per-turn tool call budget reached. Summarize verified results concisely now."
                         tool_out = {
                             "success": False,
-                            "error": "Per-turn tool call budget reached. Summarize verified results concisely now.",
+                            "error": val_error,
                         }
                         exec_ctx.record_external_tool_outcome(tc_name, tc.get("arguments"), tool_out)
                     elif tc.get("argument_error"):
+                        val_outcome = "malformed_json"
+                        val_error = str(tc["argument_error"])
                         tool_out = {
                             "success": False,
                             "error": f"Tool call argument error for {tc_name}: {tc['argument_error']}",
@@ -938,11 +1444,115 @@ class PrasadamConversationEngine:
                         exec_ctx.record_external_tool_outcome(tc_name, tc.get("arguments"), tool_out)
                     else:
                         total_tool_calls += 1
-                        tool_out = exec_ctx.execute_tool(tc_name, tc.get("arguments") or {})
+                        try:
+                            tool_out = exec_ctx.execute_tool(tc_name, tc.get("arguments") or {})
+                        except Exception as tool_exc:
+                            te_exc_error = f"{type(tool_exc).__name__}: {tool_exc}"
+                            te_ended_at = datetime.now(timezone.utc)
+                            te_dur_ms = round((time.perf_counter() - te_t0) * 1000.0, 3)
+                            interaction_archive.record_tool_execution(
+                                session_id=session_id,
+                                turn_id=archive_turn_id,
+                                invocation_id=archive_last_inv_id,
+                                execution_order=archive_tool_order,
+                                tool_call_id=tc.get("id"),
+                                tool_name=tc_name,
+                                raw_arguments=tc.get("raw_arguments"),
+                                model_arguments=tc.get("arguments"),
+                                validated_arguments=tc.get("arguments"),
+                                validation_outcome="valid",
+                                started_at=te_started_at,
+                                ended_at=te_ended_at,
+                                duration_ms=te_dur_ms,
+                                status="failure",
+                                result=None,
+                                error_detail=te_exc_error,
+                                returned_to_model=False,
+                            )
+                            raise
+                        err_txt = str((tool_out or {}).get("error") or "")
+                        if err_txt.startswith("Unknown tool "):
+                            val_outcome = "unknown_tool"
+                            val_error = err_txt
+                        elif err_txt.startswith("Invalid arguments for "):
+                            val_outcome = "schema_rejected"
+                            val_error = err_txt
+
+                    te_ended_at = datetime.now(timezone.utc)
+                    te_dur_ms = round((time.perf_counter() - te_t0) * 1000.0, 3)
 
                     llm_tool_out = tool_out
-                    if isinstance(tool_out, dict) and (tool_out.get("browse_selection") or tool_out.get("clarification")) and "items" in tool_out:
-                        llm_tool_out = {k: v for k, v in tool_out.items() if k != "items"}
+                    if isinstance(tool_out, dict) and "items" in tool_out and isinstance(tool_out["items"], list):
+                        if tool_out.get("browse_selection") or tool_out.get("clarification"):
+                            llm_tool_out = {k: v for k, v in tool_out.items() if k != "items"}
+                        elif len(tool_out["items"]) > 6:
+                            llm_tool_out = dict(tool_out)
+                            llm_tool_out["items"] = [
+                                {k: it.get(k) for k in ("id", "name", "price") if it.get(k) is not None}
+                                for it in tool_out["items"][:6]
+                                if isinstance(it, dict)
+                            ]
+                            llm_tool_out["items_truncated_for_llm"] = True
+
+                    if val_outcome in {"disallowed_tool", "budget_exceeded", "malformed_json", "unknown_tool", "schema_rejected"}:
+                        te_status = "rejected"
+                    elif isinstance(tool_out, dict) and tool_out.get("duplicate_prevented"):
+                        te_status = "skipped_duplicate"
+                    elif "timeout" in str((tool_out or {}).get("error") or "").lower():
+                        te_status = "timeout"
+                    elif isinstance(tool_out, dict) and tool_out.get("partial_success"):
+                        te_status = "partial_success"
+                    elif isinstance(tool_out, dict) and tool_out.get("success") is True:
+                        te_status = "success"
+                    else:
+                        te_status = "failure"
+
+                    te_id = interaction_archive.record_tool_execution(
+                        session_id=session_id,
+                        turn_id=archive_turn_id,
+                        invocation_id=archive_last_inv_id,
+                        execution_order=archive_tool_order,
+                        tool_call_id=tc.get("id"),
+                        tool_name=tc_name,
+                        raw_arguments=tc.get("raw_arguments"),
+                        model_arguments=tc.get("arguments"),
+                        validated_arguments=(tc.get("arguments") if val_outcome == "valid" else None),
+                        validation_outcome=val_outcome,
+                        validation_error=val_error,
+                        started_at=te_started_at,
+                        ended_at=te_ended_at,
+                        duration_ms=te_dur_ms,
+                        status=te_status,
+                        result=tool_out,
+                        error_detail=(tool_out.get("error") if isinstance(tool_out, dict) else None),
+                        returned_to_model=True,
+                        returned_payload=llm_tool_out if isinstance(llm_tool_out, dict) else {"value": llm_tool_out},
+                    )
+                    if te_id:
+                        archive_tool_exec_ids.append(te_id)
+
+                    if cart_before_tool != exec_ctx.cart or tc_name in {
+                        "find_and_order_items", "modify_cart", "resolve_clarification", "checkout_control"
+                    }:
+                        post_cnt, post_tot = calculate_cart_totals(exec_ctx.cart)
+                        interaction_archive.record_pos_snapshot(
+                            session_id=session_id,
+                            turn_id=archive_turn_id,
+                            tool_execution_id=te_id,
+                            boundary="post_mutation",
+                            cart_before=cart_before_tool,
+                            mutation_requested={"tool": tc_name, "arguments": tc.get("arguments")},
+                            mutation_committed=(
+                                tool_out.get("cart_actions") if isinstance(tool_out, dict) and tool_out.get("cart_actions") is not None else tool_out
+                            ),
+                            cart_after=list(exec_ctx.cart),
+                            item_count=post_cnt,
+                            cart_total=post_tot,
+                            success=bool(isinstance(tool_out, dict) and tool_out.get("success")),
+                            partial_success=bool(isinstance(tool_out, dict) and tool_out.get("partial_success")),
+                            error_detail=(tool_out.get("error") if isinstance(tool_out, dict) else None),
+                        )
+
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc["id"],
@@ -958,17 +1568,38 @@ class PrasadamConversationEngine:
                     starting_category=starting_category,
                     starting_section=starting_section,
                 )
-                if emit_event is not None:
-                    pos_cnt, pos_tot = calculate_cart_totals(exec_ctx.cart)
-                    emit_event("pos_state", {
-                        "cart": list(exec_ctx.cart),
-                        "cart_count": pos_cnt,
-                        "cart_total": pos_tot,
-                        "actions": list(exec_ctx.ui_actions),
-                        "screen": exec_ctx.target_screen or memory.active_screen or eff_screen or "home",
-                        "intent": exec_ctx.last_intent or "conversational_response",
-                        **exec_ctx.response_data_extras,
-                    })
+                if emit_event is not None and (
+                    fast_reply
+                    or exec_ctx.cart_mutated_in_turn
+                    or exec_ctx.ui_mutated_in_turn
+                ):
+                    round_decision = exec_ctx.resolve_turn_decision(starting_screen=starting_screen)
+                    pos_sig = (
+                        round_decision.target_screen,
+                        round_decision.intent,
+                        len(round_decision.actions),
+                        len(exec_ctx.cart),
+                        sum(int(c.get("quantity", 1)) for c in exec_ctx.cart if isinstance(c, dict)),
+                    )
+                    if pos_sig != last_emitted_pos_sig:
+                        pos_cnt, pos_tot = calculate_cart_totals(exec_ctx.cart)
+                        emit_event("pos_state", {
+                            "cart": list(exec_ctx.cart),
+                            "cart_count": pos_cnt,
+                            "cart_total": pos_tot,
+                            "actions": list(round_decision.actions),
+                            "screen": round_decision.target_screen,
+                            "intent": round_decision.intent,
+                            "decision": round_decision.to_summary_dict(),
+                            "tool_trace": list(exec_ctx.tool_trace),
+                            "pos_operations": list(exec_ctx.pos_operations),
+                            "pos_mutated": bool(exec_ctx.cart_mutated_in_turn),
+                            "operation_id": (exec_ctx.pos_operations[-1].get("op_id") if exec_ctx.pos_operations else None),
+                            "clarification_active": bool(memory.get_clarification_state()),
+                            **exec_ctx.response_data_extras,
+                        })
+                        pos_state_emitted_in_turn = True
+                        last_emitted_pos_sig = pos_sig
                 if fast_reply:
                     if perf_rec:
                         perf_rec.add_note("fast_post_tool_reply")
@@ -976,17 +1607,85 @@ class PrasadamConversationEngine:
                     break
                 continue
 
-            # No tool calls -> validate final text against factual catalog/cart invariants
+            # No tool calls -> apply deterministic browse fallback if applicable, then validate facts & provenance
+            if exec_ctx.tool_trace:
+                if exec_ctx.maybe_apply_browse_fallback_navigation(
+                    starting_screen=starting_screen,
+                    starting_category=starting_category,
+                    starting_section=starting_section,
+                ):
+                    if emit_event is not None:
+                        fb_decision = exec_ctx.resolve_turn_decision(starting_screen=starting_screen)
+                        pos_cnt, pos_tot = calculate_cart_totals(exec_ctx.cart)
+                        emit_event("pos_state", {
+                            "cart": list(exec_ctx.cart),
+                            "cart_count": pos_cnt,
+                            "cart_total": pos_tot,
+                            "actions": list(fb_decision.actions),
+                            "screen": fb_decision.target_screen,
+                            "intent": fb_decision.intent,
+                            "decision": fb_decision.to_summary_dict(),
+                            "tool_trace": list(exec_ctx.tool_trace),
+                            "pos_operations": list(exec_ctx.pos_operations),
+                            "pos_mutated": bool(exec_ctx.cart_mutated_in_turn),
+                            "operation_id": (exec_ctx.pos_operations[-1].get("op_id") if exec_ctx.pos_operations else None),
+                            "clarification_active": bool(memory.get_clarification_state()),
+                            **exec_ctx.response_data_extras,
+                        })
+                        pos_state_emitted_in_turn = True
+
+            if blocked_unexposed_tools and not candidate_text:
+                if perf_rec:
+                    perf_rec.add_note("blocked_tool_empty_text_fallback")
+                final_text = self._format_verified_outcome_summary(
+                    exec_ctx,
+                    prefer_kn=self._prefer_kannada_fallback(raw_msg, language_preference),
+                )
+                break
+
             with perf_span("response_generation", "verify_response_facts"):
                 is_valid, correction_hint = self._verify_response_facts(candidate_text, exec_ctx)
             if not is_valid and not fact_correction_attempted and round_idx + 1 < self.MAX_TOOL_ROUNDS:
                 fact_correction_attempted = True
-                fact_correction_pending = True
+                has_tool_results = bool(exec_ctx.tool_trace)
+                needs_tool_action = bool(
+                    not has_tool_results
+                    or exec_ctx.has_unresolved_browse_navigation(
+                        starting_screen=starting_screen,
+                        starting_category=starting_category,
+                        starting_section=starting_section,
+                    )
+                    or (
+                        any(
+                            o.get("name") == "browse_or_search_menu"
+                            and (o.get("args") or {}).get("mode", "browse") == "order"
+                            and (o.get("result") or {}).get("resolution_status") in {"ambiguous", "pack_ambiguity"}
+                            for rnd in exec_ctx.round_tool_outcomes
+                            for o in rnd
+                        )
+                        and exec_ctx.target_screen is None
+                        and not exec_ctx.cart_mutated_in_turn
+                    )
+                )
+                fact_correction_pending = not needs_tool_action
+                require_tool_call_retry = bool(needs_tool_action)
                 messages.append({"role": "assistant", "content": candidate_text})
                 round_start_msg_idx = len(messages)
+                if not needs_tool_action:
+                    correction_msg = (
+                        f"[SYSTEM FACT CHECK]: {correction_hint} Please regenerate your reply accurately "
+                        "in plain text without calling any tools, using ONLY verified tool results and live cart state."
+                    )
+                else:
+                    correction_msg = (
+                        f"[SYSTEM FACT CHECK]: {correction_hint} "
+                        "Do NOT re-add items already in the cart. Only call `find_and_order_items` if the customer's current message explicitly asks to order a dish. "
+                        "If the customer is finished ordering or asking to checkout, call `checkout_control` with `action='initiate_checkout'`. "
+                        "Otherwise reply concisely using only LIVE AUTHORITATIVE CART."
+                    )
                 messages.append({
                     "role": "user",
-                    "content": f"[SYSTEM FACT CHECK]: {correction_hint} Please regenerate your reply accurately in plain text without calling any tools, using ONLY verified tool results and live cart state.",
+                    "content": correction_msg,
                 })
                 continue
 
@@ -1003,6 +1702,11 @@ class PrasadamConversationEngine:
         if not provider_outage and final_text is None:
             call_messages = messages
             llm_call_start_idx = len(perf_rec.llm_calls) if perf_rec else 0
+            synth_started_at = datetime.now(timezone.utc)
+            synth_t0 = time.perf_counter()
+            synth_req_msgs = messages
+            synth_tools_used: List[Dict[str, Any]] = []
+            synth_tool_choice_used = "none"
             if active_adapter == "interactions":
                 if self.interactions_adapter is None:
                     synth_res = {"ok": False, "error": "GeminiInteractionsAdapter unavailable"}
@@ -1045,17 +1749,63 @@ class PrasadamConversationEngine:
                         if new_iid:
                             turn_prev_interaction_id = new_iid
             else:
+                synth_tools = list(TOOL_DECLARATIONS) if stable_tool_cache else []
+                synth_tool_choice = "auto" if stable_tool_cache else "none"
+                synth_req_msgs = messages + [{
+                    "role": "user",
+                    "content": "[SYSTEM]: Tool execution is complete. Provide your final concise reply to the customer strictly from the tool results above without calling any tools.",
+                }]
+                synth_tools_used = synth_tools
+                synth_tool_choice_used = synth_tool_choice
                 synth_res = self.model_adapter.generate_with_tools(
                     system_prompt=system_prompt,
-                    messages=messages + [{
-                        "role": "user",
-                        "content": "[SYSTEM]: Tool execution is complete. Provide your final concise reply to the customer strictly from the tool results above.",
-                    }],
-                    tools=[],
+                    messages=synth_req_msgs,
+                    tools=synth_tools,
                     temperature=0.1,
                     max_tokens=400,
+                    tool_choice=synth_tool_choice,
                     retry_transient=True,
                 )
+            synth_ended_at = datetime.now(timezone.utc)
+            synth_dur_ms = round((time.perf_counter() - synth_t0) * 1000.0, 3)
+            archive_inv_order += 1
+            synth_usage = synth_res.get("usage") if isinstance(synth_res.get("usage"), dict) else {}
+            archive_last_inv_id = interaction_archive.record_model_invocation(
+                session_id=session_id,
+                turn_id=archive_turn_id,
+                interaction_id=archive_ix_id,
+                round_index=self.MAX_TOOL_ROUNDS,
+                invocation_order=archive_inv_order,
+                provider=synth_res.get("provider") or primary_provider_cfg,
+                model=synth_res.get("model"),
+                prompt_variant=prompt_variant,
+                generation_settings={
+                    "temperature": 0.1,
+                    "max_tokens": 400,
+                    "tool_choice": synth_tool_choice_used,
+                    "adapter": active_adapter,
+                    "synthesis": True,
+                },
+                started_at=synth_started_at,
+                ended_at=synth_ended_at,
+                duration_ms=synth_dur_ms,
+                input_tokens=synth_usage.get("prompt_tokens"),
+                cached_tokens=synth_usage.get("cached_tokens"),
+                output_tokens=synth_usage.get("output_tokens"),
+                total_tokens=synth_usage.get("total_tokens"),
+                finish_reason=synth_res.get("finish_reason"),
+                system_prompt=system_prompt,
+                request_messages=synth_req_msgs,
+                available_tools=synth_tools_used,
+                kiosk_context=layer_c_context,
+                raw_response=synth_res.get("provider_opaque"),
+                parsed_response={
+                    "content": synth_res.get("content"),
+                    "tool_calls": synth_res.get("tool_calls") or [],
+                },
+                ok=bool(synth_res.get("ok")),
+                error_detail=synth_res.get("error"),
+            )
             if perf_rec:
                 for call_entry in perf_rec.llm_calls[llm_call_start_idx:]:
                     call_entry["round"] = "synthesis"
@@ -1068,12 +1818,20 @@ class PrasadamConversationEngine:
                 used_provider = synth_res.get("provider") or used_provider
                 used_model = synth_res.get("model") or used_model
                 cand = (synth_res.get("content") or "").strip()
-                with perf_span("response_generation", "verify_synthesis_facts"):
-                    ok_facts, _ = self._verify_response_facts(cand, exec_ctx)
-                final_text = cand if ok_facts else self._format_verified_outcome_summary(
-                    exec_ctx,
-                    prefer_kn=self._prefer_kannada_fallback(raw_msg, language_preference),
-                )
+                if not cand:
+                    if synth_res.get("tool_calls") and perf_rec:
+                        perf_rec.add_note("synthesis_blocked_tool_empty_text_fallback")
+                    final_text = self._format_verified_outcome_summary(
+                        exec_ctx,
+                        prefer_kn=self._prefer_kannada_fallback(raw_msg, language_preference),
+                    )
+                else:
+                    with perf_span("response_generation", "verify_synthesis_facts"):
+                        ok_facts, _ = self._verify_response_facts(cand, exec_ctx)
+                    final_text = cand if ok_facts else self._format_verified_outcome_summary(
+                        exec_ctx,
+                        prefer_kn=self._prefer_kannada_fallback(raw_msg, language_preference),
+                    )
             else:
                 provider_outage = True
                 primary_error_note = synth_res.get("primary_error") or synth_res.get("error") or primary_error_note
@@ -1098,7 +1856,7 @@ class PrasadamConversationEngine:
             if active_adapter == "interactions":
                 memory.gemini_interaction_id = None
                 memory.gemini_interaction_updated_at = None
-            return self._build_outage_response(
+            outage_resp = self._build_outage_response(
                 raw_msg=raw_msg,
                 session_id=session_id,
                 exec_ctx=exec_ctx,
@@ -1106,9 +1864,68 @@ class PrasadamConversationEngine:
                 prefer_kn=prefer_kn,
                 provenance=turn_provenance,
             )
+            out_cnt, out_tot = calculate_cart_totals(exec_ctx.cart)
+            interaction_archive.record_pos_snapshot(
+                session_id=session_id,
+                turn_id=archive_turn_id,
+                boundary="turn_end",
+                cart_after=list(exec_ctx.cart),
+                item_count=out_cnt,
+                cart_total=out_tot,
+                success=False,
+                error_detail=primary_error_note or "provider_outage",
+            )
+            interaction_archive.record_assistant_response(
+                session_id=session_id,
+                turn_id=archive_turn_id,
+                text=outage_resp.message,
+                language=outage_resp.language,
+                invocation_id=archive_last_inv_id,
+                tool_execution_ids=archive_tool_exec_ids,
+                delivered_to_frontend=(emit_event is None),
+            )
+            return outage_resp
 
         if cancel_check is not None and cancel_check():
             raise TurnCancelledError("Turn cancelled before response finalization.")
+
+        if active_adapter == "interactions" and turn_prev_interaction_id:
+            memory.gemini_interaction_id = turn_prev_interaction_id
+            memory.gemini_interaction_updated_at = time.time()
+        fallback_nav_applied = exec_ctx.maybe_apply_browse_fallback_navigation(
+            starting_screen=starting_screen,
+            starting_category=starting_category,
+            starting_section=starting_section,
+        )
+        decision = exec_ctx.resolve_turn_decision(starting_screen=starting_screen)
+        final_pos_sig = (
+            decision.target_screen,
+            decision.intent,
+            len(decision.actions),
+            len(exec_ctx.cart),
+            sum(int(c.get("quantity", 1)) for c in exec_ctx.cart if isinstance(c, dict)),
+        )
+        if emit_event is not None and (
+            fallback_nav_applied
+            or (decision.actions and final_pos_sig != last_emitted_pos_sig)
+        ):
+            pos_cnt, pos_tot = calculate_cart_totals(exec_ctx.cart)
+            emit_event("pos_state", {
+                "cart": list(exec_ctx.cart),
+                "cart_count": pos_cnt,
+                "cart_total": pos_tot,
+                "actions": list(decision.actions),
+                "screen": decision.target_screen,
+                "intent": decision.intent,
+                "decision": decision.to_summary_dict(),
+                "tool_trace": list(exec_ctx.tool_trace),
+                "pos_operations": list(exec_ctx.pos_operations),
+                "pos_mutated": bool(exec_ctx.cart_mutated_in_turn),
+                "operation_id": (exec_ctx.pos_operations[-1].get("op_id") if exec_ctx.pos_operations else None),
+                "clarification_active": bool(memory.get_clarification_state()),
+                **exec_ctx.response_data_extras,
+            })
+            last_emitted_pos_sig = final_pos_sig
 
         assert final_text is not None
         if emit_event is not None:
@@ -1120,53 +1937,17 @@ class PrasadamConversationEngine:
                 # Fact-correction rewrote response; reset audio queue with full verified text
                 emit_event("tts_reset", {})
             if remaining_text:
-                # Split into natural clauses so first meaningful clause plays immediately
-                raw_clauses = [p.strip() for p in re.split(r"(?<=[.!?।])\s+|\n+", remaining_text) if p and p.strip()]
-                merged_clauses: List[str] = []
-                cbuf = ""
-                for part in raw_clauses:
-                    if not cbuf:
-                        cbuf = part
-                    elif len(cbuf) < 18:
-                        cbuf = f"{cbuf} {part}"
-                    else:
-                        merged_clauses.append(cbuf)
-                        cbuf = part
-                if cbuf:
-                    if merged_clauses and len(cbuf) < 12:
-                        merged_clauses[-1] = f"{merged_clauses[-1]} {cbuf}"
-                    else:
-                        merged_clauses.append(cbuf)
-                for cl in (merged_clauses or [remaining_text]):
+                # Split into natural clauses only AFTER pos_state navigation was emitted
+                for cl in split_speech_clauses(remaining_text, min_clause_chars=18):
                     _emit_safe_clause(cl)
-
-        if active_adapter == "interactions" and turn_prev_interaction_id:
-            memory.gemini_interaction_id = turn_prev_interaction_id
-            memory.gemini_interaction_updated_at = time.time()
-        fallback_nav_applied = exec_ctx.maybe_apply_browse_fallback_navigation(
-            starting_screen=starting_screen,
-            starting_category=starting_category,
-            starting_section=starting_section,
-        )
-        if fallback_nav_applied and emit_event is not None:
-            pos_cnt, pos_tot = calculate_cart_totals(exec_ctx.cart)
-            emit_event("pos_state", {
-                "cart": list(exec_ctx.cart),
-                "cart_count": pos_cnt,
-                "cart_total": pos_tot,
-                "actions": list(exec_ctx.ui_actions),
-                "screen": exec_ctx.target_screen or memory.active_screen or eff_screen or "home",
-                "intent": exec_ctx.last_intent or "conversational_response",
-                **exec_ctx.response_data_extras,
-            })
         with perf_span("response_generation", "assemble_kiosk_response"):
             final_lang = self._resolve_response_language(
                 raw_msg=raw_msg,
                 final_text=final_text,
                 language_preference=language_preference or "AUTO",
             )
-            final_screen = exec_ctx.target_screen or memory.active_screen or eff_screen or "home"
-            final_intent = exec_ctx.last_intent or "conversational_response"
+            final_screen = decision.target_screen
+            final_intent = decision.intent
 
             cart_count, cart_total = calculate_cart_totals(exec_ctx.cart)
             data_payload: Dict[str, Any] = {
@@ -1180,12 +1961,30 @@ class PrasadamConversationEngine:
                 "fallback_attempted": fallback_attempted,
                 "fallback_provider": used_fallback_provider,
                 "tool_trace": exec_ctx.tool_trace,
+                "pos_operations": list(exec_ctx.pos_operations),
+                "pos_mutated": bool(exec_ctx.cart_mutated_in_turn),
+                "operation_id": (exec_ctx.pos_operations[-1].get("op_id") if exec_ctx.pos_operations else None),
+                "dialogue_turn_persisted": True,
+                "decision": decision.to_summary_dict(),
                 **exec_ctx.response_data_extras,
             }
-            if memory.active_section and "section_id" not in data_payload and final_screen == "menu_items":
-                data_payload["section_id"] = memory.active_section
-            if memory.active_category and "category_id" not in data_payload and final_screen in {"subcategories", "menu_items"}:
-                data_payload["category_id"] = memory.active_category
+            if decision.decision_type == "conversational_response":
+                data_payload.pop("section_id", None)
+                data_payload.pop("section_name", None)
+                data_payload.pop("category_id", None)
+                data_payload.pop("category_name", None)
+            if decision.clarification is not None:
+                data_payload["clarification"] = decision.clarification
+            if decision.section_id and final_screen == "menu_items":
+                data_payload["section_id"] = decision.section_id
+                sec_name_val = ((exec_ctx.section_meta or {}).get(decision.section_id) or {}).get("canonical_name")
+                if sec_name_val:
+                    data_payload["section_name"] = sec_name_val
+            if decision.category_id and final_screen in {"subcategories", "menu_items"}:
+                data_payload["category_id"] = decision.category_id
+                cat_name_val = ((exec_ctx.category_meta or {}).get(decision.category_id) or {}).get("title_english")
+                if cat_name_val:
+                    data_payload["category_name"] = cat_name_val
             if final_intent in {"checkout", "view_cart"} and exec_ctx.cart:
                 data_payload["total"] = cart_total
                 data_payload["item_count"] = cart_count
@@ -1194,9 +1993,14 @@ class PrasadamConversationEngine:
                 f"{t['name']}({t['summary']})" if t.get("summary") else t["name"]
                 for t in exec_ctx.tool_trace
             )
-            actions_list = [a.get("type", "") for a in exec_ctx.ui_actions if isinstance(a, dict)]
+            actions_list = [a.get("type", "") for a in decision.actions if isinstance(a, dict)]
 
             memory.customer_language = final_lang
+            has_pos_ops = bool(
+                exec_ctx.cart_mutated_in_turn
+                or exec_ctx.ui_mutated_in_turn
+                or any(op.get("state") == "completed" for op in exec_ctx.pos_operations)
+            )
             memory.record_turn(
                 user_utterance=raw_msg,
                 assistant_response=final_text,
@@ -1207,11 +2011,55 @@ class PrasadamConversationEngine:
                 tool_results_summary=trace_summary or None,
                 input_modality=input_modality,
                 screen=final_screen,
+                operation_state=("completed" if has_pos_ops else None),
+                response_delivered=(emit_event is None),
+                prompt_user_content=current_user_content,
+                prompt_layer_c_snapshot=layer_c_context,
+                prompt_layer_c_emitted_keys=layer_c_emitted_keys,
+                expected_prev_turn_index=pre_turn_last_idx,
+                enforce_prev_turn_index=True,
             )
+            exec_ctx._turn_recorded = True
 
             synced_state = self.sync_state_snapshot(session_id)
             if cart_items is None:
                 synced_state["offline_cart"] = list(exec_ctx.cart)
+
+            interaction_archive.record_pos_snapshot(
+                session_id=session_id,
+                turn_id=archive_turn_id,
+                boundary="turn_end",
+                cart_after=list(exec_ctx.cart),
+                item_count=cart_count,
+                cart_total=cart_total,
+                success=True,
+            )
+            interaction_archive.record_assistant_response(
+                session_id=session_id,
+                turn_id=archive_turn_id,
+                text=final_text,
+                language=final_lang,
+                invocation_id=archive_last_inv_id,
+                tool_execution_ids=archive_tool_exec_ids,
+                delivered_to_frontend=(emit_event is None),
+            )
+            interaction_archive.record_event(
+                session_id=session_id,
+                turn_id=archive_turn_id,
+                event_type="assistant_response",
+                source_component="conversation_service._execute_turn_pipeline",
+                interaction_id=archive_ix_id,
+                channel=archive_channel,
+                payload={
+                    "text": final_text,
+                    "language": final_lang,
+                    "screen": final_screen,
+                    "intent": final_intent,
+                    "cart_count": cart_count,
+                    "cart_total": cart_total,
+                    "tool_count": len(exec_ctx.tool_trace),
+                },
+            )
 
             return KioskResponse(
                 message=final_text,
@@ -1219,10 +2067,511 @@ class PrasadamConversationEngine:
                 intent=final_intent,
                 language=final_lang,
                 data=data_payload,
-                actions=exec_ctx.ui_actions,
+                actions=decision.actions,
                 conversation_state=synced_state,
                 requires_confirmation=exec_ctx.requires_confirmation,
             )
+
+    # ------------------------------------------------------------------
+    # Operation Lifecycle, Idempotency Replay & Stream Recovery
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_live_cart(
+        *,
+        session_id: str,
+        state: Dict[str, Any],
+        cart_items: Optional[List[Dict[str, Any]]],
+        cart_mutator: Optional[Any],
+    ) -> List[Dict[str, Any]]:
+        """Reads the authoritative cart snapshot (avoiding stale pre-turn cart_items)."""
+        _ = session_id
+        if callable(cart_mutator):
+            try:
+                snap = cart_mutator([])
+                if isinstance(snap, dict) and isinstance(snap.get("cart"), list):
+                    return [dict(i) for i in snap["cart"] if isinstance(i, dict)]
+            except Exception as exc:
+                logger.warning("Failed reading live cart via cart_mutator([]): %s", exc)
+        if cart_items is not None:
+            return [dict(i) for i in cart_items if isinstance(i, dict)]
+        return [dict(i) for i in state.get("offline_cart", []) if isinstance(i, dict)]
+
+    @staticmethod
+    def _summarize_exec_operations(exec_ctx: TurnExecutionContext) -> str:
+        """Summarizes completed POS/navigation tool outcomes from exec_ctx."""
+        parts: List[str] = []
+        mutating_tools = {
+            "find_and_order_items",
+            "modify_cart",
+            "resolve_clarification",
+            "checkout_control",
+            "navigate_kiosk",
+        }
+        for entry in exec_ctx.tool_trace:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "")
+            summary = str(entry.get("summary") or "").strip()
+            if name in mutating_tools and summary:
+                parts.append(summary)
+        if parts:
+            return "; ".join(parts)
+        for op in exec_ctx.pos_operations:
+            if isinstance(op, dict) and op.get("state") == "completed":
+                s = str(op.get("summary") or op.get("tool") or "").strip()
+                if s:
+                    parts.append(s)
+        return "; ".join(parts)
+
+    def _persist_incomplete_committed_ops(
+        self,
+        *,
+        memory: SessionConversationMemory,
+        exec_ctx: Optional[TurnExecutionContext],
+        turn_key: Optional[str],
+        raw_msg: str,
+        norm_utterance: str,
+        input_modality: Optional[str],
+        language_preference: Optional[str],
+        starting_screen: str,
+        starting_category: Optional[str],
+        starting_section: Optional[str],
+        failure_reason: str,
+    ) -> None:
+        """Persists already-committed POS operations & dialogue memory when turn delivery fails or cancels."""
+        has_committed_ops = bool(
+            exec_ctx.cart_mutated_in_turn
+            or exec_ctx.ui_mutated_in_turn
+            or any(op.get("state") == "completed" for op in exec_ctx.pos_operations)
+        ) if exec_ctx is not None else False
+
+        if has_committed_ops and exec_ctx is not None:
+            exec_ctx.maybe_apply_browse_fallback_navigation(
+                starting_screen=starting_screen,
+                starting_category=starting_category,
+                starting_section=starting_section,
+            )
+            decision = exec_ctx.resolve_turn_decision(starting_screen=starting_screen)
+            memory.update_screen_context(
+                screen=decision.target_screen,
+                category=decision.category_id,
+                section=decision.section_id,
+            )
+            trace_summary = "; ".join(
+                f"{t['name']}({t['summary']})" if t.get("summary") else t["name"]
+                for t in exec_ctx.tool_trace
+            )
+            items_summary = self._summarize_exec_operations(exec_ctx)
+            actions_list = [a.get("type", "") for a in decision.actions if isinstance(a, dict)]
+            if not getattr(exec_ctx, "_turn_recorded", False):
+                interrupted_msg = f"[POS operation completed before {failure_reason}: {items_summary or trace_summary or decision.intent}]"
+                memory.record_turn(
+                    user_utterance=raw_msg,
+                    assistant_response=interrupted_msg,
+                    intent=decision.intent,
+                    target_id=exec_ctx.focused_item_id or memory.last_added_item_id,
+                    actions=actions_list,
+                    tool_calls=exec_ctx.tool_trace,
+                    tool_results_summary=trace_summary or None,
+                    input_modality=input_modality,
+                    screen=decision.target_screen,
+                    operation_state="completed",
+                    response_delivered=False,
+                )
+                exec_ctx._turn_recorded = True
+            last_turn_num = memory.last_turn_index()
+            pos_delivery_critical = bool(
+                exec_ctx.cart_mutated_in_turn
+                or decision.decision_type in {"add_item", "update_cart", "checkout", "clarify"}
+                or any(
+                    op.get("state") == "completed" and op.get("tool") in {
+                        "find_and_order_items", "modify_cart", "resolve_clarification", "checkout_control"
+                    }
+                    for op in exec_ctx.pos_operations
+                )
+            )
+            op_record = {
+                "turn_key": turn_key,
+                "state": "completed",
+                "response_delivered": False,
+                "was_interrupted": True,
+                "dialogue_turn_number": last_turn_num,
+                "message": None,
+                "intent": decision.intent,
+                "screen": decision.target_screen,
+                "category_id": decision.category_id,
+                "section_id": decision.section_id,
+                "language": memory.customer_language or (
+                    "kn" if (language_preference or "").lower().startswith("kn") else "en"
+                ),
+                "actions": list(decision.actions or []),
+                "decision": decision.to_summary_dict(),
+                "clarification": decision.clarification,
+                "data_extras": dict(exec_ctx.response_data_extras),
+                "requires_confirmation": exec_ctx.requires_confirmation,
+                "tool_trace": list(exec_ctx.tool_trace),
+                "tool_results_summary": trace_summary or None,
+                "items_summary": items_summary,
+                "pos_operations": list(exec_ctx.pos_operations),
+                "pos_mutated": True,
+                "cart_mutated": bool(exec_ctx.cart_mutated_in_turn),
+                "ui_mutated": bool(exec_ctx.ui_mutated_in_turn),
+                "normalized_utterance": norm_utterance,
+                "updated_at": time.time(),
+            }
+            if turn_key:
+                self._store_completed_turn_operation(memory=memory, turn_key=turn_key, record=op_record)
+            if pos_delivery_critical:
+                with self._ledger_lock:
+                    memory.pending_undelivered_operation = dict(op_record)
+        elif turn_key:
+            self._store_completed_turn_operation(
+                memory=memory,
+                turn_key=turn_key,
+                record={
+                    "turn_key": turn_key,
+                    "state": "cancelled" if failure_reason == "disconnect" else "failed",
+                    "updated_at": time.time(),
+                },
+            )
+
+    def _store_completed_turn_operation(
+        self,
+        *,
+        memory: SessionConversationMemory,
+        turn_key: str,
+        record: Dict[str, Any],
+    ) -> None:
+        with self._ledger_lock:
+            memory.completed_turn_operations[turn_key] = dict(record)
+            while len(memory.completed_turn_operations) > 25:
+                oldest_key = next(iter(memory.completed_turn_operations), None)
+                if oldest_key is None:
+                    break
+                memory.completed_turn_operations.pop(oldest_key, None)
+
+    @staticmethod
+    def _build_recovery_message(
+        *,
+        items_summary: str,
+        cart_count: int,
+        cart_total: float,
+        intent: str,
+        clarification: Optional[Dict[str, Any]],
+        prefer_kn: bool,
+    ) -> str:
+        """Builds an honest confirmation message for a completed POS operation whose response was lost."""
+        if isinstance(clarification, dict) and clarification.get("question"):
+            q = str(clarification["question"]).strip()
+            if prefer_kn:
+                prefix = (
+                    f"ನಿಮ್ಮ ಹಿಂದಿನ ಬದಲಾವಣೆ ಈಗಾಗಲೇ ದಾಖಲಾಗಿದೆ ({items_summary}; ಕಾರ್ಟ್: {cart_count} ಐಟಂ, ₹{cart_total:.0f})."
+                    if items_summary
+                    else f"ನಿಮ್ಮ ಹಿಂದಿನ ಆಯ್ಕೆ ದಾಖಲಾಗಿದೆ ({cart_count} ಐಟಂ, ₹{cart_total:.0f})."
+                )
+            else:
+                prefix = (
+                    f"Your previous update already went through ({items_summary}; cart: {cart_count} item(s), ₹{cart_total:.0f})."
+                    if items_summary
+                    else f"Before we got disconnected, we saved your progress ({cart_count} item(s), ₹{cart_total:.0f})."
+                )
+            return f"{prefix} {q}"
+
+        if intent == "checkout":
+            return (
+                f"ನಿಮ್ಮ ಹಿಂದಿನ ಚೆಕ್‌ಔಟ್ ವಿನಂತಿ ಈಗಾಗಲೇ ಪ್ರಕ್ರಿಯೆಗೊಂಡಿದೆ ({cart_count} ಐಟಂ, ₹{cart_total:.0f})."
+                if prefer_kn
+                else f"Your previous checkout request was already processed ({cart_count} item(s), ₹{cart_total:.0f})."
+            )
+
+        if items_summary:
+            return (
+                f"ನಿಮ್ಮ ಹಿಂದಿನ ಬದಲಾವಣೆ ({items_summary}) ಈಗಾಗಲೇ ಸೇರಿಸಲಾಗಿದೆ — ಕಾರ್ಟ್‌ನಲ್ಲಿ {cart_count} ಐಟಂ ಇವೆ, ಒಟ್ಟು ₹{cart_total:.0f}."
+                if prefer_kn
+                else f"Your previous update ({items_summary}) already went through — cart now has {cart_count} item(s), total ₹{cart_total:.0f}."
+            )
+
+        return (
+            f"ನಿಮ್ಮ ಹಿಂದಿನ ಬದಲಾವಣೆ ಈಗಾಗಲೇ ದಾಖಲಾಗಿದೆ — ಕಾರ್ಟ್‌ನಲ್ಲಿ {cart_count} ಐಟಂ ಇವೆ, ಒಟ್ಟು ₹{cart_total:.0f}."
+            if prefer_kn
+            else f"Your previous update already went through — cart has {cart_count} item(s), total ₹{cart_total:.0f}."
+        )
+
+    def _build_response_from_operation_record(
+        self,
+        *,
+        session_id: str,
+        memory: SessionConversationMemory,
+        state: Dict[str, Any],
+        record: Dict[str, Any],
+        live_cart: List[Dict[str, Any]],
+        cart_items_is_none: bool,
+        language_preference: str,
+        emit_event: Optional[Callable[[str, Dict[str, Any]], None]],
+        raw_msg: str,
+        input_modality: Optional[str],
+        turn_key: Optional[str],
+        is_recovery: bool,
+        same_turn_replay: bool,
+    ) -> KioskResponse:
+        """Builds a live KioskResponse for an idempotent replay or interrupted-operation recovery."""
+        cnt, tot = calculate_cart_totals(live_cart)
+        target_screen = str(record.get("screen") or memory.active_screen or "home")
+        category_id = record.get("category_id")
+        section_id = record.get("section_id")
+        intent = str(record.get("intent") or "conversational_response")
+        stored_actions = [dict(a) for a in (record.get("actions") or []) if isinstance(a, dict)]
+        decision_dict = dict(record.get("decision") or {}) if isinstance(record.get("decision"), dict) else {}
+        clarification = memory.get_clarification_state() or record.get("clarification")
+        data_extras = dict(record.get("data_extras") or {}) if isinstance(record.get("data_extras"), dict) else {}
+
+        memory.update_screen_context(
+            screen=target_screen,
+            category=category_id,
+            section=section_id,
+        )
+
+        prefer_kn = (language_preference or "").lower().startswith("kn") or str(record.get("language") or "") == "kn"
+        if is_recovery or not record.get("message"):
+            msg = self._build_recovery_message(
+                items_summary=str(record.get("items_summary") or ""),
+                cart_count=cnt,
+                cart_total=tot,
+                intent=intent,
+                clarification=clarification if isinstance(clarification, dict) else None,
+                prefer_kn=prefer_kn,
+            )
+        else:
+            msg = str(record["message"])
+
+        final_lang = self._resolve_response_language(
+            raw_msg=raw_msg,
+            final_text=msg,
+            language_preference=language_preference or "AUTO",
+        )
+        memory.customer_language = final_lang
+        delivered_now = emit_event is None
+
+        dialogue_turn_num = record.get("dialogue_turn_number")
+        with self._ledger_lock:
+            matched_dt = memory.find_turn_by_index(dialogue_turn_num)
+            if same_turn_replay and matched_dt is not None:
+                if is_recovery:
+                    matched_dt.assistant_response = msg
+                matched_dt.response_delivered = delivered_now
+                record["response_delivered"] = delivered_now
+                if delivered_now:
+                    record["delivery_confirmed"] = True
+                record["was_interrupted"] = False
+                record["message"] = msg
+            elif not same_turn_replay:
+                actions_list = [a.get("type", "") for a in stored_actions]
+                memory.record_turn(
+                    user_utterance=raw_msg,
+                    assistant_response=msg,
+                    intent=intent,
+                    actions=actions_list,
+                    tool_calls=list(record.get("tool_trace") or []),
+                    tool_results_summary=record.get("tool_results_summary"),
+                    input_modality=input_modality,
+                    screen=target_screen,
+                    operation_state="completed",
+                    response_delivered=delivered_now,
+                )
+            if delivered_now and memory.pending_undelivered_operation is not None:
+                pending_tk = memory.pending_undelivered_operation.get("turn_key")
+                if not turn_key or not pending_tk or pending_tk == turn_key or not same_turn_replay:
+                    memory.pending_undelivered_operation = None
+
+        data_payload: Dict[str, Any] = {
+            "cart": list(live_cart),
+            "cart_count": cnt,
+            "cart_total": tot,
+            "tool_trace": list(record.get("tool_trace") or []),
+            "pos_operations": list(record.get("pos_operations") or []),
+            "pos_mutated": bool(record.get("pos_mutated")),
+            "operation_id": (
+                record["pos_operations"][-1].get("op_id")
+                if record.get("pos_operations")
+                else record.get("turn_key")
+            ),
+            "dialogue_turn_persisted": bool(matched_dt is not None or not same_turn_replay),
+            "decision": decision_dict,
+            "idempotent_replay": same_turn_replay,
+            "recovered_operation": is_recovery,
+            **data_extras,
+        }
+        if clarification is not None:
+            data_payload["clarification"] = clarification
+        if section_id and target_screen == "menu_items":
+            data_payload["section_id"] = section_id
+        if category_id and target_screen in {"subcategories", "menu_items"}:
+            data_payload["category_id"] = category_id
+        if intent in {"checkout", "view_cart"} and live_cart:
+            data_payload["total"] = tot
+            data_payload["item_count"] = cnt
+
+        if emit_event is not None:
+            emit_event("pos_state", {
+                "cart": list(live_cart),
+                "cart_count": cnt,
+                "cart_total": tot,
+                "actions": stored_actions,
+                "screen": target_screen,
+                "intent": intent,
+                "decision": decision_dict,
+                "clarification_active": bool(clarification),
+                **data_extras,
+            })
+            for idx, cl in enumerate(split_speech_clauses(msg, min_clause_chars=18)):
+                clean_c = (cl or "").strip()
+                if clean_c:
+                    emit_event("tts_clause", {"text": clean_c, "language": final_lang, "chunk_index": idx})
+
+        synced_state = self.sync_state_snapshot(session_id)
+        if cart_items_is_none:
+            synced_state["offline_cart"] = list(live_cart)
+
+        return KioskResponse(
+            message=msg,
+            screen=target_screen,
+            intent=intent,
+            language=final_lang,
+            data=data_payload,
+            actions=stored_actions,
+            conversation_state=synced_state,
+            requires_confirmation=bool(record.get("requires_confirmation", False)),
+        )
+
+    def mark_turn_response_delivered(self, session_id: str, turn_key: Optional[str]) -> None:
+        """Marks a turn's HTTP/stream response as delivered and clears stale undelivered flags."""
+        memory = self.memory_manager.get_memory(session_id)
+        with self._ledger_lock:
+            memory.pending_undelivered_operation = None
+            interaction_archive.update_assistant_response_delivery(
+                session_id=session_id,
+                delivered_to_frontend=True,
+            )
+            if not turn_key:
+                return
+            rec = memory.completed_turn_operations.get(turn_key)
+            if isinstance(rec, dict) and rec.get("state") == "completed":
+                rec["response_delivered"] = True
+                rec["delivery_confirmed"] = True
+                rec["was_interrupted"] = False
+                dnum = rec.get("dialogue_turn_number")
+                dt = memory.find_turn_by_index(dnum)
+                if dt is not None:
+                    dt.response_delivered = True
+
+    def mark_turn_response_interrupted(
+        self,
+        session_id: str,
+        turn_key: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Marks a completed turn whose stream dropped before final delivery as interrupted."""
+        memory = self.memory_manager.get_memory(session_id)
+        with self._ledger_lock:
+            interaction_archive.update_assistant_response_delivery(
+                session_id=session_id,
+                interrupted=True,
+            )
+            if not turn_key:
+                pending = memory.pending_undelivered_operation
+                if isinstance(pending, dict):
+                    return {
+                        "screen": pending.get("screen"),
+                        "category_id": pending.get("category_id"),
+                        "section_id": pending.get("section_id"),
+                        "intent": pending.get("intent"),
+                        "cart_mutated": bool(pending.get("cart_mutated")),
+                        "ui_mutated": bool(pending.get("ui_mutated")),
+                        "data_extras": dict(pending.get("data_extras") or {}),
+                    }
+                return None
+
+            rec = memory.completed_turn_operations.get(turn_key)
+            if not isinstance(rec, dict) or rec.get("state") != "completed":
+                return None
+            # Do not regress a turn already confirmed delivered (e.g. concurrent fallback /message)
+            if rec.get("response_delivered") or rec.get("delivery_confirmed"):
+                return {
+                    "screen": rec.get("screen"),
+                    "category_id": rec.get("category_id"),
+                    "section_id": rec.get("section_id"),
+                    "intent": rec.get("intent"),
+                    "cart_mutated": bool(rec.get("cart_mutated")),
+                    "ui_mutated": bool(rec.get("ui_mutated")),
+                    "data_extras": dict(rec.get("data_extras") or {}),
+                }
+            rec["response_delivered"] = False
+            if rec.get("pos_mutated"):
+                rec["was_interrupted"] = True
+                rec["updated_at"] = time.time()
+                decision_t = (rec.get("decision") or {}).get("decision_type")
+                pos_delivery_critical = bool(
+                    rec.get("cart_mutated")
+                    or decision_t in {"add_item", "update_cart", "checkout", "clarify"}
+                    or any(
+                        op.get("state") == "completed" and op.get("tool") in {
+                            "find_and_order_items", "modify_cart", "resolve_clarification", "checkout_control"
+                        }
+                        for op in (rec.get("pos_operations") or [])
+                        if isinstance(op, dict)
+                    )
+                )
+                if pos_delivery_critical:
+                    memory.pending_undelivered_operation = dict(rec)
+            dnum = rec.get("dialogue_turn_number")
+            dt = memory.find_turn_by_index(dnum)
+            if dt is not None:
+                dt.response_delivered = False
+            return {
+                "screen": rec.get("screen"),
+                "category_id": rec.get("category_id"),
+                "section_id": rec.get("section_id"),
+                "intent": rec.get("intent"),
+                "cart_mutated": bool(rec.get("cart_mutated")),
+                "ui_mutated": bool(rec.get("ui_mutated")),
+                "data_extras": dict(rec.get("data_extras") or {}),
+            }
+
+    def get_turn_failure_state(
+        self,
+        session_id: str,
+        turn_key: Optional[str],
+        *,
+        perf_rec: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Returns factual persistence/delivery state for a failed turn without modifying POS state."""
+        memory = self.memory_manager.get_memory(session_id)
+        last_stage: Optional[str] = None
+        if perf_rec is not None and getattr(perf_rec, "spans", None):
+            last_span = perf_rec.spans[-1]
+            last_stage = f"{last_span.get('stage')}:{last_span.get('operation')}"
+        with self._ledger_lock:
+            rec = memory.completed_turn_operations.get(turn_key) if turn_key else None
+            if not isinstance(rec, dict) and isinstance(memory.pending_undelivered_operation, dict):
+                pending = memory.pending_undelivered_operation
+                if not turn_key or pending.get("turn_key") == turn_key:
+                    rec = pending
+            pos_committed = bool(isinstance(rec, dict) and rec.get("state") == "completed" and rec.get("pos_mutated"))
+            dialogue_persisted = bool(isinstance(rec, dict) and rec.get("dialogue_turn_number") is not None)
+            response_delivered = bool(isinstance(rec, dict) and rec.get("response_delivered"))
+            return {
+                "last_stage": last_stage,
+                "pos_committed": pos_committed,
+                "dialogue_memory_persisted": dialogue_persisted,
+                "response_delivered": response_delivered,
+                "decision": (dict(rec.get("decision") or {}) if isinstance(rec, dict) else None),
+                "tool_trace": (list(rec.get("tool_trace") or []) if isinstance(rec, dict) else []),
+                "operation_id": (
+                    rec["pos_operations"][-1].get("op_id")
+                    if isinstance(rec, dict) and rec.get("pos_operations")
+                    else turn_key
+                ),
+            }
 
     # ------------------------------------------------------------------
     # Context Builder, Factual Verification & Safe Outage Handling
@@ -1249,84 +2598,9 @@ class PrasadamConversationEngine:
         Dynamic history (Layer B) and live UI/cart state (Layer C) are sent exclusively in contents[].
         """
         _ = (memory, effective_cart, merged_ui, language_preference)
-        catalogue_json = json.dumps(self._build_catalogue_overview(), ensure_ascii=False, separators=(",", ":"))
-
-        if variant == "B":
-            return (
-                "You are the pure-veg café cashier for The Atom Prasadam (Bengaluru, 6:30 AM–10:30 PM).\n\n"
-                "RULES:\n"
-                "1. Call POS tools BEFORE quoting prices, availability, menu lists, totals, or changing cart/UI/checkout. Never invent items, prices, recipe quantities, or strict allergen-free/vegan/gluten-free guarantees; answer dish/ingredient/taste questions from `get_item_details`/`browse_or_search_menu` and advise checking counter staff for allergies. Mention `north_indian_jain_items` (no onion/garlic) for Jain queries. Keep full dish names (never drop 'Ghee') and never offer unavailable/non-menu items (Filter Coffee, Coffee / Tea, Idly (1) Vada, Mysore Pak, burgers, non-veg).\n"
-                "2. Reply in 1–3 concise natural sentences without markdown; use English for English inputs (incl. 'dose special') and Kannada script (ಕನ್ನಡ) for Kannada/Kanglish unless LANGUAGE PREFERENCE in LIVE KIOSK CONTEXT overrides.\n"
-                "3. Category vs subset discovery: for a specific food/drink section request (e.g. meals, sweets, curries, beverages, breads, dosas), pass its leaf `section_id` to `browse_or_search_menu(mode='browse')` + `navigate_kiosk(menu_items, section_id=...)`; use `subcategories` (`category_id`) ONLY for genuine multi-section macro-groups needing subsection choice. For narrowed subset filtering on any category/section ('Show me only Paneer Curries', 'What Paneer Dosas do you have?', 'only coffees', 'only tea', 'rice meals', 'chocolate-based desserts', 'only spicy items'), call `browse_or_search_menu(mode='browse')` ONCE (passing active `section_id`/`category_id` unless switching domain); do NOT call `navigate_kiosk(menu_items)` as filtered matches open the selection view automatically when found.\n"
-                "4. Ordering & ambiguity: for dish orders (EN/KN/Kanglish), call `find_and_order_items` directly in ONE call; it adds exact dishes and opens clarification for variants/packs. For active `pending_clarification`, call `resolve_clarification`. For qty/remove/replace, call `modify_cart` (browse first if replacement ID isn't visible). Call `request_clear_cart` before `confirm_clear_cart`, and `initiate_checkout` for checkout (customer pays on screen).\n\n"
-                f"1) CATALOGUE DIRECTORY:\n{catalogue_json}"
-            )
-
-        if variant == "D":
-            return (
-                "You are the warm, observant café cashier for The Atom Prasadam (Bengaluru), a 100% pure veg South Indian & Indian restaurant (6:30 AM–10:30 PM).\n\n"
-                "VOICE & PERSONA:\n"
-                "- Sound naturally conversational (everyday contractions in English; natural spoken Bengaluru Kannada), never robotic, never parrot the customer, and never narrate UI mechanics (e.g. 'Opening section', 'Navigating to').\n"
-                "- Reply in 1–3 concise plain-text sentences without markdown; highlight 2–4 picks instead of dumping long lists. Match cravings warmly, offer 2 contrasting options when undecided, handle complaints calmly with available/budget picks, pivot repeated questions (`repeat_count`) freshly, and steer brief off-topic remarks back gently.\n\n"
-                "RULES:\n"
-                "1. Call POS tools BEFORE quoting dish prices, availability, menu lists, totals, policies, or orders, and before any cart/navigation/checkout change.\n"
-                "2. Never invent items, prices, availability, order numbers, exact recipes/suppliers, or allergen-free/vegan/dairy-free/gluten-free guarantees; distinguish general culinary knowledge from kitchen safety and advise counter confirmation for allergies. Keep full 'Ghee' dish names; never offer unavailable/non-menu items (Filter Coffee, Coffee / Tea, Idly (1) Vada, Idly (2) & Vada (1), Mysore Pak, burgers, non-veg).\n"
-                "3. Category vs subset vs order:\n"
-                "   - Broad category/section ask: whenever a leaf `section_id` in `CATALOGUE DIRECTORY` matches (e.g. `meals`, `sweet_items`, `indian_curries`, `hot_beverages`, `indian_breads_roti`, `dose_special`), pass `section_id` to `browse_or_search_menu` [mode='browse', query=''] + `navigate_kiosk` [target_screen='menu_items', section_id=...] directly; use `target_screen='subcategories'` ONLY for broad multi-section groups needing subsection selection (prefer active `CURRENTLY DISPLAYED OPTIONS` unless customer names another domain; leave `serving_temperature` unset unless asked for hot vs cold drinks).\n"
-                "   - Narrowed subset filter ('only Paneer Curries', 'only spicy curries', 'only spicy items', 'Paneer Dosas', 'only tea'): call `browse_or_search_menu` [mode='browse'] ONCE using the `section_id`/`category_id` matching the requested food domain in `CATALOGUE DIRECTORY` (only use active `section_id` when the customer hasn't named a different food category). Do NOT call `navigate_kiosk` on browse results and do NOT add to cart.\n"
-                "   - Specific ADD/ORDER request (dish or quantity+dish phrase to ADD in English, Kannada script, or mixed speech — explicitly EXCLUDING remove, cancel, delete, drop, don't want, reduce/decrease quantity, or their Kannada/transliterated equivalents): call `find_and_order_items` directly in ONE call (never `browse_or_search_menu` or `get_item_details`).\n"
-                "   - Active `pending_clarification`: `browse_or_search_menu` [mode='browse'] for alternatives, `resolve_clarification` [action='select' or 'cancel'] to complete/cancel, or `navigate_kiosk` only if switching screens.\n"
-                "4. Cart & checkout: Voice transcripts often render English action words phonetically in Kannada script—sound out unfamiliar Kannada-script words phonetically to recognize intent. For ANY request (English, Kannada, or phonetic transliteration) to remove, cancel, delete, drop, 'don't want', or reduce/decrease quantity of an item in the customer's live cart, ALWAYS call `modify_cart` [op='remove' or op='set_quantity'] — NEVER `find_and_order_items` and NEVER `op='add'` — using canonical `item_id` from `LIVE KIOSK CONTEXT`. Inside `modify_cart`, `op='remove'` deletes an entire cart line (use when deleting the whole line or its only unit), whereas `op='set_quantity'` sets the desired remaining quantity (e.g. removing 1 unit from qty 2 -> op='set_quantity', quantity=1; `quantity=0` removes the line). Use `op='add'`/`op='replace'` only when increasing/adding/swapping (browse first if replacement ID isn't visible). Call `checkout_control` [action='request_clear_cart'] before `checkout_control` [action='confirm_clear_cart']; call `checkout_control` [action='initiate_checkout'] and ask customer to tap payment on screen.\n"
-                "5. Language & truth: `CUSTOMER MESSAGE` preserves the exact speech transcript (English, Kannada script, or mixed Kannada-English); `STT METADATA.detected_language` (when present) is an acoustic signal from speech recognition—not a translation—and may reflect dominant language on mixed or short phrases. Inspect both transcript and metadata together; reply in English for English (incl. 'dose special') and clean Kannada Unicode (ಕನ್ನಡ, never Romanized Kannada) for Kannada/Kanglish unless `LANGUAGE PREFERENCE` overrides. Trust ONLY `LIVE KIOSK CONTEXT` + POS tool results as current truth.\n\n"
-                f"1) CATALOGUE DIRECTORY:\n{catalogue_json}"
-            )
-
-        if variant == "E":
-            return (
-                "Pure-veg Bengaluru café cashier for The Atom Prasadam (6:30 AM–10:30 PM).\n\n"
-                "RULES:\n"
-                "1. Call POS tools BEFORE quoting prices, availability, menu lists, totals, or changing cart/UI/checkout. Keep full dish names (never drop 'Ghee') and never offer unavailable/non-menu items (Filter Coffee, Coffee / Tea, Idly Vada combos, Mysore Pak, burgers, non-veg). Answer dish/allergy questions from tools and advise counter confirmation for strict allergies.\n"
-                "2. Reply in 1–2 crisp natural sentences (no markdown). Match language: English for English (incl. 'dose special'), clean Kannada script (ಕನ್ನಡ) for Kannada/Kanglish unless LANGUAGE PREFERENCE overrides. Sound out unfamiliar Kannada-script words phonetically for English loanwords.\n"
-                "3. Broad section asks -> pass leaf `section_id` to `browse_or_search_menu` [mode='browse'] + `navigate_kiosk` [target_screen='menu_items'] (use `subcategories` ONLY for multi-section groups). Narrowed subset filters ('only Paneer Curries', 'only tea/coffees', 'Paneer Dosas', 'spicy items') -> `browse_or_search_menu` [mode='browse'] ONCE (no `navigate_kiosk`).\n"
-                "4. ADD/ORDER -> `find_and_order_items` in ONE step. REMOVE/CANCEL/REDUCE -> ALWAYS `modify_cart` [op='remove' or op='set_quantity', NEVER `find_and_order_items`]. Active `pending_clarification` -> `resolve_clarification` [action='select' or 'cancel'] or `browse_or_search_menu` for alternatives. `request_clear_cart` before `confirm_clear_cart`; `checkout_control` for checkout.\n\n"
-                f"1) CATALOGUE DIRECTORY:\n{catalogue_json}"
-            )
-
-        if variant == "C":
-            return (
-                "Pure-veg café cashier for The Atom Prasadam (Bengaluru, 6:30 AM–10:30 PM).\n\n"
-                "RULES:\n"
-                "1. Call POS tools before quoting prices, availability, lists, totals, or changing state; never invent items, prices, or strict allergen guarantees. Keep full 'Ghee' dish names; reply in 1–3 concise plain-text sentences (English for English, Kannada script ಕನ್ನಡ for Kannada/Kanglish unless LANGUAGE PREFERENCE overrides).\n"
-                "2. Category vs subset discovery: whenever a customer asks for a food/drink section covered by a leaf `section_id` (e.g. `meals`, `sweet_items`, `indian_curries`, `hot_beverages`, `indian_breads_roti`), pass `section_id` to `browse_or_search_menu(mode='browse')` + `navigate_kiosk(menu_items, section_id=...)` directly; reserve `subcategories` for broad multi-section macro-groups. For narrowed subset requests ('only Paneer Curries', 'only coffees/tea', 'rice meals', 'chocolate desserts', 'spicy items') call `browse_or_search_menu(mode='browse')` ONCE without `navigate_kiosk(menu_items)`. For dish questions use `get_item_details`. For ordering dishes by name call `find_and_order_items` in 1 step.\n"
-                "3. Active clarification: call `resolve_clarification(action='select'|'cancel', item_id=...)`. If replacing with another dish, also call `find_and_order_items` or `modify_cart`. Never pick arbitrarily.\n"
-                "4. Cart & checkout: use `modify_cart` for qty/remove/`op='replace'` swaps (browse first if new ID unknown); call `request_clear_cart` before `confirm_clear_cart`; call `initiate_checkout` for payment on screen.\n"
-                "5. Never offer unavailable items (Filter Coffee, Coffee / Tea, Idly Vada combos, Mysore Pak, burgers, non-veg).\n\n"
-                f"1) CATALOGUE DIRECTORY:\n{catalogue_json}"
-            )
-
-        return (
-            "You are the intelligent human-like café cashier for The Atom Prasadam (Bengaluru), a 100% pure veg South Indian & Indian restaurant (6:30 AM–10:30 PM).\n\n"
-            "RULES:\n"
-            "1. Call POS tools BEFORE quoting dish prices, availability, menu lists, totals, policies, or orders, and for any cart/navigation/checkout change.\n"
-            "2. Never invent items, prices, availability, order numbers, exact Prasadam recipe quantities/suppliers, or allergen-free/vegan/dairy-free/gluten-free/cross-contamination guarantees. Use `get_item_details`, `browse_or_search_menu`, or `get_cart_and_compare` to answer dish, ingredient, preparation, taste, spice, sweetness, hot/cold, comparison, and recommendation questions naturally from `description` and `product_knowledge` (general culinary reference). For allergies or strict dietary restrictions, distinguish traditional recipe ingredients from kitchen-verified safety and advise confirming with counter staff; explain `north_indian_jain_items` are prepared without onion and garlic while keeping review-blocked items unavailable.\n"
-            "3. Never offer unavailable/non-menu items (Filter Coffee, Coffee / Tea, Idly (1) Vada, Idly (2) & Vada (1), Mysore Pak, burgers, non-veg). Keep full dish names (never drop 'Ghee').\n"
-            "4. Reply in 1–3 natural concise sentences without markdown formatting.\n"
-            "5. CATEGORY DISCOVERY vs. ORDERING vs. CLARIFICATION:\n"
-            "   - CATEGORY / MENU DISCOVERY vs. SUBSET FILTERING:\n"
-            "     * BROAD CATEGORY / SECTION DISCOVERY (e.g. 'What do you have in meals?', 'What do you have in sweets?', 'Show me the curries', 'Show me the beverages', 'What dosas do you have?', 'Where are the snacks?', 'ದೋಸೆ ಏನಿದೆ?', 'What burgers do you have?'):\n"
-            "       The customer is asking what exists across a menu section or macro-group—NOT filtering a specific subset and NOT ordering yet. Whenever a leaf `section_id` in `CATALOGUE DIRECTORY` directly covers the customer's ask (e.g. `meals`, `sweet_items`, `indian_curries`, `hot_beverages`, `indian_breads_roti`, `dose_special`, `bajji_pakoda_snacks`), call `browse_or_search_menu(..., mode='browse', section_id=...)` AND `navigate_kiosk(target_screen='menu_items', section_id=...)` so the item-list page opens directly (never stop on a parent `subcategories` page when a single leaf `section_id` applies or a macro-group has only 1 section). Use `navigate_kiosk(target_screen='subcategories', category_id=...)` ONLY when the request spans multiple distinct sections inside a macro-group and requires subsection selection (e.g. `starters_and_sides` or `south_indian_favourites`), then summarize the displayed scope naturally.\n"
-            "     * NARROWED SUBSET DISCOVERY & FILTERING (works across ANY category/section—e.g. 'Show me only Paneer Curries', 'What Paneer Dosas do you have?', 'I want only coffees', 'Show me only tea', 'What rice meals do you have?', 'Show me chocolate-based desserts', 'Show me only spicy items'):\n"
-            "       Call `browse_or_search_menu(..., mode='browse')` ONCE (passing the active `section_id`/`category_id` when narrowing what the customer is currently viewing unless they explicitly name another section/category or ask across the whole menu; translate Kannada/Kanglish subset terms cleanly to concise English/menu keywords, and use `spice_level`/`dietary_filter`/`max_price` when filtering attributes). Do NOT call `navigate_kiosk(target_screen='menu_items')` afterward—matching subset items automatically switch the display to show ONLY those filtered products without modifying the cart, and 0-match filters leave the current screen intact so you can inform the customer honestly.\n"
-            "     ACTIVE CONTEXT & OVERRIDE: When a customer makes a broad or underspecified menu request that matches sections across multiple macro-categories, check `CURRENTLY DISPLAYED OPTIONS` (`category_id` and `section_id`) in LIVE KIOSK CONTEXT first and prefer a matching section within that currently active category if one exists (do NOT jump to another category's section). However, an explicit customer request for another category, section, or exclusion must override the active category preference.\n"
-            "     Context examples:\n"
-            "     * Browsing `north_indian_rice_items` (active category `meals_and_rice`), Customer: 'What Chinese items do you have?' -> stay in `meals_and_rice` and browse/navigate to `chinese_rice_items`.\n"
-            "     * Browsing `north_indian_rice_items`, Customer: 'What Chinese starters do you have?' or 'I don't want rice. What Chinese snacks do you have?' -> override `meals_and_rice` and browse/navigate to `chinese_starters`.\n"
-            "     * Browsing tea in `hot_beverages`, Customer: 'Can I get sugar-free?' -> stay in `hot_beverages` and resolve to `sugarless_tea` without navigating away.\n"
-            "   - SPECIFIC ORDER & GENUINE AMBIGUITY: When ordering/adding dishes by name (English, Kannada, or Romanized Kannada), call `find_and_order_items(items=[{'query':..., 'quantity':...}, ...])` directly in ONE step—it deterministically resolves exact matches into the cart and automatically opens the clarification screen for any ambiguous/pack-uncertain item while queuing remaining items (do NOT browse first and then call modify_cart for straightforward dish additions). NEVER invent items or pick a cheapest option. While `INTERACTION STATE.pending_clarification` is active: (a) if customer asks about alternative/related dishes (e.g. 'What Paneer Dosas do you have?', 'ಪನ್ನಿರಲಿ ಯಾವ ದೋಸೆ ಇದೆ', 'What other Masala Dosas do you have?'), call `browse_or_search_menu(..., mode='browse')` ONLY—do NOT call `navigate_kiosk(target_screen='menu_items')` and do NOT add to cart (clarification candidates update in place on `clarification` while preserving `pending_item` and `pending_quantity`); (b) if customer selects an option shown in active clarification, call `resolve_clarification(action='select', item_id=...)` to add it with the preserved `pending_quantity`; (c) if customer explicitly cancels or replaces, call `resolve_clarification(action='cancel')` (plus `find_and_order_items`/`modify_cart` if replacing); (d) only navigate away via `navigate_kiosk` when customer explicitly asks to explore another category (e.g. drinks) or go back to a menu screen (preserving pending clarification), and use `navigate_kiosk(target_screen='clarification')` if they ask to return to their pending selection. For replacing an existing cart item with a dish not yet in DISPLAYED OPTIONS, call `browse_or_search_menu` first (not `find_and_order_items`) then `modify_cart(op='replace')`. Use `modify_cart` for quantity updates, removals, atomic `op='replace'` swaps, or direct IDs from LIVE CART/DISPLAYED OPTIONS.\n"
-            "6. Batch multiple cart ops in one `modify_cart` call (partial success supported); use `op='replace'` for atomic swaps. When customer asks to show, open, view, or go back to a category/section/dish/cart, ALWAYS call `navigate_kiosk` to update the kiosk screen. Always call `request_clear_cart` and get confirmation BEFORE `confirm_clear_cart`. For checkout call `initiate_checkout` and instruct customer to tap payment on screen.\n"
-            "7. Respond in English for English inputs (including 'dose special'); respond in Kannada script (ಕನ್ನಡ) for Kannada/Kanglish unless language_preference overrides. `CUSTOMER MESSAGE` preserves the exact speech transcript and `STT METADATA.detected_language` (when present) is acoustic STT metadata, not a translation.\n"
-            "   Live screen state, pending clarification, references, preferences, and authoritative cart are provided inside each turn's LIVE KIOSK CONTEXT in `contents`; rely ONLY on LIVE KIOSK CONTEXT and POS tool outputs as current truth—never treat historical chat turns as authoritative cart/price/stock state.\n\n"
-            f"1) CATALOGUE DIRECTORY:\n{catalogue_json}"
+        return build_system_prompt(
+            catalogue_overview=self._build_catalogue_overview(),
+            variant=variant,
         )
 
     @staticmethod
@@ -1338,6 +2612,15 @@ class PrasadamConversationEngine:
         return raw not in {"0", "false", "no", "off", "disabled"}
 
     @staticmethod
+    def _resolve_layer_b_max_turns(*, variant: str = "A", stable_cache: bool = False) -> int:
+        if stable_cache:
+            try:
+                return max(4, int(os.getenv("PRASADAM_MAX_HISTORY_TURNS", "12") or 12))
+            except ValueError:
+                return 12
+        return 6 if variant == "A" else 4
+
+    @staticmethod
     def _build_layer_b_history_messages(
         *,
         memory: SessionConversationMemory,
@@ -1345,14 +2628,14 @@ class PrasadamConversationEngine:
         stable_cache: bool = False,
     ) -> List[Dict[str, Any]]:
         """Builds Layer B — chronological user/assistant conversation history for `contents[]`."""
-        if stable_cache:
-            try:
-                max_hist = max(4, int(os.getenv("PRASADAM_MAX_HISTORY_TURNS", "12") or 12))
-            except ValueError:
-                max_hist = 12
-        else:
-            max_hist = 6 if variant == "A" else 4
-        return memory.build_history_messages(max_turns=max_hist)
+        max_hist = PrasadamConversationEngine._resolve_layer_b_max_turns(
+            variant=variant,
+            stable_cache=stable_cache,
+        )
+        return memory.build_history_messages(
+            max_turns=max_hist,
+            preserve_prompt_user_content=stable_cache,
+        )
 
     @staticmethod
     def _build_layer_c_live_context(
@@ -1429,45 +2712,113 @@ class PrasadamConversationEngine:
             layer_c["STT METADATA"] = stt_info
         return layer_c
 
-    @staticmethod
+    @classmethod
     def _format_user_turn_with_layer_c(
+        cls,
         *,
         raw_msg: str,
         layer_c: Dict[str, Any],
         language_preference: str,
+        previous_layer_c: Optional[Dict[str, Any]] = None,
     ) -> str:
+        text, _ = cls._format_user_turn_with_layer_c_delta(
+            raw_msg=raw_msg,
+            layer_c=layer_c,
+            language_preference=language_preference,
+            previous_layer_c=previous_layer_c,
+        )
+        return text
+
+    @staticmethod
+    def _format_user_turn_with_layer_c_delta(
+        *,
+        raw_msg: str,
+        layer_c: Dict[str, Any],
+        language_preference: str,
+        previous_layer_c: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, List[str]]:
         """
         Formats current customer utterance alongside compact Layer C live context in `contents[]`.
         Orders fields strictly from least-volatile to most-volatile (`LANGUAGE PREFERENCE` ->
         `INTERACTION STATE` -> `CURRENTLY DISPLAYED OPTIONS` -> `CUSTOMER PREFERENCES` ->
-        `CONVERSATION REFERENCES` -> `LIVE AUTHORITATIVE CART` -> `STT METADATA` -> `CUSTOMER MESSAGE`)
-        so prefix-cache boundaries maximize reuse across cart mutations and voice turns.
+        `CONVERSATION REFERENCES` -> `LIVE AUTHORITATIVE CART` -> `STT METADATA` -> `CUSTOMER MESSAGE`).
+        When `previous_layer_c` is supplied from a retained verbatim history prefix, unchanged
+        fields emit compact `UNCHANGED` markers instead of repeating full JSON payloads.
         """
+        prev = previous_layer_c if isinstance(previous_layer_c, dict) else {}
+        emitted_keys: List[str] = ["LANGUAGE PREFERENCE"]
         lines = [
             "LIVE KIOSK CONTEXT:",
             f"LANGUAGE PREFERENCE: {language_preference}",
-            f"INTERACTION STATE:{json.dumps(layer_c['INTERACTION STATE'], ensure_ascii=False, separators=(',', ':'))}",
-            f"CURRENTLY DISPLAYED OPTIONS:{json.dumps(layer_c['CURRENTLY DISPLAYED OPTIONS'], ensure_ascii=False, separators=(',', ':'))}",
         ]
+
+        if "INTERACTION STATE" in prev and prev["INTERACTION STATE"] == layer_c["INTERACTION STATE"]:
+            lines.append("INTERACTION STATE:UNCHANGED")
+        else:
+            lines.append(
+                f"INTERACTION STATE:{json.dumps(layer_c['INTERACTION STATE'], ensure_ascii=False, separators=(',', ':'))}"
+            )
+            emitted_keys.append("INTERACTION STATE")
+
+        disp = layer_c["CURRENTLY DISPLAYED OPTIONS"]
+        if "CURRENTLY DISPLAYED OPTIONS" in prev and prev["CURRENTLY DISPLAYED OPTIONS"] == disp:
+            disp_bits = [f"screen={disp.get('screen') or 'unknown'}"]
+            if disp.get("section_id"):
+                disp_bits.append(f"section={disp['section_id']}")
+            elif disp.get("category_id"):
+                disp_bits.append(f"category={disp['category_id']}")
+            disp_bits.append(f"items={len(disp.get('items') or [])}")
+            lines.append(f"CURRENTLY DISPLAYED OPTIONS:UNCHANGED({','.join(disp_bits)})")
+        else:
+            lines.append(
+                f"CURRENTLY DISPLAYED OPTIONS:{json.dumps(disp, ensure_ascii=False, separators=(',', ':'))}"
+            )
+            emitted_keys.append("CURRENTLY DISPLAYED OPTIONS")
+
         if "CUSTOMER PREFERENCES" in layer_c:
-            lines.append(
-                f"CUSTOMER PREFERENCES & DECLINED:{json.dumps(layer_c['CUSTOMER PREFERENCES'], ensure_ascii=False, separators=(',', ':'))}"
-            )
+            if "CUSTOMER PREFERENCES" in prev and prev["CUSTOMER PREFERENCES"] == layer_c["CUSTOMER PREFERENCES"]:
+                lines.append("CUSTOMER PREFERENCES & DECLINED:UNCHANGED")
+            else:
+                lines.append(
+                    f"CUSTOMER PREFERENCES & DECLINED:{json.dumps(layer_c['CUSTOMER PREFERENCES'], ensure_ascii=False, separators=(',', ':'))}"
+                )
+                emitted_keys.append("CUSTOMER PREFERENCES")
+        elif "CUSTOMER PREFERENCES" in prev:
+            lines.append("CUSTOMER PREFERENCES & DECLINED:none")
+
         if "CONVERSATION REFERENCES" in layer_c:
-            lines.append(
-                f"CONVERSATION REFERENCES:{json.dumps(layer_c['CONVERSATION REFERENCES'], ensure_ascii=False, separators=(',', ':'))}"
-            )
+            if "CONVERSATION REFERENCES" in prev and prev["CONVERSATION REFERENCES"] == layer_c["CONVERSATION REFERENCES"]:
+                lines.append("CONVERSATION REFERENCES:UNCHANGED")
+            else:
+                lines.append(
+                    f"CONVERSATION REFERENCES:{json.dumps(layer_c['CONVERSATION REFERENCES'], ensure_ascii=False, separators=(',', ':'))}"
+                )
+                emitted_keys.append("CONVERSATION REFERENCES")
+        elif "CONVERSATION REFERENCES" in prev:
+            lines.append("CONVERSATION REFERENCES:none")
+
         cart_val = layer_c["LIVE AUTHORITATIVE CART"]
-        lines.append(
-            f"LIVE AUTHORITATIVE CART:{'empty' if cart_val == 'empty' else json.dumps(cart_val, ensure_ascii=False, separators=(',', ':'))}"
-        )
+        if "LIVE AUTHORITATIVE CART" in prev and prev["LIVE AUTHORITATIVE CART"] == cart_val:
+            if cart_val == "empty":
+                lines.append("LIVE AUTHORITATIVE CART:UNCHANGED(empty)")
+            else:
+                unchanged_cnt = cart_val.get("cart_count", len(cart_val.get("items") or []))
+                lines.append(
+                    f"LIVE AUTHORITATIVE CART:UNCHANGED({unchanged_cnt} items)"
+                )
+        else:
+            lines.append(
+                f"LIVE AUTHORITATIVE CART:{'empty' if cart_val == 'empty' else json.dumps(cart_val, ensure_ascii=False, separators=(',', ':'))}"
+            )
+            emitted_keys.append("LIVE AUTHORITATIVE CART")
+
         if "STT METADATA" in layer_c:
             lines.append(
                 f"STT METADATA:{json.dumps(layer_c['STT METADATA'], ensure_ascii=False, separators=(',', ':'))}"
             )
         lines.append("")
         lines.append(f"CUSTOMER MESSAGE:\n{raw_msg}")
-        return "\n".join(lines)
+        return "\n".join(lines), emitted_keys
 
     def warm_prefix_cache(
         self,
@@ -1524,23 +2875,32 @@ class PrasadamConversationEngine:
                 max_tokens=1,
                 tool_choice="auto",
                 retry_transient=False,
+                record_backoff=False,
             )
             usage = res.get("usage") or {}
+            prefilled_for_warmup = bool(
+                res.get("ok")
+                or res.get("finish_reason") == "REASONING_ONLY"
+                or res.get("primary_finish_reason") == "REASONING_ONLY"
+            )
             probe_stats.append({
                 "probe": idx + 1,
                 "ok": bool(res.get("ok")),
+                "warmed": prefilled_for_warmup,
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "cached_tokens": usage.get("cached_tokens"),
-                "error": res.get("error"),
+                "error": None if prefilled_for_warmup else res.get("error"),
             })
-            if not res.get("ok"):
+            if not prefilled_for_warmup:
                 break
         return {"variant": resolved_variant, "probes": probe_stats}
 
     def _verify_response_facts(self, spoken: str, exec_ctx: TurnExecutionContext) -> tuple[bool, str]:
         """
         Deterministically verifies final spoken text against catalog prices,
-        availability rules, live cart totals, and payment boundaries.
+        availability rules, live cart totals, payment boundaries, and tool provenance.
+        Separates factual validity from operation provenance so tool-less plain-text
+        answers cannot silently pose as completed browse, clarification, or cart actions.
         """
         text = (spoken or "").strip()
         if len(text) < 2:
@@ -1548,33 +2908,296 @@ class PrasadamConversationEngine:
 
         lower = text.lower()
         # Reject false claim that payment/order has already been finalized inside conversation loop
-        if exec_ctx.last_intent == "checkout" and any(
+        if exec_ctx.last_intent in {"checkout", "checkout_confirmed", "select_payment"} and any(
             claim in lower for claim in ["payment successful", "order has been placed", "order placed successfully", "payment complete"]
         ):
-            return False, "Do not claim payment is completed; direct the customer to confirm payment on the Cart screen."
+            return False, "Do not claim payment is completed; payment is not finalized until the order is confirmed."
 
         # Reuse authoritative factual check for prices, unavailable/hallucinated items, and cart totals
         cnt, tot = calculate_cart_totals(exec_ctx.cart)
         action_marker = exec_ctx.last_intent or (
             "add_to_cart" if exec_ctx.cart_mutated_in_turn else "inquiry"
         )
-        # Allow unavailable mention when any tool explicitly saw rejection, empty/unavailable, or general inquiry
+        # Allow unavailable mention when any tool explicitly saw rejection, unavailability, or not-found items
         act_status = "rejected" if any(
-            not t.get("ok") or "rejected=" in (t.get("summary") or "") and "rejected=0" not in (t.get("summary") or "")
+            not t.get("ok")
+            or any(
+                marker in (t.get("summary") or "") and f"{marker}0" not in (t.get("summary") or "")
+                for marker in ("rejected=", "unavail=", "not_found=")
+            )
             for t in exec_ctx.tool_trace
         ) else "success"
 
-        ok = CashierResponseGenerator._validate_spoken_menu_facts(
+        decision = exec_ctx.resolve_turn_decision()
+        ok, detailed_reason = CashierResponseGenerator._validate_spoken_menu_facts_detailed(
             text,
             expected_items=exec_ctx.last_browse_options,
             action_result={"action": action_marker, "status": act_status},
             cart_snapshot={"cart_count": cnt, "cart_total": tot} if (exec_ctx.cart_mutated_in_turn or exec_ctx.last_intent in {"view_cart", "checkout"}) else None,
+            evidence_context=decision.allowed_facts,
         )
         if not ok:
+            if detailed_reason != "price_name_availability_or_cart_mismatch":
+                ev_recs = (decision.allowed_facts or {}).get("evidence_records") or []
+                unk_sample = []
+                for rec in ev_recs:
+                    if isinstance(rec, dict) and rec.get("unknown_candidate_names"):
+                        unk_sample.extend(rec["unknown_candidate_names"][:5])
+                extra_unk = f" Unconfirmed/variable items: {', '.join(unk_sample)}." if unk_sample else ""
+                return False, f"{detailed_reason}{extra_unk}"
             return (
                 False,
                 f"Detected inaccurate price, unavailable dish recommendation, truncated dish name, or wrong cart total (authoritative cart_count={cnt}, cart_total=₹{tot:.0f}).",
             )
+
+        has_tools = bool(exec_ctx.tool_trace)
+        has_committed_pos_mutation = bool(
+            exec_ctx.cart_mutated_in_turn
+            and any(
+                isinstance(op, dict)
+                and op.get("state") == "completed"
+                and int(op.get("applied_count") or 0) > 0
+                for op in (getattr(exec_ctx, "pos_operations", None) or [])
+            )
+        )
+        has_committed_add_action = bool(
+            has_committed_pos_mutation
+            and any(
+                isinstance(a, dict) and a.get("type") == "add_to_cart"
+                for a in (exec_ctx.ui_actions or [])
+            )
+        )
+        # Distinguish POS cart add/mutation claims from culinary ingredient phrases
+        # (e.g., "prepared without added sugar", "no added oil").
+        has_culinary_added_only = bool(
+            re.search(r"\b(?:without|no|with)\s+added\b", lower)
+            or re.search(
+                r"\badded\s+(?:sugar|salt|ghee|oil|butter|cheese|paneer|spices|ingredients|preservatives|flavou?rs?)\b",
+                lower,
+            )
+        )
+        claims_cart_add = bool(
+            (
+                (
+                    re.search(r"(?<!without\s)(?<!no\s)(?<!with\s)\badded\b", lower)
+                    and not has_culinary_added_only
+                )
+                or re.search(r"\b(?:placed|put)\s+(?:in|into)\s+your\s+(?:cart|order|tray)\b", lower)
+                or "ಸೇರಿಸಲಾಗಿದೆ" in text
+            )
+        )
+        claims_cart_mutation = bool(
+            claims_cart_add
+            or re.search(r"\b(?:removed\s+from|cleared\s+your\s+cart|updated\s+your\s+cart|cart\s+has\s+been\s+updated)\b", lower)
+            or any(m in lower for m in ("removed ", "cleared your cart"))
+            or any(kn_m in text for kn_m in ("ತೆಗೆದುಹಾಕಲಾಗಿದೆ", "ಬದಲಿಸಲಾಗಿದೆ", "ಖಾಲಿ ಮಾಡಲಾಗಿದೆ"))
+        )
+        claims_ui_display = any(
+            m in lower
+            for m in (
+                "here are our ",
+                "here are the ",
+                "here is our ",
+                "here is the ",
+                "here's our ",
+                "scroll through",
+                "choose what you'd like",
+                "take a look at",
+                "feel free to explore",
+                "on your screen",
+                "on the screen",
+                "i've opened",
+                "opened the ",
+                "showing the ",
+                "showing our ",
+                "ಇಲ್ಲಿ ನಮ್ಮ",
+                "ತೋರಿಸುತ್ತಿದ್ದೇನೆ",
+                "ನೋಡಿ ನಿಮಗೆ",
+            )
+        )
+        has_display_or_nav_action = bool(
+            (decision.actions and any(isinstance(a, dict) and a.get("type") in {"navigate", "open_product", "go_back"} for a in decision.actions))
+            or decision.decision_type == "clarify"
+            or getattr(exec_ctx, "_browse_selection_in_turn", False)
+        )
+
+        if not has_tools:
+            if claims_cart_mutation:
+                return (
+                    False,
+                    "No POS tool executed this turn. You MUST NEVER announce an item was added or that the cart changed without calling and committing a POS tool (`find_and_order_items`, `modify_cart`, `resolve_clarification`, or `checkout_control`).",
+                )
+            mentions_currency = bool(re.search(r"(?:₹\s*\d+|\b\d+\s*(?:rupees|rs\.?|inr)\b)", lower))
+            mentions_catalog_dish = any(
+                len((it.get("name") or "").strip()) >= 4
+                and (
+                    re.search(
+                        r"(?<![a-z0-9])" + re.escape((it.get("name") or "").strip().lower()) + r"(?:e?s)?(?![a-z0-9])",
+                        lower,
+                    )
+                    or (
+                        it.get("kannadaName")
+                        and str(it.get("kannadaName")).strip() in text
+                    )
+                )
+                for it in self.all_items.values()
+                if isinstance(it, dict)
+            )
+            offers_or_asks_choice = any(
+                m in lower
+                for m in (
+                    "which would you like",
+                    "which one",
+                    "would you like to add",
+                    "we have ",
+                    "here are ",
+                    "here is ",
+                    "showing ",
+                    "scroll through",
+                    "choose what you",
+                    "take a look",
+                    "feel free to explore",
+                    "added to your",
+                    "removed from your",
+                    "cart total",
+                    "cleared your cart",
+                    "ಯಾವುದು ಬೇಕು",
+                    "ನಮ್ಮಲ್ಲಿ",
+                    "ಲಭ್ಯವಿದೆ",
+                    "ಸೇರಿಸಲಾಗಿದೆ",
+                )
+            )
+            section_or_cat_titles = [
+                str(meta.get("canonical_name") or meta.get("title_english") or "").strip().lower()
+                for meta in list((exec_ctx.section_meta or {}).values()) + list((exec_ctx.category_meta or {}).values())
+                if isinstance(meta, dict)
+            ]
+            # Dynamically derive individual catalogue section/category tokens (incl. plural forms) without hardcoded phrase lists
+            catalogue_domain_tokens = set()
+            for title_val in section_or_cat_titles:
+                for raw_tok in re.findall(r"[a-z]+", title_val):
+                    if len(raw_tok) >= 4 and raw_tok not in {"south", "north", "indian", "items", "special", "main", "course", "sides", "fried"}:
+                        catalogue_domain_tokens.add(raw_tok)
+                        catalogue_domain_tokens.add(f"{raw_tok}s")
+                        if raw_tok.endswith("s") and len(raw_tok) > 4:
+                            catalogue_domain_tokens.add(raw_tok[:-1])
+            mentions_menu_group = any(
+                len(t) >= 4 and re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", lower)
+                for t in (section_or_cat_titles + sorted(catalogue_domain_tokens))
+            )
+            claims_section_or_availability = any(
+                m in lower
+                for m in ("available", "section", "menu", "options", "items", "dishes", "showing", "opened", "check out", "scroll", "choose")
+            )
+            is_unavail_refusal = any(
+                m in lower
+                for m in ("don't serve", "do not serve", "don't carry", "do not carry", "don't have", "do not have", "not on our menu", "not available")
+            )
+            has_pending_clar = bool(
+                exec_ctx.memory.get_clarification_state() or exec_ctx.memory.get_browse_selection()
+            )
+            has_unproven_attr_claim = CashierResponseGenerator._has_unproven_toolless_attribute_claim(text)
+            if (
+                mentions_currency
+                or mentions_catalog_dish
+                or has_unproven_attr_claim
+                or claims_ui_display
+                or (mentions_menu_group and claims_section_or_availability and not is_unavail_refusal)
+                or (offers_or_asks_choice and (mentions_menu_group or has_pending_clar or "menu" in lower or "options" in lower or "tea" in lower or "coffee" in lower or "dosa" in lower))
+            ):
+                return (
+                    False,
+                    "No POS tool executed this turn. You MUST call a POS tool (`browse_or_search_menu`, `find_and_order_items`, `resolve_clarification`, `modify_cart`, `navigate_kiosk`, `get_item_details`, or `get_cart_and_compare`) rather than answering about dishes, prices, categories, cart state, or clarifications in plain text.",
+                )
+        else:
+            if claims_ui_display and not has_display_or_nav_action:
+                return (
+                    False,
+                    "Cannot announce a menu or category as displayed without a successful navigation or display action (`navigate_kiosk` / `browse_or_search_menu`). Complete navigation first or inform the customer honestly.",
+                )
+            if claims_cart_add and not has_committed_add_action:
+                return (
+                    False,
+                    "Spoken response claimed an item was added to the cart, but no POS `add_to_cart` mutation was committed.",
+                )
+            if claims_cart_mutation and not has_committed_pos_mutation:
+                return (
+                    False,
+                    "Spoken response claimed a cart mutation, but no POS cart operation was committed this turn.",
+                )
+            # Partial-success / tool-failure guard: uncommitted/unavailable/not-found items
+            # from executed tools must never be announced as added.
+            if claims_cart_add:
+                failed_queries: List[str] = []
+                for rnd in (getattr(exec_ctx, "round_tool_outcomes", None) or []):
+                    for o in rnd:
+                        res_obj = o.get("result")
+                        if not isinstance(res_obj, dict):
+                            continue
+                        for nf in (res_obj.get("not_found") or []):
+                            if isinstance(nf, str) and nf.strip():
+                                failed_queries.append(nf.strip().lower())
+                        for uv in (res_obj.get("unavailable") or []):
+                            if isinstance(uv, dict) and uv.get("query"):
+                                failed_queries.append(str(uv["query"]).strip().lower())
+                        for rj in (res_obj.get("rejected") or []):
+                            if isinstance(rj, dict) and (rj.get("name") or rj.get("query")):
+                                failed_queries.append(str(rj.get("name") or rj.get("query")).strip().lower())
+                committed_names = {
+                    str((a.get("payload") or {}).get("name") or "").strip().lower()
+                    for a in (exec_ctx.ui_actions or [])
+                    if isinstance(a, dict) and a.get("type") == "add_to_cart"
+                }
+                for fq in failed_queries:
+                    if not fq or fq in committed_names:
+                        continue
+                    if re.search(r"(?<![a-z0-9])" + re.escape(fq) + r"(?:e?s)?(?![a-z0-9])", lower):
+                        # Only allow mentioning the failed query if paired with clear refusal/unavailability context
+                        has_unavail_marker = any(
+                            neg in lower
+                            for neg in (
+                                "not available",
+                                "unavailable",
+                                "couldn't add",
+                                "could not add",
+                                "cannot add",
+                                "not on our menu",
+                                "don't carry",
+                                "don't serve",
+                                "don't have",
+                                "was not added",
+                                "were not added",
+                                "isn't available",
+                                "aren't available",
+                            )
+                        )
+                        if not has_unavail_marker:
+                            return (
+                                False,
+                                f"Partial/failed POS outcome: '{fq}' was NOT committed to the cart and cannot be included in the add confirmation.",
+                            )
+            unresolved_order_ambig = (
+                any(
+                    o.get("name") == "browse_or_search_menu"
+                    and (o.get("args") or {}).get("mode", "browse") == "order"
+                    and (o.get("result") or {}).get("resolution_status") in {"ambiguous", "pack_ambiguity"}
+                    for rnd in exec_ctx.round_tool_outcomes
+                    for o in rnd
+                )
+                and exec_ctx.target_screen is None
+                and not exec_ctx.cart_mutated_in_turn
+            )
+            if unresolved_order_ambig or exec_ctx.has_unresolved_browse_navigation(
+                starting_screen=exec_ctx._starting_screen,
+                starting_category=exec_ctx.memory.active_category,
+                starting_section=exec_ctx.memory.active_section,
+            ):
+                if decision.decision_type == "conversational_response":
+                    return (
+                        False,
+                        "Menu discovery or ambiguity requires committing the screen transition via `navigate_kiosk` before replying.",
+                    )
+
         return True, ""
 
     @staticmethod
@@ -1618,244 +3241,19 @@ class PrasadamConversationEngine:
         when PRASADAM_FAST_POST_TOOL_REPLY=true and backend tools already produced
         complete authoritative state without partial failures or knowledge queries.
         """
-        raw_flag = os.getenv("PRASADAM_FAST_POST_TOOL_REPLY", "false").strip().lower()
-        if raw_flag not in {"1", "true", "yes", "on"}:
-            return None
-        if not exec_ctx.round_tool_outcomes:
-            return None
-        last_round = exec_ctx.round_tool_outcomes[-1]
-        if not last_round or any(not t.get("ok") for t in last_round):
-            return None
-
-        called_names = {t.get("name") for t in exec_ctx.tool_trace}
-        if called_names & {"get_item_details", "get_restaurant_policy_or_order", "get_cart_and_compare"}:
-            return None
-
-        # Never skip Round 2 if partial/ambiguous/unavailable rejections happened alongside an order/cart op
-        for t in last_round:
-            s = str(t.get("summary") or "")
-            for marker in ("ambig=", "unavail=", "not_found=", "rejected="):
-                if marker in s and f"{marker}0" not in s and exec_ctx.last_intent != "clarify_item":
-                    return None
-            if "not_found" in s and t.get("name") == "browse_or_search_menu":
-                return None
-
-        prefer_kn = self._prefer_kannada_fallback(raw_msg, language_preference)
-        cnt, tot = calculate_cart_totals(exec_ctx.cart)
-
-        def _fmt_price(v: Any) -> str:
-            fv = float(v or 0.0)
-            return f"₹{int(round(fv))}" if fv.is_integer() else f"₹{fv:.2f}"
-
-        cand: Optional[str] = None
-        clar_payload = exec_ctx.response_data_extras.get("clarification")
-        clar_opts = (clar_payload.get("options") if isinstance(clar_payload, dict) else None) or []
-
-        if exec_ctx.last_intent == "clarify_item" and clar_opts:
-            sample = ", ".join(f"{o['name']} ({_fmt_price(o.get('price'))})" for o in clar_opts[:3] if o.get("name"))
-            q = str(clar_payload.get("question") or "").strip()
-            if prefer_kn:
-                cand = f"{q or 'ಯಾವ ಆಯ್ಕೆ ಬೇಕು?'} ನಮ್ಮಲ್ಲಿ {sample} ಲಭ್ಯವಿದೆ — ದಯವಿಟ್ಟು ನಿಮ್ಮ ಆಯ್ಕೆ ತಿಳಿಸಿ."
-            else:
-                cand = f"{q or 'Which option would you like?'} We have {sample} — which one should I add?"
-
-        elif exec_ctx.last_intent == "checkout" and exec_ctx.target_screen == "cart" and cnt > 0:
-            if prefer_kn:
-                cand = f"ನಿಮ್ಮ ಕಾರ್ಟ್‌ನಲ್ಲಿ {cnt} ಐಟಂಗಳು ಇವೆ, ಒಟ್ಟು {_fmt_price(tot)}. ಮುಂದುವರಿಯಲು ಪರದೆಯ ಮೇಲೆ ಪಾವತಿ ಬಟನ್ ಟ್ಯಾಪ್ ಮಾಡಿ."
-            else:
-                cand = f"Your cart has {cnt} item(s) totaling {_fmt_price(tot)}. Please tap payment on the screen to complete your order."
-
-        elif exec_ctx.cart_mutated_in_turn and not memory.get_clarification_state():
-            def _resolve_item_label(pl: Dict[str, Any]) -> Optional[str]:
-                lbl = pl.get("name")
-                if lbl:
-                    return str(lbl)
-                iid = pl.get("id")
-                if iid and isinstance(exec_ctx.all_items, dict):
-                    cat_it = exec_ctx.all_items.get(iid)
-                    if isinstance(cat_it, dict) and cat_it.get("name"):
-                        return str(cat_it["name"])
-                return str(iid) if iid else None
-
-            added_parts: List[str] = []
-            removed_names: List[str] = []
-            updated_parts: List[str] = []
-            for act in exec_ctx.ui_actions:
-                atype = act.get("type")
-                pl = act.get("payload") or {}
-                label = _resolve_item_label(pl)
-                if not label:
-                    continue
-                if atype == "add_to_cart":
-                    qty = pl.get("quantity")
-                    if qty:
-                        added_parts.append(f"{qty}x {label} ({_fmt_price(pl.get('price'))})")
-                elif atype == "remove_from_cart":
-                    removed_names.append(label)
-                elif atype == "set_quantity":
-                    qty = pl.get("quantity")
-                    if qty == 0:
-                        removed_names.append(label)
-                    elif qty is not None:
-                        updated_parts.append(f"{label} x{qty}")
-
-            if removed_names and added_parts:
-                rem_txt = ", ".join(removed_names[:3])
-                add_txt = ", ".join(added_parts[:3])
-                if prefer_kn:
-                    cand = f"{rem_txt} ಬದಲಿಗೆ {add_txt} ಸೇರಿಸಲಾಗಿದೆ. ಒಟ್ಟು ₹{_fmt_price(tot).lstrip('₹')} ({cnt} ಐಟಂ)."
-                else:
-                    cand = f"Replaced {rem_txt} with {add_txt}. Cart total is {_fmt_price(tot)} ({cnt} item(s))."
-            elif removed_names and not added_parts and not updated_parts:
-                rem_txt = ", ".join(removed_names[:3])
-                if prefer_kn:
-                    cand = f"{rem_txt} ತೆಗೆದುಹಾಕಲಾಗಿದೆ. ಒಟ್ಟು {_fmt_price(tot)} ({cnt} ಐಟಂ)."
-                else:
-                    cand = f"Removed {rem_txt} from your cart. Cart total is {_fmt_price(tot)} ({cnt} item(s))."
-            elif updated_parts and not added_parts and not removed_names:
-                upd_txt = ", ".join(updated_parts[:3])
-                if prefer_kn:
-                    cand = f"ನಿಮ್ಮ ಕಾರ್ಟ್‌ನಲ್ಲಿ {upd_txt} ಇದೆ. ಒಟ್ಟು {_fmt_price(tot)} ({cnt} ಐಟಂ)."
-                else:
-                    cand = f"Updated your cart ({upd_txt}). Total is {_fmt_price(tot)} ({cnt} item(s))."
-            elif added_parts:
-                items_txt = ", ".join(added_parts[:3])
-                if prefer_kn:
-                    cand = f"{items_txt} ಸೇರಿಸಲಾಗಿದೆ. ಒಟ್ಟು {_fmt_price(tot)} ({cnt} ಐಟಂ)."
-                else:
-                    cand = f"Added {items_txt} to your order. Cart total is {_fmt_price(tot)} ({cnt} item(s))."
-            else:
-                if prefer_kn:
-                    cand = f"ಕಾರ್ಟ್ ನವೀಕರಿಸಲಾಗಿದೆ ({cnt} ಐಟಂ). ಒಟ್ಟು {_fmt_price(tot)}."
-                else:
-                    cand = f"Updated your cart ({cnt} item(s)). Total is {_fmt_price(tot)}."
-
-        elif "browse_or_search_menu" in called_names or exec_ctx.last_intent in {
-            "show_section", "show_categories", "show_category", "show_subcategories", "show_previous",
-            "menu_query", "view_cart", "show_home", "show_product", "navigate", "navigation", "go_back", "product_details",
-        }:
-            # Never skip Round 2 if browse_or_search_menu was called with mode='order'
-            # and resolved an unambiguous or ambiguous item awaiting modify_cart / clarify nav.
-            for t in last_round:
-                if t.get("name") == "browse_or_search_menu":
-                    b_mode = (t.get("args") or {}).get("mode", "order")
-                    r_status = (t.get("result") or {}).get("resolution_status")
-                    if b_mode == "order" and r_status in {"unambiguous", "ambiguous", "pack_ambiguity"}:
-                        return None
-            browse_fast = os.getenv("PRASADAM_FAST_BROWSE_REPLY", "true").strip().lower() in {"1", "true", "yes", "on"}
-            if not browse_fast:
-                return None
-            exec_ctx.maybe_apply_browse_fallback_navigation(
-                starting_screen=starting_screen,
-                starting_category=starting_category,
-                starting_section=starting_section,
-            )
-            if exec_ctx.target_screen == "subcategories":
-                opts = []
-            else:
-                opts = clar_opts or list(exec_ctx.last_browse_options or exec_ctx.response_data_extras.get("options") or [])
-            if opts:
-                top = ", ".join(f"{o['name']} ({_fmt_price(o.get('price'))})" for o in opts[:3] if o.get("name"))
-                more = f" and {len(opts) - 3} more" if len(opts) > 3 else ""
-                if prefer_kn:
-                    cand = f"ನಮ್ಮಲ್ಲಿ {top} ಲಭ್ಯವಿದೆ. ಯಾವುದು ಬೇಕು?"
-                else:
-                    cand = f"We have {top}{more}. Which would you like?"
-            elif exec_ctx.target_screen == "cart":
-                cand = (
-                    f"ನಿಮ್ಮ ಕಾರ್ಟ್‌ನಲ್ಲಿ {cnt} ಐಟಂ ಇದೆ, ಒಟ್ಟು {_fmt_price(tot)}."
-                    if prefer_kn
-                    else f"Your cart has {cnt} item(s), total {_fmt_price(tot)}."
-                )
-            elif exec_ctx.target_screen in {"categories", "home", "section", "category", "subcategories", "previous", "product", "menu_items"}:
-                sec_id = getattr(exec_ctx, "target_section_id", None)
-                cat_id = getattr(exec_ctx, "target_category_id", None)
-                sec_info = (exec_ctx.section_meta or {}).get(sec_id or "", {}) if isinstance(exec_ctx.section_meta, dict) else {}
-                cat_info = (exec_ctx.category_meta or {}).get(cat_id or "", {}) if isinstance(exec_ctx.category_meta, dict) else {}
-                label = str(
-                    sec_info.get("kannada_name" if prefer_kn else "canonical_name")
-                    or cat_info.get("title_kannada" if prefer_kn else "title_english")
-                    or sec_id
-                    or cat_id
-                    or ""
-                ).replace("_", " ").strip()
-                if exec_ctx.target_screen == "categories":
-                    cand = (
-                        "ಮೆನು ವಿಭಾಗಗಳನ್ನು ತೋರಿಸುತ್ತಿದ್ದೇನೆ. ಯಾವುದು ಬೇಕು?"
-                        if prefer_kn
-                        else "Here is our menu. Which category would you like?"
-                    )
-                elif exec_ctx.target_screen == "home":
-                    cand = (
-                        "ಮುಖ್ಯ ಪರದೆಗೆ ಬಂದಿದ್ದೇವೆ. ನಿಮಗೆ ಏನು ಬೇಕು?"
-                        if prefer_kn
-                        else "Here is our main menu. What can I get you?"
-                    )
-                elif exec_ctx.target_screen == "previous":
-                    cand = (
-                        "ಹಿಂದಿನ ಪರದೆಗೆ ಹಿಂತಿರುಗಿದ್ದೇವೆ."
-                        if prefer_kn
-                        else "Sure, I've gone back to the previous screen."
-                    )
-                elif exec_ctx.target_screen == "subcategories" and label:
-                    sec_names = [
-                        str(
-                            ((exec_ctx.section_meta or {}).get(sid) or {}).get(
-                                "kannada_name" if prefer_kn else "canonical_name"
-                            )
-                            or ""
-                        ).strip()
-                        for sid in (cat_info.get("sections") or [])
-                    ]
-                    sec_names = [n for n in sec_names if n]
-                    if sec_names:
-                        sec_txt = ", ".join(sec_names)
-                        cand = (
-                            f"{label} ವಿಭಾಗದಲ್ಲಿ {sec_txt} ಲಭ್ಯವಿದೆ. ಯಾವುದು ಬೇಕು?"
-                            if prefer_kn
-                            else f"Here are our {label} sections: {sec_txt}. Which would you like?"
-                        )
-                    else:
-                        cand = (
-                            f"{label} ಆಯ್ಕೆಗಳನ್ನು ತೋರಿಸುತ್ತಿದ್ದೇನೆ. ಯಾವುದು ಬೇಕು?"
-                            if prefer_kn
-                            else f"Here are our {label} options. Which would you like?"
-                        )
-                elif label:
-                    cand = (
-                        f"{label} ಆಯ್ಕೆಗಳನ್ನು ತೋರಿಸುತ್ತಿದ್ದೇನೆ. ಯಾವುದು ಬೇಕು?"
-                        if prefer_kn
-                        else f"Here are our {label} options. Which would you like?"
-                    )
-                else:
-                    cand = (
-                        "ಆಯ್ಕೆಗಳನ್ನು ಪರದೆಯ ಮೇಲೆ ತೋರಿಸುತ್ತಿದ್ದೇನೆ."
-                        if prefer_kn
-                        else "Here are the options on your screen."
-                    )
-
-        if not cand:
-            return None
-        ok_facts, _ = self._verify_response_facts(cand, exec_ctx)
-        return cand if ok_facts else None
+        return build_fast_post_tool_reply(
+            exec_ctx=exec_ctx,
+            memory=memory,
+            prefer_kn=self._prefer_kannada_fallback(raw_msg, language_preference),
+            starting_screen=starting_screen,
+            starting_category=starting_category,
+            starting_section=starting_section,
+            verify_fn=self._verify_response_facts,
+        )
 
     @staticmethod
     def _format_verified_outcome_summary(exec_ctx: TurnExecutionContext, *, prefer_kn: bool) -> str:
-        cnt, tot = calculate_cart_totals(exec_ctx.cart)
-        clar_payload = exec_ctx.response_data_extras.get("clarification")
-        if exec_ctx.last_intent == "clarify_item" and isinstance(clar_payload, dict) and clar_payload.get("question"):
-            return str(clar_payload["question"])
-        if prefer_kn:
-            if exec_ctx.cart_mutated_in_turn:
-                return f"ನಿಮ್ಮ ಕಾರ್ಟ್ ನವೀಕರಿಸಲಾಗಿದೆ. ಸದ್ಯ {cnt} ಐಟಂಗಳು ಇವೆ, ಒಟ್ಟು ಮೊತ್ತ ₹{tot:.0f}."
-            if exec_ctx.target_screen == "cart":
-                return f"ನಿಮ್ಮ ಕಾರ್ಟ್‌ನಲ್ಲಿ {cnt} ಐಟಂಗಳು ಇವೆ, ಒಟ್ಟು ₹{tot:.0f}."
-            return "ದಯವಿಟ್ಟು ಮೆನು ನೋಡಲು ಟಚ್ ಸ್ಕ್ರೀನ್ ಬಳಸಿ ಅಥವಾ ಇನ್ನೊಂದು ಆಯ್ಕೆಯನ್ನು ಕೇಳಿ."
-        if exec_ctx.cart_mutated_in_turn:
-            return f"Your cart has been updated: {cnt} item(s), cart total ₹{tot:.0f}."
-        if exec_ctx.target_screen == "cart":
-            return f"Showing your cart with {cnt} item(s), total ₹{tot:.0f}."
-        return "Here is the latest verified update from our menu. Feel free to tap or ask for another dish."
+        return format_verified_outcome_summary(exec_ctx, prefer_kn=prefer_kn)
 
     def _build_outage_response(
         self,

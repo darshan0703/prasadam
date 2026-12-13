@@ -21,7 +21,7 @@ import threading
 import time
 import logging
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Tuple, Union
 
 import numpy as np
 import soundfile as sf
@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover - optional if whisper package absent
     whisper = None
 
 from menu_data import SECTION_ITEMS_DB
+from stt_vocabulary_builder import dynamic_stt_vocab_builder
 
 logger = logging.getLogger("prasadam.stt")
 
@@ -48,53 +49,13 @@ ENGLISH_LOW_CONF_LOGPROB = -1.0
 
 def _build_prasadam_english_acoustic_prompt() -> str:
     """Builds a balanced English acoustic spelling hint across all menu sections within Whisper's 224-token limit."""
-    buckets = [list(items) for items in SECTION_ITEMS_DB.values() if items]
-    names: List[str] = []
-    seen = set()
-    # Prioritize popular/easily confused items across beverages, tiffins, curries, breads, rice, and sweets
-    priority_terms = [
-        "Masala Dosa",
-        "Ghee Roast Masala Dosa",
-        "Set Dosa",
-        "Rava Idly",
-        "Vada",
-        "Bisi Bele Bath",
-        "Black Coffee",
-        "Filter Coffee",
-        "Masala Tea",
-        "Paneer Butter Masala",
-        "Dal Fry",
-        "Naan",
-        "Roti",
-        "Gulab Jamun",
-    ]
-    for term in priority_terms:
-        if term not in seen:
-            seen.add(term)
-            names.append(term)
-
-    idx = 0
-    max_chars = 880
-    prefix = "Prasadam South Indian pure-veg kiosk order. Menu dishes: "
-    cur_len = len(prefix) + sum(len(n) + 2 for n in names)
-    while True:
-        added_any = False
-        for sec_items in buckets:
-            if idx < len(sec_items):
-                name = (sec_items[idx].get("name") or "").strip()
-                if name and name not in seen and cur_len + len(name) + 2 <= max_chars:
-                    seen.add(name)
-                    names.append(name)
-                    cur_len += len(name) + 2
-                    added_any = True
-        idx += 1
-        if not added_any or cur_len >= max_chars:
-            break
-
-    return f"{prefix}{', '.join(names)}."
+    return dynamic_stt_vocab_builder.build_fallback_prompt()
 
 
 PRASADAM_ENGLISH_ACOUSTIC_PROMPT = _build_prasadam_english_acoustic_prompt()
+PRASADAM_ENGLISH_ACOUSTIC_PROMPT_TOKENS = dynamic_stt_vocab_builder.tokenize_prompt(
+    PRASADAM_ENGLISH_ACOUSTIC_PROMPT
+)
 
 
 class MultilingualSTTService:
@@ -132,7 +93,6 @@ class MultilingualSTTService:
         with self._lock:
             cached = self._models.get(model_name)
             if cached is None:
-                threads = os.cpu_count() or 4
                 try:
                     # Cap default CPU threads at 4 (Apple Silicon performance cores) to avoid E-core barrier stalls
                     torch.set_num_threads(min(4, max(1, int(os.getenv("PRASADAM_WHISPER_THREADS", "4")))))
@@ -239,6 +199,8 @@ class MultilingualSTTService:
         audio_bytes: bytes,
         filename: str = "audio.wav",
         language: Optional[str] = None,
+        prompt_override: Optional[Union[str, List[int]]] = None,
+        prompt_tokens_override: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
         """
         Transcribes customer audio via one shared multilingual Whisper path.
@@ -321,11 +283,29 @@ class MultilingualSTTService:
                     audio_features = model.encoder(mel_segment.unsqueeze(0)).squeeze(0)
                     _detect_from_features(audio_features)
                     decode_lang = detected_language or explicit_lang
+                    active_en_prompt: Optional[Union[str, List[int]]] = None
+                    if decode_lang == "en":
+                        is_ml_model = bool(getattr(model, "is_multilingual", True))
+                        if (
+                            not is_ml_model
+                            and isinstance(prompt_tokens_override, (list, tuple))
+                            and 0 < len(prompt_tokens_override) <= 220
+                        ):
+                            # Pre-tokenized IDs share the exact small.en (multilingual=False) tokenizer.
+                            active_en_prompt = [int(t) for t in prompt_tokens_override]
+                        elif not is_ml_model and isinstance(prompt_override, (list, tuple)) and 0 < len(prompt_override) <= 220:
+                            active_en_prompt = [int(t) for t in prompt_override]
+                        elif isinstance(prompt_override, str) and prompt_override.strip():
+                            active_en_prompt = prompt_override.strip()
+                        elif not is_ml_model and PRASADAM_ENGLISH_ACOUSTIC_PROMPT_TOKENS:
+                            active_en_prompt = list(PRASADAM_ENGLISH_ACOUSTIC_PROMPT_TOKENS)
+                        else:
+                            active_en_prompt = PRASADAM_ENGLISH_ACOUSTIC_PROMPT
                     dec_kwargs: Dict[str, Any] = {
                         "language": decode_lang,
                         "fp16": False,
                         "temperature": 0.0,
-                        "prompt": PRASADAM_ENGLISH_ACOUSTIC_PROMPT if decode_lang == "en" else None,
+                        "prompt": active_en_prompt,
                     }
                     if beam_size > 1:
                         dec_kwargs["beam_size"] = beam_size
@@ -380,7 +360,11 @@ class MultilingualSTTService:
                     transcribe_kwargs["language"] = decode_lang
                 # Apply English menu spelling hint ONLY when decoding English so Kannada never gets Latin/loop bias
                 if decode_lang == "en":
-                    transcribe_kwargs["initial_prompt"] = PRASADAM_ENGLISH_ACOUSTIC_PROMPT
+                    transcribe_kwargs["initial_prompt"] = (
+                        prompt_override.strip()
+                        if (isinstance(prompt_override, str) and prompt_override.strip())
+                        else PRASADAM_ENGLISH_ACOUSTIC_PROMPT
+                    )
 
                 result = model.transcribe(audio_array, **transcribe_kwargs)
                 transcript = (result.get("text") or "").strip()

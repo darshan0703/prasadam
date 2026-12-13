@@ -65,20 +65,64 @@ function renderMenuItems(initialEntries = ["/menu-items?section=dose_special"]) 
   );
 }
 
-function renderSectionItemsDirect(section, mockItems = []) {
-  global.fetch = vi.fn().mockImplementation((url) => {
+function createSectionAndCartFetchMock(sectionId, mockItems = []) {
+  let cartState = [];
+  return vi.fn().mockImplementation((url, options = {}) => {
+    if (String(url).includes("/cart/add")) {
+      const body = JSON.parse(options.body || "{}");
+      const existing = cartState.find((c) => c.id === body.item_id);
+      if (existing) {
+        existing.quantity += body.quantity || 1;
+        existing.subtotal = existing.price * existing.quantity;
+      } else {
+        cartState = [
+          ...cartState,
+          {
+            id: body.item_id,
+            item_id: body.item_id,
+            name: body.name,
+            price: body.price,
+            quantity: body.quantity || 1,
+            subtotal: body.price * (body.quantity || 1),
+          },
+        ];
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ success: true, cart: cartState.map((c) => ({ ...c })) }),
+      });
+    }
+    if (String(url).includes("/cart/item")) {
+      const body = JSON.parse(options.body || "{}");
+      cartState = cartState
+        .map((c) => {
+          if (c.id !== body.item_id && c._uniqueKey !== body.item_id) return c;
+          const nextQty = body.action === "decrease" ? c.quantity - 1 : body.action === "remove" ? 0 : c.quantity + 1;
+          if (nextQty <= 0) return null;
+          return { ...c, quantity: nextQty, subtotal: c.price * nextQty };
+        })
+        .filter(Boolean);
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ success: true, cart: cartState.map((c) => ({ ...c })) }),
+      });
+    }
     return Promise.resolve({
       ok: true,
       json: () =>
         Promise.resolve({
           success: true,
-          section_id: section.id,
+          section_id: sectionId,
           item_count: mockItems.length,
           items: mockItems,
           status: mockItems.length > 0 ? "active" : "pending_restaurant_digitization",
         }),
     });
   });
+}
+
+function renderSectionItemsDirect(section, mockItems = []) {
+  global.fetch = createSectionAndCartFetchMock(section.id, mockItems);
 
   return render(
     <MemoryRouter>
@@ -222,17 +266,7 @@ describe("Prasadam Menu Items Page (Compact Grid Design)", () => {
   });
 
   it("renders the persistent bottom cart bar with correct item count and total on MenuItems page", async () => {
-    global.fetch = vi.fn().mockImplementation(() =>
-      Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            success: true,
-            section_id: "dose_special",
-            items: mockVerifiedItems,
-          }),
-      })
-    );
+    global.fetch = createSectionAndCartFetchMock("dose_special", mockVerifiedItems);
 
     renderMenuItems();
 

@@ -3,7 +3,7 @@ Prasadam Restaurant Complete Menu Catalogue (Source of Truth)
 Contains 262 authentic items across 19 canonical sections transcribed from printed menu.
 """
 
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional, Tuple
 
 SECTION_ITEMS_DB: Dict[str, List[Dict[str, Any]]] = {   'bajji_pakoda_snacks': [   {   'available': True,
                                    'category': 'Bajji / Pakoda / Snacks',
@@ -2679,8 +2679,9 @@ def _enrich_catalogue_with_product_knowledge() -> None:
     altering IDs, names, prices, categories, or availability/review flags.
     """
     from menu_product_knowledge import PUBLIC_PRODUCT_KNOWLEDGE
+    from ingredient_knowledge import build_structured_ingredients
 
-    for sec_items in SECTION_ITEMS_DB.values():
+    for sec_id, sec_items in SECTION_ITEMS_DB.items():
         for item in sec_items:
             pk = PUBLIC_PRODUCT_KNOWLEDGE.get(item["id"])
             if not pk:
@@ -2689,8 +2690,177 @@ def _enrich_catalogue_with_product_knowledge() -> None:
             item["product_knowledge"] = {
                 k: v for k, v in pk.items() if k != "description"
             }
+            item["product_knowledge"]["structured_ingredients"] = build_structured_ingredients(
+                {**item, "section_id": sec_id}
+            )
 
 
 _enrich_catalogue_with_product_knowledge()
+
+# Canonical Menu Groups and 19 Original Sections (Single Source of Truth)
+MENU_STRUCTURE: List[Dict[str, Any]] = [
+    {
+        "id": "south_indian_favourites",
+        "group_letter": "A",
+        "title_english": "South Indian Favourites",
+        "title_kannada": "ದಕ್ಷಿಣ ಭಾರತೀಯ ವಿಶೇಷಗಳು",
+        "sections": [
+            {"id": "south_indian_breakfast", "canonical_name": "South Indian Breakfast", "kannada_name": "ದಕ್ಷಿಣ ಭಾರತೀಯ ಉಪಾಹಾರ"},
+            {"id": "dose_special", "canonical_name": "Dose Special", "kannada_name": "ದೋಸೆ ವಿಶೇಷ"},
+            {"id": "bajji_pakoda_snacks", "canonical_name": "Bajji / Pakoda / Snacks", "kannada_name": "ಬಜ್ಜಿ / ಪಕೋಡ / ತಿಂಡಿಗಳು"},
+        ],
+    },
+    {
+        "id": "meals_and_rice",
+        "group_letter": "B",
+        "title_english": "Meals & Rice",
+        "title_kannada": "ಊಟ ಮತ್ತು ಅನ್ನದ ವಿಧಗಳು",
+        "sections": [
+            {"id": "meals", "canonical_name": "Meals", "kannada_name": "ಊಟ"},
+            {"id": "chinese_rice_items", "canonical_name": "Chinese Rice Items", "kannada_name": "ಚೈನೀಸ್ ರೈಸ್ ಐಟಮ್ಸ್"},
+            {"id": "north_indian_rice_items", "canonical_name": "North Indian Rice Items", "kannada_name": "ಉತ್ತರ ಭಾರತೀಯ ರೈಸ್ ಐಟಮ್ಸ್"},
+        ],
+    },
+    {
+        "id": "curries_and_main_course",
+        "group_letter": "C",
+        "title_english": "Curries & Main Course",
+        "title_kannada": "ಗ್ರೇವಿ ಮತ್ತು ಮುಖ್ಯ ಆಹಾರ",
+        "sections": [
+            {"id": "chinese_main_course", "canonical_name": "Chinese Main Course", "kannada_name": "ಚೈನೀಸ್ ಮೇನ್ ಕೋರ್ಸ್"},
+            {"id": "dal_items", "canonical_name": "Dal Items", "kannada_name": "ದಾಲ್ ಐಟಮ್ಸ್"},
+            {"id": "kadai", "canonical_name": "Kadai", "kannada_name": "ಕಡಾಯಿ"},
+            {"id": "kofta", "canonical_name": "Kofta", "kannada_name": "ಕೊಫ್ತಾ"},
+            {"id": "north_indian_jain_items", "canonical_name": "North Indian Jain Items", "kannada_name": "ಉತ್ತರ ಭಾರತೀಯ ಜೈನ್ ಐಟಮ್ಸ್"},
+            {"id": "indian_curries", "canonical_name": "Indian Curries", "kannada_name": "ಭಾರತೀಯ ಮೇಲೋಗರಗಳು (ಕರಿಗಳು)"},
+        ],
+    },
+    {
+        "id": "starters_and_sides",
+        "group_letter": "D",
+        "title_english": "Starters & Sides",
+        "title_kannada": "ಸ್ಟಾರ್ಟರ್ಸ್ ಮತ್ತು ಸೈಡ್ ಡಿಶ್ಗಳು",
+        "sections": [
+            {"id": "soups", "canonical_name": "Soups", "kannada_name": "ಸೂಪ್ಸ್"},
+            {"id": "salads_raita_papad", "canonical_name": "Salads / Raita / Papad", "kannada_name": "ಸಲಾಡ್ಸ್ / ರಾಯ್ತ / ಹಪ್ಪಳ"},
+            {"id": "chinese_starters", "canonical_name": "Chinese Starters", "kannada_name": "ಚೈನೀಸ್ ಸ್ಟಾರ್ಟರ್ಸ್"},
+            {"id": "indian_starters", "canonical_name": "Indian Starters", "kannada_name": "ಭಾರತೀಯ ಸ್ಟಾರ್ಟರ್ಸ್"},
+        ],
+    },
+    {
+        "id": "indian_breads",
+        "group_letter": "E",
+        "title_english": "Indian Breads",
+        "title_kannada": "ಭಾರತೀಯ ರೊಟ್ಟಿ ಮತ್ತು ಬ್ರೆಡ್",
+        "sections": [
+            {"id": "indian_breads_roti", "canonical_name": "Indian Breads / Roti", "kannada_name": "ಭಾರತೀಯ ರೊಟ್ಟಿ ಮತ್ತು ಬ್ರೆಡ್"},
+        ],
+    },
+    {
+        "id": "beverages_and_sweets",
+        "group_letter": "F",
+        "title_english": "Beverages & Sweets",
+        "title_kannada": "ಪಾನೀಯಗಳು ಮತ್ತು ಸಿಹಿತಿಂಡಿಗಳು",
+        "sections": [
+            {"id": "hot_beverages", "canonical_name": "Hot Beverages", "kannada_name": "ಬಿಸಿ ಪಾನೀಯಗಳು"},
+            {"id": "sweet_items", "canonical_name": "Sweet Items", "kannada_name": "ಸಿಹಿ ಪದಾರ್ಥಗಳು"},
+        ],
+    },
+]
+
+VALID_SECTION_IDS = {
+    s["id"] for g in MENU_STRUCTURE for s in g["sections"]
+}
+
+
+def build_normalized_items_index(
+    section_items_db: Dict[str, List[Dict[str, Any]]] = SECTION_ITEMS_DB,
+) -> Dict[str, Dict[str, Any]]:
+    """Builds the canonical flat item dictionary keyed by item ID."""
+    indexed: Dict[str, Dict[str, Any]] = {}
+    for sec_id, items in section_items_db.items():
+        for item in items:
+            indexed[item["id"]] = {
+                "id": item["id"],
+                "name": item["name"],
+                "kannadaName": item.get("kannadaName"),
+                "kannada_name": item.get("kannadaName"),
+                "price": float(item["price"]),
+                "category": item.get("category"),
+                "section_id": sec_id,
+                "description": item.get("description"),
+                "product_knowledge": item.get("product_knowledge"),
+                "image": item.get("image"),
+                "is_veg": item.get("is_veg", True),
+                "dietary_type": "pure_veg" if item.get("is_veg", True) else "non_veg",
+                "available": bool(item.get("available", True)),
+                "requires_review": bool(item.get("requires_review", False)),
+                **({"review_reason": item["review_reason"]} if item.get("review_reason") else {}),
+            }
+    return indexed
+
+
+def build_section_items_index(
+    all_items_by_id: Dict[str, Dict[str, Any]],
+    section_items_db: Dict[str, List[Dict[str, Any]]] = SECTION_ITEMS_DB,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Orders items from `all_items_by_id` cleanly by canonical section sequence."""
+    by_sec: Dict[str, List[Dict[str, Any]]] = {}
+    for sec_id, items in section_items_db.items():
+        matched = [all_items_by_id[it["id"]] for it in items if it.get("id") in all_items_by_id]
+        if matched:
+            by_sec[sec_id] = matched
+
+    seen_ids = {it["id"] for sec_list in by_sec.values() for it in sec_list}
+    for item in all_items_by_id.values():
+        if item.get("id") not in seen_ids:
+            sec_id = item.get("section_id") or "other"
+            by_sec.setdefault(sec_id, []).append(item)
+    return by_sec
+
+
+def build_catalogue_metadata(
+    menu_structure: Optional[List[Dict[str, Any]]] = None,
+    section_items_db: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Tuple[Dict[str, Dict[str, str]], Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """Derives section_meta, category_meta, and menu_order_map from canonical structures."""
+    structure = MENU_STRUCTURE if menu_structure is None else menu_structure
+    sec_db = SECTION_ITEMS_DB if section_items_db is None else section_items_db
+    section_meta: Dict[str, Dict[str, str]] = {}
+    category_meta: Dict[str, Dict[str, Any]] = {}
+    menu_order_map: Dict[str, int] = {}
+    order_idx = 0
+    for grp in structure or []:
+        gid = grp["id"]
+        category_meta[gid] = {
+            "id": gid,
+            "title_english": grp.get("title_english"),
+            "title_kannada": grp.get("title_kannada"),
+            "sections": [s["id"] for s in grp.get("sections", [])],
+        }
+        for sec in grp.get("sections", []):
+            sid = sec["id"]
+            section_meta[sid] = {
+                "id": sid,
+                "parent_category": gid,
+                "canonical_name": sec.get("canonical_name") or sid,
+                "kannada_name": sec.get("kannada_name") or "",
+            }
+            for raw_it in (sec_db.get(sid) or []):
+                iid = raw_it.get("id")
+                if iid and iid not in menu_order_map:
+                    menu_order_map[iid] = order_idx
+                    order_idx += 1
+    return section_meta, category_meta, menu_order_map
+
+
+ALL_ITEMS_BY_ID: Dict[str, Dict[str, Any]] = build_normalized_items_index(SECTION_ITEMS_DB)
+
+UNAVAILABLE_MENU_ITEMS: List[Dict[str, Any]] = [
+    item
+    for items in SECTION_ITEMS_DB.values()
+    for item in items
+    if item.get("available") is False or item.get("requires_review") is True
+]
 
 

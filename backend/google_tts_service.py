@@ -21,6 +21,7 @@ from typing import Optional, Dict, Any
 import requests
 from requests.adapters import HTTPAdapter
 from perf_instrumentation import get_current_perf_record, perf_span
+from text_utils import clean_text_for_kannada as _shared_clean_text_for_kannada
 
 logger = logging.getLogger("prasadam.tts.google")
 
@@ -193,17 +194,7 @@ class GoogleCloudTTSService:
 
     def clean_text_for_kannada(self, text: str) -> str:
         """Prepares Kannada or code-mixed text for speech synthesis."""
-        if not text:
-            return ""
-        cleaned = text.strip()
-        # Normalize Indian rupee symbols and abbreviations to Kannada word 'ರೂಪಾಯಿ'
-        cleaned = re.sub(r"₹\s*(\d+(?:\.\d+)?)", r"\1 ರೂಪಾಯಿ", cleaned)
-        cleaned = re.sub(r"(?:Rs\.?|INR)\s*(\d+(?:\.\d+)?)", r"\1 ರೂಪಾಯಿ", cleaned, flags=re.IGNORECASE)
-        cleaned = re.sub(r"₹", " ರೂಪಾಯಿ", cleaned)
-        # Remove markdown symbols and brackets
-        cleaned = re.sub(r"[*_~`#\[\](){}\"\<\>]", " ", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        return cleaned
+        return _shared_clean_text_for_kannada(text)
 
     def synthesize(
         self,
@@ -268,7 +259,7 @@ class GoogleCloudTTSService:
                     "text_chars": len(clean_text),
                     "provider_http_ms": 0.0,
                 })
-            logger.info("Serving Google Cloud TTS from in-memory cache: '%s'", clean_text[:60])
+            logger.debug("Serving Google Cloud TTS from in-memory cache: '%s'", clean_text[:60])
             return cached
 
         payload = {
@@ -286,7 +277,7 @@ class GoogleCloudTTSService:
             }
         }
 
-        logger.info(
+        logger.debug(
             "Calling Google Cloud TTS (voice=%s, lang=%s, rate=%.2f, quota_project=%s, text='%s')",
             target_voice, target_lang, rate, project_id, clean_text[:60]
         )
@@ -359,7 +350,7 @@ class GoogleCloudTTSService:
         self._last_verification_error = None
         self._last_verified_at = time.time()
 
-        logger.info(
+        logger.debug(
             "Google Cloud TTS audio synthesized successfully: %d bytes (24 kHz WAV)",
             len(raw_audio)
         )

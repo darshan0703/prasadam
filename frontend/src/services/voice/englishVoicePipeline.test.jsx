@@ -336,10 +336,11 @@ describe("Single English Intelligent Voice Pipeline — Barge-In, Pause Recovery
 
     await waitFor(() => expect(conversationApi.sendAudioForTranscription).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(msgSpy).toHaveBeenCalledTimes(1));
+    expect(conversationApi.checkTurnCompleteness).not.toHaveBeenCalled();
     expect(msgSpy.mock.calls[0][0]).toBe("Give me one Masala Dosa and one Black Coffee.");
   });
 
-  it("holds semantically INCOMPLETE utterance and merges continuation into a single request", async () => {
+  it("does not call /voice/endpoint-check and merges continued speech via startProcessingSpeechWatch before POS commit", async () => {
     sessionStorage.setItem("session_id", "incomplete-hold-session");
     sessionStorage.setItem("kiosk_greeting_played_incomplete-hold-session", "true");
 
@@ -358,14 +359,34 @@ describe("Single English Intelligent Voice Pipeline — Barge-In, Pause Recovery
         language_probability: 1.0,
         model: "small.en",
       });
-    vi.spyOn(conversationApi, "checkTurnCompleteness").mockResolvedValueOnce({ status: "INCOMPLETE" });
-    const msgSpy = vi.spyOn(conversationApi, "sendCustomerMessage").mockResolvedValueOnce({
-      message: "Added 2x Masala Dosa and 1x Black Coffee.",
-      intent: "add_to_cart",
-      screen: "menu_items",
-      actions: [],
-      data: { cart: [] },
-    });
+    const epSpy = vi.spyOn(conversationApi, "checkTurnCompleteness").mockResolvedValue({ status: "COMPLETE" });
+    let firstTurnSignal;
+    let resolveFirstTurn;
+    const msgSpy = vi
+      .spyOn(conversationApi, "sendCustomerMessage")
+      .mockImplementationOnce(
+        (_msg, _sid, _scr, _lang, opts) =>
+          new Promise((resolve, reject) => {
+            firstTurnSignal = opts?.signal;
+            resolveFirstTurn = resolve;
+            opts?.signal?.addEventListener?.(
+              "abort",
+              () => {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              },
+              { once: true }
+            );
+          })
+      )
+      .mockResolvedValueOnce({
+        message: "Added 2x Masala Dosa and 1x Black Coffee.",
+        intent: "add_to_cart",
+        screen: "menu_items",
+        actions: [],
+        data: { cart: [] },
+      });
 
     render(
       <MemoryRouter>
@@ -380,30 +401,50 @@ describe("Single English Intelligent Voice Pipeline — Barge-In, Pause Recovery
     });
     await waitFor(() => expect(isListening()).toBe(true));
 
-    const speak = () => {
+    const speakTurn = (speechMs = 340, silenceMs = 720) => {
       audioLevel = 0.14;
-      stepRafAndTime(240);
+      stepRafAndTime(speechMs);
       emitAudioFrame(0.14);
       audioLevel = 0.0;
-      stepRafAndTime(720);
+      stepRafAndTime(silenceMs);
     };
 
-    // First paused fragment held cleanly as INCOMPLETE
-    speak();
-    await waitFor(() => expect(conversationApi.checkTurnCompleteness).toHaveBeenCalledTimes(1));
-    expect(msgSpy).not.toHaveBeenCalled();
+    // First paused fragment starts request WITHOUT blocking on /voice/endpoint-check
+    speakTurn(340, 720);
+    await waitFor(() => expect(msgSpy).toHaveBeenCalledTimes(1));
+    expect(epSpy).not.toHaveBeenCalled();
+    expect(firstTurnSignal?.aborted).toBe(false);
 
-    // Continuation re-arms and speaks remainder -> merged into ONE agent call!
-    await waitFor(() => expect(isListening()).toBe(true));
-    stepRafAndTime(300);
+    // Customer resumes speaking before POS commits -> startProcessingSpeechWatch aborts turn 1 & captures remainder
+    await waitFor(() => expect(rafCallbacks.size).toBeGreaterThan(0));
     audioLevel = 0.14;
-    stepRafAndTime(240);
+    stepRafAndTime(400);
+    await waitFor(() => expect(firstTurnSignal?.aborted).toBe(true));
+    audioLevel = 0.0;
+    await waitFor(() => expect(isListening()).toBe(true));
+
+    // Late aborted resolution from Turn 1 cannot commit POS state
+    await act(async () => {
+      resolveFirstTurn?.({
+        message: "Stale unmerged response",
+        intent: "add_to_cart",
+        screen: "menu_items",
+        actions: [{ type: "add_to_cart", payload: { id: "ghee_roast_masala_dosa", quantity: 2 } }],
+        data: { cart: [] },
+      });
+    });
+
+    // Finish Turn 2 continuation -> merged into ONE agent request!
+    // Re-armed continuation capture uses barge-in/strict speech confirm (~360ms) + 900ms silence hold.
+    audioLevel = 0.14;
+    stepRafAndTime(420);
     emitAudioFrame(0.14);
     audioLevel = 0.0;
     stepRafAndTime(980);
 
-    await waitFor(() => expect(msgSpy).toHaveBeenCalledTimes(1));
-    expect(msgSpy.mock.calls[0][0]).toBe("Can I get two dosas and one black coffee please.");
+    await waitFor(() => expect(msgSpy).toHaveBeenCalledTimes(2));
+    expect(epSpy).not.toHaveBeenCalled();
+    expect(msgSpy.mock.calls[1][0]).toBe("Can I get two dosas and one black coffee please.");
   });
 
   it("supports continuous barge-in during playback: ducks audio, cancels TTS, preserves played prefix, and recognizes new utterance", async () => {
@@ -938,23 +979,22 @@ describe("Single English Intelligent Voice Pipeline — Barge-In, Pause Recovery
     await waitFor(() => expect(screen.getByTestId("has-clarification").textContent).toBe("true"));
     expect(screen.getByTestId("last-transcript").textContent).toBe("My name is Alex.");
 
-    // Customer A speaks an incomplete fragment -> starts 1800ms heldTimer continuation in pendingContinuationRef
+    // Customer A speaks and starts continuation via processing speech watch
     audioLevel = 0.14;
-    stepRafAndTime(220);
+    stepRafAndTime(340);
     emitAudioFrame(0.14);
     audioLevel = 0.0;
     stepRafAndTime(720);
-    await waitFor(() =>
-      expect(screen.getByTestId("last-transcript").textContent).toBe("My name is Alex and...")
-    );
-
-    // Customer A starts an in-flight turn too
-    await act(async () => {
-      screen.getByTestId("send-text").click();
-    });
-    expect(msgSpy).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(msgSpy).toHaveBeenCalledTimes(2));
     expect(msgSpy.mock.calls[1][1]).toBe(customerASession);
     expect(resolveInFlightA.signal.aborted).toBe(false);
+
+    // Customer A resumes speaking before response resolves -> aborts Turn 2 & populates pendingContinuationRef
+    await waitFor(() => expect(rafCallbacks.size).toBeGreaterThan(0));
+    audioLevel = 0.14;
+    stepRafAndTime(400);
+    await waitFor(() => expect(resolveInFlightA.signal.aborted).toBe(true));
+    expect(screen.getByTestId("last-transcript").textContent).toBe("My name is Alex and");
 
     // Customer B arrives and clicks Touch to Start
     await act(async () => {
@@ -996,5 +1036,236 @@ describe("Single English Intelligent Voice Pipeline — Barge-In, Pause Recovery
       expect(ttsFetchCalls).toContain(CANONICAL_ENGLISH_GREETING)
     );
     expect(screen.getByTestId("voice-active").textContent).toBe("true");
+  });
+
+  it("preserves interruptionHandler across Touch-to-Start stopVoiceSession reset so Turn 2 barge-in never deadlocks", async () => {
+    vi.spyOn(conversationApi, "sendAudioForTranscription")
+      .mockResolvedValueOnce({
+        success: true,
+        text: "Show me burgers.",
+        detected_language: "en",
+        language_probability: 1.0,
+        model: "small.en",
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        text: "Show me drinks.",
+        detected_language: "en",
+        language_probability: 1.0,
+        model: "small.en",
+      });
+    vi.spyOn(conversationApi, "checkTurnCompleteness").mockResolvedValue({ status: "COMPLETE" });
+
+    const fakeB64 = btoa("RIFF0000WAVEfmt ");
+    vi.spyOn(api, "startSession").mockResolvedValueOnce({
+      success: true,
+      session_id: "touch-start-bargein-session",
+      message: "Welcome to Prasadam",
+    });
+    vi.spyOn(global, "fetch").mockResolvedValue({
+      ok: true,
+      blob: () => Promise.resolve(new Blob(["mock-kokoro-wav"], { type: "audio/wav" })),
+      headers: { get: vi.fn((k) => (k === "X-TTS-Engine" ? "kokoro" : k === "X-TTS-Voice" ? "af_heart" : "false")) },
+    });
+
+    const msgSpy = vi
+      .spyOn(conversationApi, "sendCustomerMessage")
+      .mockImplementationOnce(async (_msg, _sid, _scr, _lang, opts) => {
+        opts?.onAudioChunk?.({
+          chunk_index: 0,
+          text: "We have Veg Burger and Paneer Burger.",
+          audio_b64: fakeB64,
+        });
+        return {
+          message: "We have Veg Burger and Paneer Burger.",
+          intent: "menu_query",
+          screen: "clarification",
+          actions: [],
+          data: { cart: [] },
+        };
+      })
+      .mockResolvedValueOnce({
+        message: "Here are our drinks.",
+        intent: "menu_query",
+        screen: "categories",
+        actions: [],
+        data: { cart: [] },
+      });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <VoiceConversationProvider>
+          <Home />
+          <TestHarness />
+        </VoiceConversationProvider>
+      </MemoryRouter>
+    );
+
+    // Click Touch to Start -> executes resetConversationSession() -> stopVoiceSession()
+    await act(async () => {
+      screen.getByRole("button", { name: /touch to start/i }).click();
+    });
+
+    // Complete greeting blob audio playback so listening begins
+    await waitFor(() =>
+      expect(audioInstances.some((a) => String(a.src || "").startsWith("blob:"))).toBe(true)
+    );
+    const greetingAudio = audioInstances.find((a) => String(a.src || "").startsWith("blob:"));
+    await act(async () => {
+      greetingAudio.onended?.();
+      await new Promise((r) => setTimeout(r, 380));
+    });
+    await waitFor(() => expect(isListening()).toBe(true));
+
+    // Turn 1 spoken -> enters speaking state with playback VAD active
+    audioLevel = 0.14;
+    stepRafAndTime(220);
+    emitAudioFrame(0.14);
+    audioLevel = 0.0;
+    stepRafAndTime(720);
+
+    await waitFor(() => expect(screen.getByTestId("voice-state").textContent).toBe("speaking"));
+    await waitFor(() => expect(isListening()).toBe(true));
+
+    // Sustained barge-in during playback -> must NOT deadlock in speaking or drop Turn 2
+    audioLevel = 0.18;
+    stepRafAndTime(260);
+    emitAudioFrame(0.18);
+    stepRafAndTime(340);
+    emitAudioFrame(0.18);
+
+    await waitFor(() => expect(ttsService.isSpeaking()).toBe(false));
+    expect(screen.getByTestId("voice-state").textContent).not.toBe("speaking");
+
+    audioLevel = 0.0;
+    stepRafAndTime(720);
+
+    await waitFor(() => expect(msgSpy).toHaveBeenCalledTimes(2));
+    expect(msgSpy.mock.calls[1][0]).toBe("Show me drinks.");
+  });
+
+  it("ignores brief ambient noise spikes while an LLM request is active", async () => {
+    sessionStorage.setItem("session_id", "noise-watch-session");
+    sessionStorage.setItem("kiosk_greeting_played_noise-watch-session", "true");
+
+    vi.spyOn(conversationApi, "sendAudioForTranscription").mockResolvedValueOnce({
+      success: true,
+      text: "Show me drinks.",
+      detected_language: "en",
+      language_probability: 1.0,
+      model: "small.en",
+    });
+    vi.spyOn(conversationApi, "checkTurnCompleteness").mockResolvedValue({ status: "COMPLETE" });
+
+    let capturedSignal;
+    let resolveMsg;
+    vi.spyOn(conversationApi, "sendCustomerMessage").mockImplementationOnce(
+      (_msg, _sid, _scr, _lang, opts) =>
+        new Promise((resolve) => {
+          capturedSignal = opts?.signal;
+          resolveMsg = resolve;
+        })
+    );
+
+    render(
+      <MemoryRouter>
+        <VoiceConversationProvider>
+          <TestHarness />
+        </VoiceConversationProvider>
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      screen.getByTestId("start-voice").click();
+    });
+    await waitFor(() => expect(isListening()).toBe(true));
+
+    // Finish Turn 1 speech -> enters processing with active LLM request
+    audioLevel = 0.14;
+    stepRafAndTime(220);
+    emitAudioFrame(0.14);
+    audioLevel = 0.0;
+    stepRafAndTime(720);
+
+    await waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(capturedSignal.aborted).toBe(false);
+
+    // Emit a brief 220ms ambient ripple slightly above old 0.037 threshold (below 380ms watch confirm)
+    audioLevel = 0.045;
+    stepRafAndTime(220);
+    audioLevel = 0.0;
+    stepRafAndTime(100);
+
+    expect(capturedSignal.aborted).toBe(false);
+
+    await act(async () => {
+      resolveMsg({
+        message: "Here are our drinks.",
+        intent: "menu_query",
+        screen: "categories",
+        actions: [],
+        data: { cart: [] },
+      });
+    });
+  });
+
+  it("excludes customer speech onset from initial noise-floor calibration and clears Listening on mic disconnect", async () => {
+    const trackListeners = {};
+    navigator.mediaDevices.getUserMedia = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        const track = {
+          stop: vi.fn(),
+          readyState: "live",
+          enabled: true,
+          label: "USB Mic",
+          addEventListener: (ev, fn) => {
+            trackListeners[ev] = fn;
+          },
+          removeEventListener: (ev) => {
+            delete trackListeners[ev];
+          },
+        };
+        tracks.push(track);
+        return {
+          active: true,
+          getTracks: () => [track],
+          getAudioTracks: () => [track],
+        };
+      })
+      .mockRejectedValueOnce(new DOMException("Device removed", "NotFoundError"));
+
+    sessionStorage.setItem("session_id", "mic-disconnect-session");
+    sessionStorage.setItem("kiosk_greeting_played_mic-disconnect-session", "true");
+
+    render(
+      <MemoryRouter>
+        <VoiceConversationProvider>
+          <TestHarness />
+        </VoiceConversationProvider>
+      </MemoryRouter>
+    );
+
+    // Baseline ambient frames before early speech confirmation
+    audioLevel = 0.012;
+    await act(async () => {
+      screen.getByTestId("start-voice").click();
+    });
+    await waitFor(() => expect(isListening()).toBe(true));
+
+    stepRafAndTime(320); // ~16 ambient frames @ 0.012
+    audioLevel = 0.22; // Loud customer speech starts early during calibration window
+    stepRafAndTime(220);
+    // Floor must stay near pre-speech ambient (~0.012), NOT jump to 0.09 maxNoiseFloor
+    expect(getNoiseFloor()).toBeLessThanOrEqual(0.02);
+
+    // Trigger hardware track disconnection where re-acquire fails -> UI must leave Listening and enter error
+    await act(async () => {
+      tracks[0].readyState = "ended";
+      trackListeners.ended?.();
+    });
+
+    await waitFor(() => expect(screen.getByTestId("voice-state").textContent).toBe("error"));
+    expect(isListening()).toBe(false);
   });
 });

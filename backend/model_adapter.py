@@ -12,9 +12,11 @@ import json
 import socket
 import hashlib
 import logging
+import subprocess
 import threading
 import urllib.request
 import urllib.error
+from urllib.parse import urlparse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
@@ -24,6 +26,9 @@ logger = logging.getLogger("prasadam.model_adapter")
 from perf_instrumentation import get_current_perf_record, perf_span
 
 _ORIG_URLLIB_OPEN = urllib.request.urlopen
+_LM_STUDIO_RECOVERY_LOCK = threading.Lock()
+_LM_STUDIO_PRELOAD_GUARD = threading.Lock()
+_LM_STUDIO_PRELOAD_IN_FLIGHT = False
 
 
 class _RequestsStreamAdapter:
@@ -67,8 +72,11 @@ class ModelAdapter:
     DEFAULT_GEMINI_MODEL = "gemini-flash-lite-latest"
     DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
     DEFAULT_LM_STUDIO_BASE_URL = "http://127.0.0.1:1234/v1"
-    DEFAULT_LM_STUDIO_MODEL = "qwen3.5-4b"
-    DEFAULT_LM_STUDIO_TIMEOUT = 30.0
+    DEFAULT_LM_STUDIO_MODEL = "qwen3.5-4b-mlx"
+    DEFAULT_LM_STUDIO_DRAFT_MODEL = ""
+    DEFAULT_LM_STUDIO_CONTEXT_LENGTH = 32768
+    DEFAULT_LMS_CLI_PATH = "/Users/darshan/.lmstudio/bin/lms"
+    DEFAULT_LM_STUDIO_TIMEOUT = 60.0
     DEFAULT_LLAMA_SERVER_BASE_URL = "http://127.0.0.1:11234/v1"
     DEFAULT_LLAMA_SERVER_MODEL = "qwen3.5-4b"
     DEFAULT_LLM_PROVIDER = "lm_studio"
@@ -112,6 +120,15 @@ class ModelAdapter:
         self._http_local = threading.local()
         self.last_provider_used: Optional[str] = None
         self.last_error: Optional[str] = None
+        self.last_lm_studio_readiness_ok: Optional[bool] = None
+        self.last_lm_studio_readiness_error: Optional[str] = None
+        self._lm_studio_ready_cache_ts: float = 0.0
+        self._lm_studio_ready_cache_key: Optional[Tuple[str, str, str, int, str]] = None
+        self._resolved_lm_studio_model: Optional[str] = None
+        self._resolved_lm_studio_configured_key: Optional[str] = None
+        self._resolved_lm_studio_format: Optional[str] = None
+        self._resolved_lm_studio_engine: Optional[str] = None
+        self._resolved_lm_studio_supports_reasoning_toggle: Optional[bool] = None
 
     def _get_http_session(self) -> requests.Session:
         sess = getattr(self._http_local, "session", None)
@@ -119,17 +136,6 @@ class ModelAdapter:
             sess = requests.Session()
             self._http_local.session = sess
         return sess
-
-        chain = self._resolve_provider_chain()
-        self.provider = next((p for p in chain if self._is_provider_configured(p)), None)
-
-        logger.info(
-            "ModelAdapter initialized (primary=%s, fallback=%s, fallback_enabled=%s, active=%s)",
-            self._get_primary_provider(),
-            self._get_fallback_provider(),
-            self._is_fallback_enabled(),
-            self.provider,
-        )
 
     @staticmethod
     def _parse_bool(val: Optional[str], default: bool = False) -> bool:
@@ -177,8 +183,557 @@ class ModelAdapter:
         raw = os.getenv("LM_STUDIO_BASE_URL") or self.lm_studio_base_url or self.DEFAULT_LM_STUDIO_BASE_URL
         return raw.strip().rstrip("/")
 
+    def _get_lm_studio_api_root(self) -> str:
+        base = self._get_lm_studio_base_url()
+        if base.endswith("/v1"):
+            return base[:-3].rstrip("/")
+        parsed = urlparse(base)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return base
+
     def _get_lm_studio_model(self) -> str:
         return (os.getenv("LM_STUDIO_MODEL") or self.lm_studio_model or self.DEFAULT_LM_STUDIO_MODEL).strip()
+
+    def _get_lm_studio_draft_model(self) -> str:
+        raw = os.getenv("LM_STUDIO_DRAFT_MODEL")
+        if raw is not None:
+            return raw.strip()
+        return self.DEFAULT_LM_STUDIO_DRAFT_MODEL
+
+    def _get_lm_studio_require_speculative(self) -> str:
+        raw = (os.getenv("LM_STUDIO_REQUIRE_SPECULATIVE") or "auto").strip().lower()
+        if raw in ("1", "true", "yes", "on", "required"):
+            return "true"
+        if raw in ("0", "false", "no", "off", "disabled"):
+            return "false"
+        return "auto"
+
+    def _allow_lm_studio_format_alias(self) -> bool:
+        if self._parse_bool(os.getenv("LM_STUDIO_EXACT_MODEL_MATCH"), default=False):
+            return False
+        return self._parse_bool(os.getenv("LM_STUDIO_ALLOW_FORMAT_VARIANT_ALIAS"), default=True)
+
+    @staticmethod
+    def _normalize_lm_studio_family_base(model_id: str) -> str:
+        s = (model_id or "").strip().lower()
+        if "/" in s:
+            s = s.rsplit("/", 1)[-1]
+        if "@" in s:
+            s = s.split("@", 1)[0]
+        for suffix in ("-mlx-4bit", "-mlx-8bit", "-mlx", "-gguf", ".gguf"):
+            if s.endswith(suffix):
+                s = s[: -len(suffix)]
+                break
+        return s
+
+    @classmethod
+    def _is_lm_studio_format_alias_match(cls, expected_model: str, model_entry: Dict[str, Any]) -> bool:
+        expected_base = cls._normalize_lm_studio_family_base(expected_model)
+        if not expected_base:
+            return False
+        key = str(model_entry.get("key") or "").strip()
+        ident = str(model_entry.get("indexedModelIdentifier") or "").strip()
+        for cand in (key, ident):
+            if cand and cls._normalize_lm_studio_family_base(cand) == expected_base:
+                return True
+        return False
+
+    def _should_require_speculative_draft(
+        self,
+        *,
+        model_format: str,
+        inst_engine: str,
+        expected_draft: str,
+    ) -> bool:
+        mode = self._get_lm_studio_require_speculative()
+        if mode == "true":
+            return True
+        if mode == "false":
+            return False
+        if model_format == "mlx" or inst_engine == "mlx-llm":
+            return False
+        return bool(expected_draft and expected_draft.lower() not in ("none", "off", "false", "disabled"))
+
+    def _get_effective_lm_studio_model(self) -> str:
+        configured = self._get_lm_studio_model()
+        if (
+            self._resolved_lm_studio_model
+            and self._resolved_lm_studio_configured_key == configured
+        ):
+            return self._resolved_lm_studio_model
+        return configured
+
+    def _lm_studio_forces_reasoning(self, model_name: Optional[str] = None) -> bool:
+        configured = self._get_lm_studio_model()
+        if (
+            self._resolved_lm_studio_configured_key == configured
+            and self._resolved_lm_studio_supports_reasoning_toggle is not None
+        ):
+            return not self._resolved_lm_studio_supports_reasoning_toggle
+        name_l = str(model_name or self._get_effective_lm_studio_model()).strip().lower()
+        return name_l.endswith("-mlx") or "-mlx-" in name_l or self._resolved_lm_studio_format == "mlx"
+
+    def _get_lm_studio_context_length(self) -> int:
+        raw = (os.getenv("LM_STUDIO_CONTEXT_LENGTH") or "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        return self.DEFAULT_LM_STUDIO_CONTEXT_LENGTH
+
+    def _get_lms_cli_path(self) -> str:
+        return (os.getenv("LMS_CLI_PATH") or self.DEFAULT_LMS_CLI_PATH).strip()
+
+    def _fetch_lm_studio_v1_models(self, timeout: float = 2.5) -> Dict[str, Any]:
+        url = f"{self._get_lm_studio_api_root()}/api/v1/models"
+        headers: Dict[str, str] = {"User-Agent": self.DEFAULT_USER_AGENT}
+        api_key = self._get_lm_studio_api_key()
+        if self._has_valid_key(api_key):
+            headers["Authorization"] = f"Bearer {api_key}"
+        resp = self._get_http_session().get(url, headers=headers, timeout=timeout)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code} from LM Studio /api/v1/models: {resp.text[:200]}")
+        return resp.json()
+
+    def _inspect_lm_studio_model_state(self, timeout: float = 2.5) -> Dict[str, Any]:
+        expected_model = self._get_lm_studio_model()
+        expected_draft = self._get_lm_studio_draft_model()
+        expected_ctx = self._get_lm_studio_context_length()
+        payload = self._fetch_lm_studio_v1_models(timeout=timeout)
+        models = payload.get("models") or []
+
+        matched_entries: List[Dict[str, Any]] = []
+        matching_instances: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        matching_ids: List[str] = []
+
+        for model_entry in models:
+            key = str(model_entry.get("key") or "").strip()
+            ident = str(model_entry.get("indexedModelIdentifier") or "").strip()
+            exact_entry = (
+                key == expected_model
+                or (ident and ident.lower() == expected_model.lower())
+            )
+            entry_instances = model_entry.get("loaded_instances") or []
+            entry_matched = exact_entry
+            for inst in entry_instances:
+                inst_id = str(inst.get("id") or "").strip()
+                if exact_entry or inst_id == expected_model or inst_id.startswith(f"{expected_model}:"):
+                    entry_matched = True
+                    matching_instances.append((model_entry, inst))
+                    if inst_id and inst_id not in matching_ids:
+                        matching_ids.append(inst_id)
+            if entry_matched:
+                matched_entries.append(model_entry)
+
+        alias_used = False
+        if not matched_entries and self._allow_lm_studio_format_alias():
+            for model_entry in models:
+                if self._is_lm_studio_format_alias_match(expected_model, model_entry):
+                    alias_used = True
+                    matched_entries.append(model_entry)
+                    for inst in model_entry.get("loaded_instances") or []:
+                        inst_id = str(inst.get("id") or "").strip()
+                        matching_instances.append((model_entry, inst))
+                        if inst_id and inst_id not in matching_ids:
+                            matching_ids.append(inst_id)
+
+        target_entry = matched_entries[0] if matched_entries else None
+        target_key = str(target_entry.get("key") or expected_model).strip() if target_entry else expected_model
+        target_format = str(target_entry.get("format") or "").strip().lower() if target_entry else ""
+        target_caps = (target_entry.get("capabilities") or {}) if target_entry else {}
+
+        if target_entry is not None:
+            self._resolved_lm_studio_configured_key = expected_model
+            self._resolved_lm_studio_model = target_key
+            self._resolved_lm_studio_format = target_format or None
+            self._resolved_lm_studio_supports_reasoning_toggle = isinstance(target_caps.get("reasoning"), dict)
+
+        if not matching_instances:
+            avail_keys = [str(m.get("key") or "").strip() for m in models if m.get("key")]
+            if target_entry is None:
+                reason = (
+                    f"Target model '{expected_model}' is not available or loaded in LM Studio"
+                    + (f" (available: {', '.join(avail_keys)})" if avail_keys else "")
+                )
+            else:
+                reason = f"Target model '{target_key}' is not loaded in LM Studio"
+            return {
+                "status": "NOT_LOADED",
+                "matching_ids": [],
+                "count": 0,
+                "target_key": target_key,
+                "target_format": target_format,
+                "alias_used": alias_used,
+                "require_speculative": self._should_require_speculative_draft(
+                    model_format=target_format,
+                    inst_engine="",
+                    expected_draft=expected_draft,
+                ),
+                "reason": reason,
+                "actual": None,
+            }
+
+        first_entry, first_inst = matching_instances[0]
+        first_id = str(first_inst.get("id") or "").strip()
+        first_cfg = first_inst.get("config") or {}
+        first_format = str(first_entry.get("format") or target_format or "").strip().lower()
+        first_engine = str(first_inst.get("engine") or "").strip().lower()
+        first_caps = first_entry.get("capabilities") or target_caps or {}
+
+        self._resolved_lm_studio_configured_key = expected_model
+        self._resolved_lm_studio_model = first_id or target_key
+        self._resolved_lm_studio_format = first_format or None
+        self._resolved_lm_studio_engine = first_engine or None
+        self._resolved_lm_studio_supports_reasoning_toggle = isinstance(first_caps.get("reasoning"), dict)
+
+        require_speculative = self._should_require_speculative_draft(
+            model_format=first_format,
+            inst_engine=first_engine,
+            expected_draft=expected_draft,
+        )
+
+        actual_summary = {
+            "id": first_id,
+            "key": str(first_entry.get("key") or target_key).strip(),
+            "format": first_format,
+            "engine": first_engine,
+            "context_length": first_cfg.get("context_length"),
+            "speculative_draft_simple": bool(first_cfg.get("speculative_draft_simple")),
+            "speculative_draft_model": str(first_cfg.get("speculative_draft_model") or "").strip(),
+            "speculative_required": require_speculative,
+            "reasoning_toggle_supported": isinstance(first_caps.get("reasoning"), dict),
+            "remaining_ttl_seconds": first_inst.get("remaining_ttl_seconds"),
+        }
+
+        if len(matching_instances) > 1:
+            return {
+                "status": "MISMATCH",
+                "matching_ids": matching_ids,
+                "count": len(matching_instances),
+                "target_key": target_key,
+                "target_format": first_format,
+                "alias_used": alias_used,
+                "require_speculative": require_speculative,
+                "reason": f"Multiple instances loaded for '{target_key}' ({', '.join(matching_ids)})",
+                "actual": actual_summary,
+            }
+
+        mismatches: List[str] = []
+        valid_ids = {expected_model, target_key}
+        if first_id not in valid_ids:
+            mismatches.append(f"id='{first_id}' != '{target_key}'")
+        if actual_summary["context_length"] != expected_ctx:
+            mismatches.append(f"context_length={actual_summary['context_length']} != {expected_ctx}")
+        if require_speculative:
+            if not actual_summary["speculative_draft_simple"]:
+                mismatches.append("speculative_draft_simple=False")
+            if expected_draft and actual_summary["speculative_draft_model"].lower() != expected_draft.lower():
+                mismatches.append(
+                    f"speculative_draft_model='{actual_summary['speculative_draft_model']}' != '{expected_draft}'"
+                )
+
+        if not mismatches:
+            return {
+                "status": "MATCH",
+                "matching_ids": matching_ids,
+                "count": 1,
+                "target_key": target_key,
+                "target_format": first_format,
+                "alias_used": alias_used,
+                "require_speculative": require_speculative,
+                "reason": "ok",
+                "actual": actual_summary,
+            }
+
+        return {
+            "status": "MISMATCH",
+            "matching_ids": matching_ids,
+            "count": 1,
+            "target_key": target_key,
+            "target_format": first_format,
+            "alias_used": alias_used,
+            "require_speculative": require_speculative,
+            "reason": "; ".join(mismatches),
+            "actual": actual_summary,
+        }
+
+    def ensure_lm_studio_model_ready(
+        self,
+        *,
+        allow_recovery: Optional[bool] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verifies LM Studio has exactly one configured target instance loaded at the required
+        context length (and GGUF speculative draft only when applicable) before inference.
+        """
+        if cancel_check is not None and cancel_check():
+            return {"ok": False, "cancelled": True, "error": "Request cancelled"}
+
+        cache_ttl = float(os.getenv("LM_STUDIO_PREFLIGHT_CACHE_TTL", "15.0"))
+        cache_key = (
+            self._get_lm_studio_base_url(),
+            self._get_lm_studio_model(),
+            self._get_lm_studio_draft_model(),
+            self._get_lm_studio_context_length(),
+            self._get_lm_studio_require_speculative(),
+        )
+        now_m = time.monotonic()
+        if (
+            cache_ttl > 0
+            and self.last_lm_studio_readiness_ok is True
+            and self._lm_studio_ready_cache_key == cache_key
+            and (now_m - self._lm_studio_ready_cache_ts) < cache_ttl
+        ):
+            return {"ok": True, "recovered": False, "cached": True, "state": None}
+
+        try:
+            state = self._inspect_lm_studio_model_state(timeout=2.5)
+        except Exception as exc:
+            err = f"LM Studio preflight failed while checking /api/v1/models: {self._sanitize_error(exc)}"
+            self.last_lm_studio_readiness_ok = False
+            self.last_lm_studio_readiness_error = err
+            self._lm_studio_ready_cache_ts = 0.0
+            return {"ok": False, "error": err, "state": None}
+
+        if state["status"] == "MATCH":
+            self.last_lm_studio_readiness_ok = True
+            self.last_lm_studio_readiness_error = None
+            self._lm_studio_ready_cache_ts = time.monotonic()
+            self._lm_studio_ready_cache_key = cache_key
+            return {"ok": True, "recovered": False, "state": state}
+
+        do_recover = (
+            self._parse_bool(os.getenv("LM_STUDIO_AUTO_RECOVERY"), default=True)
+            if allow_recovery is None
+            else bool(allow_recovery)
+        )
+        if not do_recover:
+            err = f"LM Studio model configuration mismatch ({state['reason']}); automatic recovery disabled."
+            self.last_lm_studio_readiness_ok = False
+            self.last_lm_studio_readiness_error = err
+            return {"ok": False, "error": err, "state": state}
+
+        acquired = _LM_STUDIO_RECOVERY_LOCK.acquire(timeout=90.0)
+        if not acquired:
+            err = "Timed out waiting for concurrent LM Studio recovery lock."
+            self.last_lm_studio_readiness_ok = False
+            self.last_lm_studio_readiness_error = err
+            return {"ok": False, "error": err, "state": state}
+
+        try:
+            if cancel_check is not None and cancel_check():
+                return {"ok": False, "cancelled": True, "error": "Request cancelled"}
+
+            recheck = self._inspect_lm_studio_model_state(timeout=2.5)
+            if recheck["status"] == "MATCH":
+                self.last_lm_studio_readiness_ok = True
+                self.last_lm_studio_readiness_error = None
+                self._lm_studio_ready_cache_ts = time.monotonic()
+                self._lm_studio_ready_cache_key = cache_key
+                return {"ok": True, "recovered": False, "state": recheck}
+
+            lms_cli = self._get_lms_cli_path()
+            if not (lms_cli and os.path.isfile(lms_cli) and os.access(lms_cli, os.X_OK)):
+                err = (
+                    f"LM Studio CLI not executable at '{lms_cli}'; refusing inference on misconfigured model "
+                    f"({recheck['reason']})."
+                )
+                self.last_lm_studio_readiness_ok = False
+                self.last_lm_studio_readiness_error = err
+                return {"ok": False, "error": err, "state": recheck}
+
+            expected_model = recheck.get("target_key") or self._get_lm_studio_model()
+            expected_draft = self._get_lm_studio_draft_model()
+            expected_ctx = self._get_lm_studio_context_length()
+            require_speculative = bool(recheck.get("require_speculative"))
+
+            if recheck["matching_ids"]:
+                logger.warning(
+                    "LM Studio preflight detected misconfigured %s (%s); unloading target instance(s) %s.",
+                    expected_model,
+                    recheck["reason"],
+                    recheck["matching_ids"],
+                )
+                for unload_id in recheck["matching_ids"]:
+                    try:
+                        res_unload = subprocess.run(
+                            [lms_cli, "unload", unload_id],
+                            timeout=15.0,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        err = f"Timed out unloading LM Studio instance '{unload_id}'."
+                        self.last_lm_studio_readiness_ok = False
+                        self.last_lm_studio_readiness_error = err
+                        return {"ok": False, "error": err, "state": recheck}
+                    if res_unload.returncode != 0:
+                        detail = (res_unload.stderr or res_unload.stdout or "").strip()
+                        err = f"Failed to unload LM Studio instance '{unload_id}': {detail}"
+                        self.last_lm_studio_readiness_ok = False
+                        self.last_lm_studio_readiness_error = err
+                        return {"ok": False, "error": err, "state": recheck}
+
+                unload_deadline = time.monotonic() + 10.0
+                cleared = False
+                while time.monotonic() < unload_deadline:
+                    if cancel_check is not None and cancel_check():
+                        return {"ok": False, "cancelled": True, "error": "Request cancelled"}
+                    post_unload = self._inspect_lm_studio_model_state(timeout=2.5)
+                    if post_unload["status"] == "NOT_LOADED":
+                        cleared = True
+                        break
+                    time.sleep(0.5)
+                if not cleared:
+                    err = "Conflicting LM Studio instances remained loaded after unload."
+                    self.last_lm_studio_readiness_ok = False
+                    self.last_lm_studio_readiness_error = err
+                    return {"ok": False, "error": err, "state": recheck}
+
+            logger.warning(
+                "Reloading LM Studio model %s (format=%s, context=%d, speculative=%s) via CLI...",
+                expected_model,
+                recheck.get("target_format") or "auto",
+                expected_ctx,
+                expected_draft if require_speculative else "none",
+            )
+            load_cmd = [
+                lms_cli,
+                "load",
+                expected_model,
+                "--context-length",
+                str(expected_ctx),
+                "--identifier",
+                expected_model,
+                "-y",
+            ]
+            if require_speculative and expected_draft:
+                load_cmd.extend([
+                    "--speculative-draft-simple",
+                    "--speculative-draft-model",
+                    expected_draft,
+                ])
+            try:
+                res_load = subprocess.run(
+                    load_cmd,
+                    timeout=90.0,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                err = f"Timed out loading LM Studio model '{expected_model}' via CLI."
+                self.last_lm_studio_readiness_ok = False
+                self.last_lm_studio_readiness_error = err
+                return {"ok": False, "error": err, "state": recheck}
+
+            if res_load.returncode != 0:
+                detail = (res_load.stderr or res_load.stdout or "").strip()
+                err = f"Failed to load LM Studio model '{expected_model}' via CLI: {detail}"
+                self.last_lm_studio_readiness_ok = False
+                self.last_lm_studio_readiness_error = err
+                return {"ok": False, "error": err, "state": recheck}
+
+            verify_deadline = time.monotonic() + 10.0
+            final_state = None
+            while time.monotonic() < verify_deadline:
+                if cancel_check is not None and cancel_check():
+                    return {"ok": False, "cancelled": True, "error": "Request cancelled"}
+                final_state = self._inspect_lm_studio_model_state(timeout=2.5)
+                if final_state["status"] == "MATCH":
+                    self.last_lm_studio_readiness_ok = True
+                    self.last_lm_studio_readiness_error = None
+                    self._lm_studio_ready_cache_ts = time.monotonic()
+                    self._lm_studio_ready_cache_key = cache_key
+                    logger.info(
+                        "LM Studio recovery verified '%s' (context_length=%s, format=%s).",
+                        expected_model,
+                        expected_ctx,
+                        final_state.get("target_format") or "auto",
+                    )
+                    return {"ok": True, "recovered": True, "state": final_state}
+                time.sleep(0.5)
+
+            reason = final_state["reason"] if final_state else "verification_unavailable"
+            err = f"LM Studio post-recovery verification failed ({reason}); refusing inference."
+            self.last_lm_studio_readiness_ok = False
+            self.last_lm_studio_readiness_error = err
+            return {"ok": False, "error": err, "state": final_state}
+        finally:
+            _LM_STUDIO_RECOVERY_LOCK.release()
+
+    def _should_run_lm_studio_preflight(self) -> bool:
+        if self._get_primary_provider() != "lm_studio":
+            return False
+        if not self._parse_bool(os.getenv("LM_STUDIO_STRICT_PREFLIGHT"), default=True):
+            return False
+        if os.getenv("PYTEST_CURRENT_TEST") and not self._parse_bool(
+            os.getenv("LM_STUDIO_PREFLIGHT_IN_TESTS"), default=False
+        ):
+            return False
+        return (
+            (
+                urllib.request.urlopen is _ORIG_URLLIB_OPEN
+                and isinstance(self._get_http_session(), requests.Session)
+            )
+            or self._parse_bool(os.getenv("LM_STUDIO_PREFLIGHT_IN_TESTS"), default=False)
+        )
+
+    def preload_lm_studio_model_async(self, *, force: bool = False) -> bool:
+        """
+        Triggers non-blocking background LM Studio model verification/loading via
+        ensure_lm_studio_model_ready(). Deduplicates concurrent Start requests and
+        shares _LM_STUDIO_RECOVERY_LOCK with inference preflight.
+        """
+        global _LM_STUDIO_PRELOAD_IN_FLIGHT
+        if not force and not self._should_run_lm_studio_preflight():
+            return False
+
+        with _LM_STUDIO_PRELOAD_GUARD:
+            if _LM_STUDIO_PRELOAD_IN_FLIGHT or _LM_STUDIO_RECOVERY_LOCK.locked():
+                return False
+            _LM_STUDIO_PRELOAD_IN_FLIGHT = True
+
+        def _worker() -> None:
+            global _LM_STUDIO_PRELOAD_IN_FLIGHT
+            try:
+                res = self.ensure_lm_studio_model_ready()
+                if not res.get("ok"):
+                    logger.warning(
+                        "Background LM Studio preload did not complete cleanly: %s",
+                        res.get("error"),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Unexpected error during background LM Studio preload: %s",
+                    self._sanitize_error(exc),
+                )
+            finally:
+                with _LM_STUDIO_PRELOAD_GUARD:
+                    _LM_STUDIO_PRELOAD_IN_FLIGHT = False
+
+        try:
+            thread = threading.Thread(
+                target=_worker,
+                name="lmstudio-session-preload",
+                daemon=True,
+            )
+            thread.start()
+            return True
+        except Exception as exc:
+            with _LM_STUDIO_PRELOAD_GUARD:
+                _LM_STUDIO_PRELOAD_IN_FLIGHT = False
+            logger.warning(
+                "Could not launch background LM Studio preload thread: %s",
+                self._sanitize_error(exc),
+            )
+            return False
 
     def _get_lm_studio_api_key(self) -> str:
         return (os.getenv("LM_STUDIO_API_KEY") or self.lm_studio_api_key or "").strip()
@@ -205,7 +760,7 @@ class ModelAdapter:
             return val
         return "none"
 
-    def _resolve_lm_studio_max_tokens(self, max_tokens: int) -> int:
+    def _resolve_lm_studio_max_tokens(self, max_tokens: int, model_name: Optional[str] = None) -> int:
         raw = (os.getenv("LM_STUDIO_MAX_TOKENS") or "").strip()
         if raw:
             try:
@@ -214,6 +769,8 @@ class ModelAdapter:
                     return parsed
             except ValueError:
                 pass
+        if max_tokens > 16 and self._lm_studio_forces_reasoning(model_name):
+            return max(max_tokens, 640)
         return max_tokens
 
     def _get_primary_provider(self) -> str:
@@ -440,12 +997,15 @@ class ModelAdapter:
         attempts: int = 1,
         payload: Optional[Dict[str, Any]] = None,
         provider_name: str = "lm_studio",
+        record_backoff: bool = True,
     ) -> Tuple[bool, str]:
         """Normalizes LM Studio / llama-server local HTTP errors with short recovery backoff (10-15s).
         Returns (should_retry, sanitized_error)."""
         label = "llama-server" if provider_name == "llama_server" else "LM Studio"
 
         def _set_backoff(secs: float) -> None:
+            if not record_backoff:
+                return
             until = time.time() + secs
             if provider_name == "llama_server":
                 self._llama_server_failed_until = until
@@ -524,16 +1084,22 @@ class ModelAdapter:
         raw_msg = self._sanitize_error(exc)
         raw_lower = raw_msg.lower()
         if isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in raw_lower:
-            err_str = "LM Studio request timed out"
+            err_str = f"{label} request timed out"
             self.last_error = err_str
-            self._lm_studio_failed_until = time.time() + 15.0
-            logger.warning("%s. Backing off for 15s.", err_str)
+            _set_backoff(15.0)
+            if record_backoff:
+                logger.warning("%s. Backing off for 15s.", err_str)
+            else:
+                logger.warning("%s (backoff skipped).", err_str)
             return False, err_str
         if isinstance(exc, ConnectionRefusedError) or "connection refused" in raw_lower:
-            err_str = "LM Studio connection refused"
+            err_str = f"{label} connection refused"
             self.last_error = err_str
-            self._lm_studio_failed_until = time.time() + 12.0
-            logger.warning("%s. Backing off for 12s.", err_str)
+            _set_backoff(12.0)
+            if record_backoff:
+                logger.warning("%s. Backing off for 12s.", err_str)
+            else:
+                logger.warning("%s (backoff skipped).", err_str)
             return False, err_str
         if (
             isinstance(exc, ConnectionResetError)
@@ -541,20 +1107,26 @@ class ModelAdapter:
             or "remotedisconnected" in raw_lower
             or "connection reset" in raw_lower
         ):
-            err_str = self._sanitize_error(f"LM Studio connection reset: {raw_msg or type(exc).__name__}")
+            err_str = self._sanitize_error(f"{label} connection reset: {raw_msg or type(exc).__name__}")
             self.last_error = err_str
             if attempt + 1 < attempts:
-                logger.warning("LM Studio connection reset; retrying once.")
+                logger.warning("%s connection reset; retrying once.", label)
                 return True, err_str
-            self._lm_studio_failed_until = time.time() + 10.0
-            logger.warning("%s. Backing off for 10s.", err_str)
+            _set_backoff(10.0)
+            if record_backoff:
+                logger.warning("%s. Backing off for 10s.", err_str)
+            else:
+                logger.warning("%s (backoff skipped).", err_str)
             return False, err_str
 
         if "stream error:" in raw_lower or isinstance(exc, requests.RequestException):
             err_str = self._sanitize_error(f"{label} error: {raw_msg}")
             self.last_error = err_str
-            if attempt + 1 < attempts and "tool_call_parse_error" in raw_lower:
-                logger.warning("%s tool_call_parse_error; retrying once.", label)
+            if attempt + 1 < attempts and (
+                "tool_call_parse_error" in raw_lower
+                or isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError))
+            ):
+                logger.warning("%s transient transport error (%s); retrying once.", label, type(exc).__name__)
                 return True, err_str
             logger.warning("%s request failed: %s", label, err_str)
             return False, err_str
@@ -569,21 +1141,33 @@ class ModelAdapter:
     # ------------------------------------------------------------------
 
     @classmethod
-    def _sanitize_gemini_schema(cls, schema: Any, defs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Converts standard JSON Schema / Pydantic v2 schema to Gemini functionDeclarations schema."""
+    def _sanitize_gemini_schema(
+        cls,
+        schema: Any,
+        defs: Optional[Dict[str, Any]] = None,
+        *,
+        uppercase_types: bool = True,
+    ) -> Dict[str, Any]:
+        """Converts standard JSON Schema / Pydantic v2 schema to Gemini or Interactions tool schema."""
         if not isinstance(schema, dict):
-            return {"type": "OBJECT"}
+            return {"type": "OBJECT" if uppercase_types else "object"}
         root_defs = defs or schema.get("$defs") or schema.get("definitions") or {}
 
         if "$ref" in schema and isinstance(schema["$ref"], str):
             ref_name = schema["$ref"].rsplit("/", 1)[-1]
             if ref_name in root_defs:
-                return cls._sanitize_gemini_schema(root_defs[ref_name], root_defs)
+                return cls._sanitize_gemini_schema(
+                    root_defs[ref_name], root_defs, uppercase_types=uppercase_types
+                )
 
         if "anyOf" in schema and isinstance(schema["anyOf"], list):
             non_null = [s for s in schema["anyOf"] if isinstance(s, dict) and s.get("type") != "null"]
-            chosen = cls._sanitize_gemini_schema(non_null[0], root_defs) if non_null else {"type": "STRING"}
-            if any(isinstance(s, dict) and s.get("type") == "null" for s in schema["anyOf"]):
+            chosen = (
+                cls._sanitize_gemini_schema(non_null[0], root_defs, uppercase_types=uppercase_types)
+                if non_null
+                else {"type": "STRING" if uppercase_types else "string"}
+            )
+            if uppercase_types and any(isinstance(s, dict) and s.get("type") == "null" for s in schema["anyOf"]):
                 chosen["nullable"] = True
             if "description" in schema and "description" not in chosen:
                 chosen["description"] = schema["description"]
@@ -600,11 +1184,12 @@ class ModelAdapter:
         }
         raw_type = schema.get("type")
         if isinstance(raw_type, str):
-            out["type"] = type_map.get(raw_type.lower(), raw_type.upper())
+            out["type"] = type_map.get(raw_type.lower(), raw_type.upper()) if uppercase_types else raw_type.lower()
         elif "properties" in schema:
-            out["type"] = "OBJECT"
+            out["type"] = "OBJECT" if uppercase_types else "object"
 
-        for k in ("description", "enum", "required", "nullable"):
+        allowed_keys = ("description", "enum", "required", "nullable") if uppercase_types else ("description", "enum", "required")
+        for k in allowed_keys:
             if k in schema and schema[k] is not None:
                 if k == "enum":
                     out["enum"] = [str(v) for v in schema["enum"]]
@@ -613,11 +1198,13 @@ class ModelAdapter:
 
         if "properties" in schema and isinstance(schema["properties"], dict):
             out["properties"] = {
-                pname: cls._sanitize_gemini_schema(pschema, root_defs)
+                pname: cls._sanitize_gemini_schema(pschema, root_defs, uppercase_types=uppercase_types)
                 for pname, pschema in schema["properties"].items()
             }
         if "items" in schema and isinstance(schema["items"], dict):
-            out["items"] = cls._sanitize_gemini_schema(schema["items"], root_defs)
+            out["items"] = cls._sanitize_gemini_schema(
+                schema["items"], root_defs, uppercase_types=uppercase_types
+            )
         return out
 
     @classmethod
@@ -646,11 +1233,6 @@ class ModelAdapter:
                 },
             })
         return out
-
-    @classmethod
-    def _build_groq_tools(cls, tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Backward-compatible alias for _build_openai_tools."""
-        return cls._build_openai_tools(tools)
 
     @staticmethod
     def _build_gemini_contents(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -763,11 +1345,6 @@ class ModelAdapter:
                 })
         return out
 
-    @classmethod
-    def _build_groq_messages(cls, system_prompt: str, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Backward-compatible alias for _build_openai_messages."""
-        return cls._build_openai_messages(system_prompt, messages)
-
     def _get_openai_compat_config(
         self,
         provider_name: str,
@@ -784,7 +1361,7 @@ class ModelAdapter:
             api_key = self._get_lm_studio_api_key()
             if self._has_valid_key(api_key):
                 headers["Authorization"] = f"Bearer {api_key}"
-            model = self._get_lm_studio_model()
+            model = self._get_effective_lm_studio_model()
             eff_timeout = self._resolve_lm_studio_timeout(timeout)
             return url, headers, model, eff_timeout
 
@@ -859,6 +1436,7 @@ class ModelAdapter:
         retry_transient: bool,
         on_text_delta: Optional[Callable[[str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        record_backoff: bool = True,
     ) -> Dict[str, Any]:
         if provider_name in ("lm_studio", "llama_server"):
             return self._generate_openai_compat_with_tools(
@@ -873,6 +1451,7 @@ class ModelAdapter:
                 retry_transient=retry_transient,
                 on_text_delta=on_text_delta,
                 cancel_check=cancel_check,
+                record_backoff=record_backoff,
             )
         if provider_name == "gemini":
             return self._generate_gemini_with_tools(
@@ -922,6 +1501,7 @@ class ModelAdapter:
         retry_transient: bool = True,
         on_text_delta: Optional[Callable[[str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        record_backoff: bool = True,
     ) -> Dict[str, Any]:
         """
         Provider-neutral native tool/function calling across configured primary
@@ -943,6 +1523,7 @@ class ModelAdapter:
         )
 
         primary_error: Optional[str] = None
+        primary_res: Dict[str, Any] = {}
         if not self._is_provider_configured(primary):
             primary_error = "not_configured"
             provider_errors[primary] = primary_error
@@ -964,7 +1545,9 @@ class ModelAdapter:
                 retry_transient=retry_transient,
                 on_text_delta=on_text_delta,
                 cancel_check=cancel_check,
+                record_backoff=record_backoff,
             )
+            primary_res = res
             if res.get("ok"):
                 self.last_provider_used = primary
                 res["provider"] = primary
@@ -1025,6 +1608,7 @@ class ModelAdapter:
             "content": "",
             "tool_calls": [],
             "finish_reason": "PROVIDER_UNAVAILABLE",
+            "primary_finish_reason": primary_res.get("finish_reason"),
             "provider": None,
             "model": None,
             "primary_provider": primary,
@@ -1032,6 +1616,7 @@ class ModelAdapter:
             "fallback_attempted": fallback_attempted,
             "fallback_provider": fallback_provider_used,
             "primary_error": primary_error,
+            "usage": primary_res.get("usage"),
             "provider_opaque": {},
             "error": final_err,
             "provider_errors": provider_errors,
@@ -1460,15 +2045,55 @@ class ModelAdapter:
         retry_transient: bool,
         on_text_delta: Optional[Callable[[str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        record_backoff: bool = True,
     ) -> Dict[str, Any]:
         url, headers, model, eff_timeout = self._get_openai_compat_config(
             provider_name, timeout=timeout, default_groq_timeout=6.0
         )
 
+        use_session = (
+            provider_name in ("lm_studio", "llama_server")
+            and urllib.request.urlopen is _ORIG_URLLIB_OPEN
+        )
+        should_preflight_lm_studio = (
+            provider_name == "lm_studio" and self._should_run_lm_studio_preflight()
+        )
+        if should_preflight_lm_studio:
+            preflight = self.ensure_lm_studio_model_ready(cancel_check=cancel_check)
+            if preflight.get("cancelled"):
+                return {
+                    "ok": False,
+                    "content": "",
+                    "tool_calls": [],
+                    "finish_reason": "CANCELLED",
+                    "provider": provider_name,
+                    "model": model,
+                    "provider_opaque": {},
+                    "cancelled": True,
+                    "error": "Request cancelled",
+                }
+            if not preflight.get("ok"):
+                err_msg = self._sanitize_error(
+                    preflight.get("error") or "LM Studio model configuration check failed"
+                )
+                self.last_error = err_msg
+                logger.error("Blocking LM Studio inference due to configuration guard: %s", err_msg)
+                return {
+                    "ok": False,
+                    "content": "",
+                    "tool_calls": [],
+                    "finish_reason": "LM_STUDIO_MISCONFIGURED",
+                    "provider": provider_name,
+                    "model": model,
+                    "provider_opaque": {},
+                    "error": err_msg,
+                }
+            model = self._get_effective_lm_studio_model()
+
         t_prep0 = time.perf_counter()
         openai_messages = self._build_openai_messages(system_prompt, messages)
         eff_max_tokens = (
-            self._resolve_lm_studio_max_tokens(max_tokens)
+            self._resolve_lm_studio_max_tokens(max_tokens, model_name=model)
             if provider_name in ("lm_studio", "llama_server")
             else max_tokens
         )
@@ -1513,10 +2138,6 @@ class ModelAdapter:
         provider_label = "llama-server" if provider_name == "llama_server" else ("LM Studio" if provider_name == "lm_studio" else "Groq")
         attempts = 2 if retry_transient else 1
         last_err = ""
-        use_session = (
-            provider_name in ("lm_studio", "llama_server")
-            and urllib.request.urlopen is _ORIG_URLLIB_OPEN
-        )
 
         for attempt in range(attempts):
             if cancel_check is not None and cancel_check():
@@ -1863,8 +2484,21 @@ class ModelAdapter:
             except Exception as e:
                 if provider_name in ("lm_studio", "llama_server"):
                     should_retry, last_err = self._handle_lm_studio_error(
-                        e, model, attempt=attempt, attempts=attempts, provider_name=provider_name
+                        e,
+                        model,
+                        attempt=attempt,
+                        attempts=attempts,
+                        provider_name=provider_name,
+                        record_backoff=record_backoff,
                     )
+                    if should_retry and use_session:
+                        try:
+                            old_sess = getattr(self._http_local, "session", None)
+                            if old_sess is not None:
+                                old_sess.close()
+                        except Exception:
+                            pass
+                        self._http_local.session = None
                 else:
                     should_retry, last_err = self._handle_groq_error(
                         e, model, attempt=attempt, attempts=attempts
@@ -1924,338 +2558,3 @@ class ModelAdapter:
             tool_choice=tool_choice,
             retry_transient=retry_transient,
         )
-
-    def _generate_lm_studio_with_tools(
-        self,
-        *,
-        system_prompt: str,
-        messages: List[Dict[str, Any]],
-        tools: List[Dict[str, Any]],
-        timeout: Optional[float],
-        temperature: float,
-        max_tokens: int,
-        tool_choice: str,
-        retry_transient: bool,
-    ) -> Dict[str, Any]:
-        return self._generate_openai_compat_with_tools(
-            provider_name="lm_studio",
-            system_prompt=system_prompt,
-            messages=messages,
-            tools=tools,
-            timeout=timeout,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            tool_choice=tool_choice,
-            retry_transient=retry_transient,
-        )
-
-    def generate(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        timeout: Optional[float] = None,
-        *,
-        temperature: float = 0.1,
-        max_tokens: int = 256,
-        json_mode: bool = False,
-        response_schema: Optional[Dict[str, Any]] = None,
-        groq_timeout: float = 3.5,
-        lm_studio_timeout: Optional[float] = None,
-        retry_transient: bool = False,
-    ) -> Optional[str]:
-        """
-        Generates text or structured JSON via the configured provider chain
-        (primary with optional fallback) and shared backoff protections.
-        """
-        self.last_provider_used = None
-        self.last_error = None
-
-        for provider_name in self._resolve_provider_chain():
-            now = time.time()
-            if not self._is_provider_configured(provider_name):
-                continue
-            if self._is_provider_backed_off(provider_name, now):
-                continue
-
-            if provider_name == "lm_studio":
-                res = self.generate_lm_studio(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    timeout=lm_studio_timeout if lm_studio_timeout is not None else timeout,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    json_mode=json_mode,
-                    response_schema=response_schema,
-                    retry_transient=retry_transient,
-                    raise_on_error=False,
-                )
-            elif provider_name == "gemini":
-                res = self.generate_gemini(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    timeout=timeout,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    json_mode=json_mode,
-                    response_schema=response_schema,
-                    retry_transient=retry_transient,
-                    raise_on_error=False,
-                )
-            elif provider_name == "groq":
-                res = self.generate_groq(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    timeout=groq_timeout,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    json_mode=json_mode,
-                    retry_transient=retry_transient,
-                    raise_on_error=False,
-                )
-            else:
-                continue
-
-            if res is not None:
-                self.last_provider_used = provider_name
-                return res
-
-        return None
-
-    def generate_structured(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        timeout: Optional[float] = None,
-        *,
-        temperature: float = 0.0,
-        max_tokens: int = 600,
-        response_schema: Optional[Dict[str, Any]] = None,
-        groq_timeout: float = 4.0,
-        lm_studio_timeout: Optional[float] = None,
-        retry_transient: bool = True,
-    ) -> Optional[str]:
-        """Convenience wrapper for structured JSON output generation."""
-        return self.generate(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            timeout=timeout,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            json_mode=True,
-            response_schema=response_schema,
-            groq_timeout=groq_timeout,
-            lm_studio_timeout=lm_studio_timeout,
-            retry_transient=retry_transient,
-        )
-
-    def generate_gemini(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        timeout: Optional[float] = None,
-        *,
-        temperature: float = 0.1,
-        max_tokens: int = 256,
-        json_mode: bool = False,
-        response_schema: Optional[Dict[str, Any]] = None,
-        retry_transient: bool = False,
-        raise_on_error: bool = False,
-        return_metadata: bool = False,
-    ) -> Any:
-        """Calls Gemini generateContent REST API with optional JSON mode and backoff."""
-        api_key = self._get_gemini_key()
-        model = self._get_gemini_model()
-        eff_timeout = self._resolve_gemini_timeout(timeout)
-
-        combined_prompt = f"{system_prompt}\n\n{user_prompt}".strip() if system_prompt else user_prompt
-        gen_config: Dict[str, Any] = {
-            "temperature": temperature,
-            "maxOutputTokens": max_tokens,
-        }
-        if json_mode:
-            gen_config["responseMimeType"] = "application/json"
-            if response_schema:
-                gen_config["responseSchema"] = response_schema
-
-        attempts = 2 if retry_transient else 1
-        last_exc: Optional[Exception] = None
-        for attempt in range(attempts):
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": combined_prompt}]}],
-                    "generationConfig": gen_config,
-                }
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "User-Agent": self.DEFAULT_USER_AGENT,
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    candidates = data.get("candidates", [])
-                    if not candidates:
-                        return ("", "") if return_metadata else None
-                    cand = candidates[0]
-                    finish_reason = cand.get("finishReason", "")
-                    parts = cand.get("content", {}).get("parts", [])
-                    text_parts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
-                    text = "".join(text_parts).strip() if text_parts else ""
-                    if return_metadata:
-                        return text, finish_reason
-                    return text or None
-            except Exception as e:
-                last_exc = e
-                should_retry, _ = self._handle_gemini_error(
-                    e,
-                    attempt=attempt,
-                    attempts=attempts,
-                    gen_config=gen_config,
-                )
-                if should_retry:
-                    continue
-                break
-
-        if raise_on_error and last_exc is not None:
-            raise last_exc
-        return ("", "") if return_metadata else None
-
-    def _generate_openai_compat(
-        self,
-        *,
-        provider_name: str,
-        system_prompt: str,
-        user_prompt: str,
-        timeout: Optional[float],
-        temperature: float,
-        max_tokens: int,
-        json_mode: bool,
-        response_schema: Optional[Dict[str, Any]],
-        retry_transient: bool,
-        raise_on_error: bool,
-    ) -> Optional[str]:
-        """Shared OpenAI-compatible text/JSON generation helper for LM Studio and Groq."""
-        url, headers, model, eff_timeout = self._get_openai_compat_config(
-            provider_name, timeout=timeout, default_groq_timeout=3.5
-        )
-        messages: List[Dict[str, Any]] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": user_prompt})
-
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if json_mode:
-            if provider_name == "lm_studio" and response_schema:
-                payload["response_format"] = {
-                    "type": "json_schema",
-                    "json_schema": {"name": "response", "schema": response_schema},
-                }
-            else:
-                payload["response_format"] = {"type": "json_object"}
-
-        attempts = 2 if (retry_transient or (provider_name == "lm_studio" and json_mode)) else 1
-        last_exc: Optional[Exception] = None
-        for attempt in range(attempts):
-            try:
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers=headers,
-                )
-                with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    choices = data.get("choices", [])
-                    if choices:
-                        msg = choices[0].get("message") or {}
-                        raw_content = msg.get("content")
-                        content = str(raw_content).strip() if raw_content is not None else ""
-                        if content:
-                            return content
-                        provider_label = "LM Studio" if provider_name == "lm_studio" else "Groq"
-                        self.last_error = f"{provider_label} returned empty assistant content"
-                    return None
-            except Exception as e:
-                last_exc = e
-                if provider_name == "lm_studio":
-                    should_retry, _ = self._handle_lm_studio_error(
-                        e, model, attempt=attempt, attempts=attempts, payload=payload
-                    )
-                else:
-                    should_retry, _ = self._handle_groq_error(
-                        e, model, attempt=attempt, attempts=attempts
-                    )
-                if should_retry:
-                    continue
-                break
-
-        if raise_on_error and last_exc is not None:
-            raise last_exc
-        return None
-
-    def generate_lm_studio(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        timeout: Optional[float] = None,
-        *,
-        temperature: float = 0.1,
-        max_tokens: int = 256,
-        json_mode: bool = False,
-        response_schema: Optional[Dict[str, Any]] = None,
-        retry_transient: bool = False,
-        raise_on_error: bool = False,
-    ) -> Optional[str]:
-        """Calls local LM Studio OpenAI-compatible chat completions REST API."""
-        return self._generate_openai_compat(
-            provider_name="lm_studio",
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            timeout=timeout,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            json_mode=json_mode,
-            response_schema=response_schema,
-            retry_transient=retry_transient,
-            raise_on_error=raise_on_error,
-        )
-
-    def generate_groq(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        timeout: float = 3.5,
-        *,
-        temperature: float = 0.1,
-        max_tokens: int = 256,
-        json_mode: bool = False,
-        retry_transient: bool = False,
-        raise_on_error: bool = False,
-    ) -> Optional[str]:
-        """Calls Groq chat completions REST API with optional JSON object mode and backoff."""
-        return self._generate_openai_compat(
-            provider_name="groq",
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            timeout=timeout,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            json_mode=json_mode,
-            response_schema=None,
-            retry_transient=retry_transient,
-            raise_on_error=raise_on_error,
-        )
-
-    # Backward-compatible aliases
-    def _call_gemini(self, system_prompt: str, user_prompt: str, timeout: float = 4.0) -> Optional[str]:
-        return self.generate_gemini(system_prompt, user_prompt, timeout=timeout, temperature=0.1, max_tokens=256)
-
-    def _call_groq(self, system_prompt: str, user_prompt: str, timeout: float = 4.0) -> Optional[str]:
-        return self.generate_groq(system_prompt, user_prompt, timeout=timeout, temperature=0.1, max_tokens=256)

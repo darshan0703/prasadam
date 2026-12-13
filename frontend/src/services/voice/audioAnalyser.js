@@ -4,14 +4,56 @@
  * Manages shared AudioContext, AnalyserNode (fftSize=2048), and RMS energy measurement.
  */
 
-import { getMicrophone } from "./microphoneService";
+import { getMicrophone, getMicTrackDiagnostics } from "./microphoneService";
 import { logVoiceEvent } from "./voiceLogger";
+import { VOICE_CALIBRATION } from "./voiceCalibrationConfig";
 
 let audioContext = null;
 let analyser = null;
 let analyserSource = null;
+let highPassFilter = null;
 let boundStream = null;
 let hasLoggedFirstData = false;
+
+/**
+ * Lightweight 1st-order digital high-pass filter (~85Hz cutoff @ 16kHz).
+ * Used cleanly on VAD analysis frames to strip sub-bass HVAC/fan rumble without
+ * distorting Whisper's raw browser-APM capture.
+ */
+export function applyHighPassForVad(samples, sampleRate = 16000, cutoffHz = VOICE_CALIBRATION.PREPROCESSING.highPassCutoffHz, state = null) {
+  if (!samples || samples.length === 0) return samples;
+  if (!VOICE_CALIBRATION.PREPROCESSING.highPassEnabled || cutoffHz <= 0) {
+    return samples;
+  }
+  const rc = 1.0 / (2.0 * Math.PI * cutoffHz);
+  const dt = 1.0 / sampleRate;
+  const alpha = rc / (rc + dt);
+  const out = new Float32Array(samples.length);
+  let prevIn = state?.prevIn ?? 0;
+  let prevOut = state?.prevOut ?? 0;
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i];
+    const y = alpha * (prevOut + x - prevIn);
+    out[i] = y;
+    prevIn = x;
+    prevOut = y;
+  }
+  if (state) {
+    state.prevIn = prevIn;
+    state.prevOut = prevOut;
+  }
+  return out;
+}
+
+export function getAudioPipelineDiagnostics() {
+  return {
+    audioContextState: audioContext?.state || "none",
+    sampleRate: audioContext?.sampleRate || null,
+    highPassActive: Boolean(highPassFilter),
+    highPassCutoffHz: VOICE_CALIBRATION.PREPROCESSING.highPassCutoffHz,
+    micTrack: getMicTrackDiagnostics(),
+  };
+}
 
 export async function setupAnalyser() {
   const stream = await getMicrophone();
@@ -56,7 +98,20 @@ export async function setupAnalyser() {
       analyserSource = null;
     }
     analyserSource = audioContext.createMediaStreamSource(stream);
-    analyserSource.connect(analyser);
+    if (
+      VOICE_CALIBRATION.PREPROCESSING.highPassEnabled &&
+      typeof audioContext.createBiquadFilter === "function"
+    ) {
+      highPassFilter = audioContext.createBiquadFilter();
+      highPassFilter.type = "highpass";
+      highPassFilter.frequency.value = VOICE_CALIBRATION.PREPROCESSING.highPassCutoffHz;
+      highPassFilter.Q.value = VOICE_CALIBRATION.PREPROCESSING.highPassQ;
+      analyserSource.connect(highPassFilter);
+      highPassFilter.connect(analyser);
+    } else {
+      highPassFilter = null;
+      analyserSource.connect(analyser);
+    }
     boundStream = stream;
   }
 
@@ -119,6 +174,15 @@ export function getVolume() {
 export async function cleanupAnalyser() {
   hasLoggedFirstData = false;
   boundStream = null;
+
+  if (highPassFilter) {
+    try {
+      highPassFilter.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    highPassFilter = null;
+  }
 
   if (analyserSource) {
     try {

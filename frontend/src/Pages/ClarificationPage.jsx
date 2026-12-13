@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useLocation, useNavigate } from "react-router-dom";
 import CompactHeader from "../components/CompactHeader";
 import CartSummaryDock from "../components/CartSummaryDock";
+import IngredientMatchBadge from "../components/IngredientMatchBadge";
 import { useCart } from "../context/CartContext";
 import { useVoiceConversation } from "../context/VoiceConversationProvider";
 import { getMenuItemImage } from "../data/menuItemImageManifest";
@@ -43,7 +44,7 @@ function getClarificationKey(clarification) {
 export default function ClarificationPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { syncCart } = useCart();
+  const { syncCart, schedulePostFeedbackNavigation } = useCart();
   const { activeClarification, setActiveClarification } = useVoiceConversation();
 
   const initialClarification =
@@ -217,11 +218,10 @@ export default function ClarificationPage() {
         idempotencyKeyRef.current
       );
 
-      if (res?.cart) {
-        syncCart(res.cart, res.cart_count, res.cart_total);
-      }
-
       if (res?.clarification?.active) {
+        if (Array.isArray(res?.cart)) {
+          syncCart(res);
+        }
         setClarification(res.clarification);
         setActiveClarification(res.clarification);
         setSelectedId(null);
@@ -229,7 +229,23 @@ export default function ClarificationPage() {
         return;
       }
 
+      const additions = Array.isArray(res?.cart)
+        ? syncCart(res, { detectAdditions: true }) || []
+        : [];
       setActiveClarification(null);
+      const hasAddedItems = additions.length > 0 || (Array.isArray(res?.added_items) && res.added_items.length > 0);
+      if (hasAddedItems) {
+        if (additions.length > 0 && typeof schedulePostFeedbackNavigation === "function") {
+          schedulePostFeedbackNavigation(
+            () => navigate("/Categories", { replace: true }),
+            { signature: "post_add_categories" }
+          );
+        } else {
+          navigate("/Categories", { replace: true });
+        }
+        return;
+      }
+
       const targetRoute = getRoute(res?.screen || "categories", {
         category_id: res?.category_id,
         section_id: res?.section_id,
@@ -252,6 +268,7 @@ export default function ClarificationPage() {
     cancelling,
     effectiveOrderQty,
     syncCart,
+    schedulePostFeedbackNavigation,
     setActiveClarification,
     navigate,
   ]);
@@ -262,8 +279,8 @@ export default function ClarificationPage() {
     setErrorMessage("");
     try {
       const res = await cancelActiveClarification();
-      if (res?.cart) {
-        syncCart(res.cart, res.cart_count, res.cart_total);
+      if (Array.isArray(res?.cart)) {
+        syncCart(res);
       }
       setActiveClarification(null);
       const originRaw = location.state?.origin;
@@ -346,6 +363,21 @@ export default function ClarificationPage() {
                 <span className="clarification-eyebrow-pill">
                   {options.length} Matching {options.length === 1 ? "Option" : "Options"}
                 </span>
+                {isBrowseMode && Number(clarification.definite_match_count || 0) > 0 && (
+                  <span className="clarification-qty-pill">
+                    Contains: {clarification.definite_match_count}
+                  </span>
+                )}
+                {isBrowseMode && Number(clarification.optional_or_variable_count || 0) > 0 && (
+                  <span className="clarification-eyebrow-pill">
+                    Optional / varies: {clarification.optional_or_variable_count}
+                  </span>
+                )}
+                {isBrowseMode && Number(clarification.explicitly_absent_count || 0) > 0 && (
+                  <span className="clarification-qty-pill">
+                    Explicitly absent: {clarification.explicitly_absent_count}
+                  </span>
+                )}
                 {!isBrowseMode && Number(clarification.requested_quantity || 1) > 1 && (
                   <span className="clarification-qty-pill">
                     Requested Qty: {clarification.requested_quantity}
@@ -369,6 +401,14 @@ export default function ClarificationPage() {
                   </>
                 )}
               </p>
+
+              {isBrowseMode &&
+                (clarification?.matched_ingredients?.length > 0 ||
+                  clarification?.excluded_ingredients?.length > 0) && (
+                  <p className="clarification-ingredient-disclaimer" role="note">
+                    Ingredient labels come from public culinary reference only. Please confirm strict dietary or allergy needs with counter staff.
+                  </p>
+                )}
 
               {(resolvedSoFar.length > 0 || pendingQueue.length > 0 || (isBrowseMode && clarification?.has_pending_order && clarification?.pending_order_summary)) && (
                 <div className="clarification-progress-strips">
@@ -501,6 +541,10 @@ export default function ClarificationPage() {
                           </div>
                         )}
 
+                        {item.ingredient_match && (
+                          <IngredientMatchBadge match={item.ingredient_match} compact />
+                        )}
+
                         {(item.pack_note ||
                           item.description ||
                           item.culinary_summary?.taste_profile) && (
@@ -524,8 +568,8 @@ export default function ClarificationPage() {
                                   key={opt.order_quantity}
                                   type="button"
                                   className={`clarification-pack-chip ${effectiveOrderQty === opt.order_quantity
-                                      ? "active"
-                                      : ""
+                                    ? "active"
+                                    : ""
                                     }`}
                                   onClick={(e) => {
                                     e.stopPropagation();

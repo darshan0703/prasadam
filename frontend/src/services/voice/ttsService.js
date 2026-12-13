@@ -8,7 +8,10 @@ import {
   markPerf,
   recordBackendPerf,
   finalizeInteractionPerf,
+  recordCashierResponse,
+  recordCashierStage,
 } from "../../utils/perfTracker";
+import { isVoiceDebugEnabled, logVoiceEvent } from "./voiceLogger";
 
 let currentAudio = null;
 let currentAudioUrl = null;
@@ -185,7 +188,9 @@ export async function preloadGreetingAudio(text = CANONICAL_ENGLISH_GREETING) {
       audio._objectUrl = url;
       audio.load();
       preloadedGreetingAudio = audio;
-      console.log(`[TTS] Welcome greeting preloaded into browser memory (${blob.size} bytes).`);
+      if (isVoiceDebugEnabled()) {
+        console.log(`[TTS] Welcome greeting preloaded into browser memory (${blob.size} bytes).`);
+      }
       return audio;
     } catch (e) {
       console.warn("[TTS] Background greeting preloading notice:", e);
@@ -315,6 +320,12 @@ export function resumeBlockedAudio(audio, { onStart, onComplete, onError, isGree
       if (requestId === activeSpeechRequestId) {
         isSpeakingState = false;
         isGreetingSpeakingState = false;
+        logVoiceEvent("TTS_PLAYBACK_COMPLETED", {
+          mode: "single",
+          interactionId: iid,
+          isGreeting: Boolean(isGreeting),
+          isSpeaking: false,
+        });
         cb?.();
       }
     }, 350);
@@ -439,7 +450,7 @@ export async function speakText(
   { onStart, onComplete, onError, onAutoplayBlocked, interactionId = null, isGreeting = false } = {}
 ) {
   const clean = (text || "").trim();
-  const iid = interactionId || getActiveInteractionId();
+  const iid = isGreeting ? interactionId : (interactionId || getActiveInteractionId());
   if (!clean) {
     if (iid) finalizeInteractionPerf(iid, "empty_tts_text");
     onComplete?.();
@@ -469,6 +480,12 @@ export async function speakText(
       if (requestId === activeSpeechRequestId) {
         isSpeakingState = false;
         isGreetingSpeakingState = false;
+        logVoiceEvent("TTS_PLAYBACK_COMPLETED", {
+          mode: "single",
+          interactionId: iid,
+          isGreeting: Boolean(isGreeting),
+          isSpeaking: false,
+        });
         cb?.();
       }
     }, 350);
@@ -535,22 +552,38 @@ export async function speakText(
 
         // Check if this request was superseded while awaiting network response
         if (requestId !== activeSpeechRequestId || signal.aborted) {
+          if (iid) {
+            recordCashierResponse(iid, { playbackStatus: "interrupted" });
+            finalizeInteractionPerf(iid, "tts_superseded");
+          }
           return;
         }
 
         if (!response.ok) {
           const errText = await response.text().catch(() => "");
           console.error(`[TTS ERROR] Server responded with HTTP ${response.status}: ${errText}`);
+          if (iid) {
+            recordCashierResponse(iid, { text: clean, playbackStatus: "failed" });
+            finalizeInteractionPerf(iid, `tts_http_${response.status}`);
+          }
           if (requestId !== activeSpeechRequestId || signal.aborted) return;
-          if (iid) finalizeInteractionPerf(iid, `tts_http_${response.status}`);
           stopSpeaking();
           onError?.(new Error(`TTS server responded with ${response.status}: ${errText}`));
           return;
         }
 
         recordBackendPerf(iid, "tts", response.headers?.get?.("X-Perf-Backend"));
+        recordCashierResponse(iid, {
+          text: clean,
+          ttsProvider: response.headers?.get?.("X-TTS-Engine"),
+          ttsLanguage: response.headers?.get?.("X-TTS-Language"),
+        });
         audioBlob = await response.blob();
         if (requestId !== activeSpeechRequestId || signal.aborted) {
+          if (iid) {
+            recordCashierResponse(iid, { playbackStatus: "interrupted" });
+            finalizeInteractionPerf(iid, "tts_superseded_after_blob");
+          }
           return;
         }
 
@@ -558,10 +591,12 @@ export async function speakText(
           throw new Error("Received empty audio stream from TTS");
         }
 
-        // Diagnostic runtime audit logging: Report active TTS engine, voice, and audio size
-        console.log(
-          `[TTS DIAGNOSTIC] Engine: ${response.headers?.get?.("X-TTS-Engine") || "unknown"}, Voice: ${response.headers?.get?.("X-TTS-Voice") || "default"}, Fallback: ${response.headers?.get?.("X-TTS-Fallback") || "false"}, Size: ${audioBlob.size} bytes`
-        );
+        // Diagnostic runtime audit logging (debug-gated to keep turn console focused)
+        if (isVoiceDebugEnabled()) {
+          console.log(
+            `[TTS DIAGNOSTIC] Engine: ${response.headers?.get?.("X-TTS-Engine") || "unknown"}, Voice: ${response.headers?.get?.("X-TTS-Voice") || "default"}, Fallback: ${response.headers?.get?.("X-TTS-Fallback") || "false"}, Size: ${audioBlob.size} bytes`
+          );
+        }
       }
 
       currentAudioUrl = URL.createObjectURL(audioBlob);
@@ -589,6 +624,12 @@ export async function speakText(
           // Ignore mock
         }
         markPerf(iid, "audio_playback_start");
+        recordCashierStage(iid, "tts_playback_started");
+        logVoiceEvent("TTS_PLAYBACK_STARTED", {
+          mode: "single",
+          interactionId: iid,
+          isGreeting: Boolean(isGreeting),
+        });
         onStart?.();
       }
     };
@@ -601,6 +642,7 @@ export async function speakText(
         currentPlaybackLevel = 0;
         markPerf(iid, "audio_playback_end");
         if (iid) {
+          recordCashierResponse(iid, { playbackStatus: "completed" });
           finalizeInteractionPerf(iid, "playback_ended");
         }
         if (currentAudio === audio) {
@@ -612,7 +654,10 @@ export async function speakText(
 
     audio.onerror = (err) => {
       if (requestId !== activeSpeechRequestId || signal.aborted) return;
-      if (iid) finalizeInteractionPerf(iid, "audio_playback_error");
+      if (iid) {
+        recordCashierResponse(iid, { playbackStatus: "failed" });
+        finalizeInteractionPerf(iid, "audio_playback_error");
+      }
       console.error("[TTS ERROR] HTML5 audio playback error:", err);
       stopSpeaking();
       onError?.(err);
@@ -622,14 +667,26 @@ export async function speakText(
       await audio.play();
     } catch (playErr) {
       if (requestId !== activeSpeechRequestId || signal.aborted) {
+        if (iid) {
+          recordCashierResponse(iid, { playbackStatus: "interrupted" });
+          finalizeInteractionPerf(iid, "tts_play_aborted");
+        }
         return;
       }
       if (playErr.name === "AbortError") {
         // Intentionally interrupted or cancelled
+        if (iid) {
+          recordCashierResponse(iid, { playbackStatus: "interrupted" });
+          finalizeInteractionPerf(iid, "audio_play_aborted");
+        }
         return;
       }
       if (playErr.name === "NotAllowedError") {
         markPerf(iid, "audio_autoplay_blocked");
+        if (iid) {
+          recordCashierResponse(iid, { playbackStatus: "unavailable" });
+          finalizeInteractionPerf(iid, "audio_autoplay_blocked");
+        }
         console.warn("[TTS] Autoplay blocked by browser policy; preserving audio for first-touch playback:", playErr);
         // Preserve audio handlers and blob URL so first customer touch can replay synchronously
         if (currentAudio === audio) {
@@ -653,7 +710,8 @@ export async function speakText(
     }
   } catch (err) {
     if (requestId !== activeSpeechRequestId || err.name === "AbortError" || signal.aborted) {
-      // Request was superseded or aborted; discard silently
+      // Request was superseded or aborted
+      if (iid) finalizeInteractionPerf(iid, "tts_aborted");
       return;
     }
     if (iid) finalizeInteractionPerf(iid, "tts_exception");
@@ -731,6 +789,9 @@ export function createStreamAudioPlayer({
   };
 
   activeStreamQueueCleanup = () => {
+    if (!cancelled && iid) {
+      finalizeInteractionPerf(iid, "stream_playback_interrupted");
+    }
     cancelled = true;
     queue.length = 0;
     pausedForVerification = false;
@@ -780,12 +841,21 @@ export function createStreamAudioPlayer({
       currentPlaybackLevel = 0;
       if (receivedChunkCount > 0) {
         markPerf(iid, "audio_playback_end");
-        if (iid) finalizeInteractionPerf(iid, "stream_playback_ended");
+        if (iid) {
+          recordCashierResponse(iid, { playbackStatus: "completed" });
+          finalizeInteractionPerf(iid, "stream_playback_ended");
+        }
       }
       if (cooldownTimer) clearTimeout(cooldownTimer);
       cooldownTimer = setTimeout(() => {
         if (requestId === activeSpeechRequestId) {
           isSpeakingState = false;
+          logVoiceEvent("TTS_PLAYBACK_COMPLETED", {
+            mode: "stream",
+            interactionId: iid,
+            receivedChunkCount,
+            isSpeaking: false,
+          });
           onComplete?.();
         }
       }, 300);
@@ -844,9 +914,16 @@ export function createStreamAudioPlayer({
         } else if (!startedMeaningfulOnce) {
           startedMeaningfulOnce = true;
           markPerf(iid, "audio_playback_start", { streamed_chunk: true, meaningful: true });
+          recordCashierStage(iid, "tts_playback_started");
         }
         if (!startedOnce) {
           startedOnce = true;
+          logVoiceEvent("TTS_PLAYBACK_STARTED", {
+            mode: "stream",
+            interactionId: iid,
+            chunkIndex: item.chunk_index ?? 0,
+            isWaitingAck,
+          });
           onStart?.();
         }
       };
@@ -878,6 +955,11 @@ export function createStreamAudioPlayer({
       playing = false;
       if (cancelled || requestId !== activeSpeechRequestId) return;
       if (err?.name === "NotAllowedError") {
+        markPerf(iid, "audio_autoplay_blocked");
+        if (iid) {
+          recordCashierResponse(iid, { playbackStatus: "unavailable" });
+          finalizeInteractionPerf(iid, "stream_autoplay_blocked");
+        }
         isSpeakingState = false;
         onAutoplayBlocked?.(currentPlayingAudio);
         return;
@@ -896,6 +978,10 @@ export function createStreamAudioPlayer({
         receivedMeaningfulCount += 1;
         if (receivedMeaningfulCount === 1) {
           markPerf(iid, "tts_first_audio", { chunk_index: chunk.chunk_index ?? 0, engine: chunk.engine });
+          recordCashierResponse(iid, {
+            ttsProvider: chunk.engine || null,
+            ttsLanguage: chunk.lang || null,
+          });
         }
         // Preempt any queued or currently playing neutral waiting filler immediately
         // so real response audio plays without waiting up to ~1.8s behind filler playback.
@@ -934,6 +1020,10 @@ export function createStreamAudioPlayer({
     cancel() {
       if (isSpeakingState && (activeFullText || activeCurrentChunkText || activePlayedChunks.length > 0)) {
         lastInterruptedSnapshot = getPlayedSpeechSnapshot();
+      }
+      if (!cancelled && iid) {
+        recordCashierResponse(iid, { playbackStatus: "interrupted" });
+        finalizeInteractionPerf(iid, "stream_playback_cancelled");
       }
       cancelled = true;
       pausedForVerification = false;

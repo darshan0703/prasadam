@@ -5,10 +5,7 @@ import uuid
 import time
 import queue
 import base64
-import shutil
 import asyncio
-import tempfile
-import subprocess
 import threading
 import contextvars
 import logging
@@ -22,8 +19,12 @@ from dotenv import load_dotenv
 # Authoritatively load environment variables before initializing adapters
 load_dotenv(Path(__file__).parent / ".env", override=False)
 
+_raw_log_level = os.getenv("PRASADAM_LOG_LEVEL", "").strip().upper()
+_debug_logs_enabled = os.getenv("PRASADAM_DEBUG_LOGS", "false").strip().lower() in {"1", "true", "yes", "on", "debug"}
+_configured_log_level = getattr(logging, _raw_log_level, logging.DEBUG if _debug_logs_enabled else logging.INFO)
+
 logging.basicConfig(
-    level=logging.INFO,
+    level=_configured_log_level,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
@@ -31,22 +32,32 @@ logger = logging.getLogger("prasadam.api")
 
 from fastapi import FastAPI, HTTPException, Header, Query, Request, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from cart_engine import apply_cart_actions, calculate_cart_totals
 from conversation_service import (
     PrasadamConversationEngine,
     MessageRequest,
     KioskResponse,
     TurnCancelledError,
-    calculate_cart_totals,
-    apply_cart_actions,
 )
 from tts_service import kokoro_tts, KokoroTTSAPIError, GoogleCloudTTSAPIError
 from multilingual_stt_service import multilingual_stt_service
+from behavior_learning import behavior_learning_engine, canonical_page_key
+from behavior_events_store import (
+    behavior_event_store,
+    is_behavior_auto_learning_active,
+    is_behavior_auto_learning_configured,
+    is_behavior_tracking_enabled,
+)
+from interaction_archive import interaction_archive
+from menu_postgres_store import menu_postgres_store
+from stt_vocabulary_builder import dynamic_stt_vocab_builder
 from perf_instrumentation import (
     is_perf_enabled,
+    is_perf_verbose,
     perf_logger,
     perf_store,
     perf_span,
@@ -59,9 +70,36 @@ from perf_instrumentation import (
 )
 
 
+def _should_enforce_lm_studio_startup_readiness() -> bool:
+    adapter = conversation_engine.model_adapter
+    if adapter._get_primary_provider() != "lm_studio":
+        return False
+    if os.getenv("PYTEST_CURRENT_TEST") and not adapter._parse_bool(
+        os.getenv("PRASADAM_TEST_LM_STUDIO_READINESS"), default=False
+    ):
+        return False
+    return True
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Startup/shutdown lifecycle: pre-warms Kokoro English TTS, Google Cloud TTS, Whisper, and LLM prefix cache."""
+    """Startup/shutdown lifecycle: verifies LM Studio readiness (when not pre-verified by launcher) and pre-warms TTS/STT/LLM caches."""
+    if _should_enforce_lm_studio_startup_readiness():
+        adapter = conversation_engine.model_adapter
+        if adapter._parse_bool(os.getenv("PRASADAM_LM_STUDIO_PREVERIFIED"), default=False):
+            adapter.last_lm_studio_readiness_ok = True
+            adapter.last_lm_studio_readiness_error = None
+            logger.info("LM Studio readiness pre-verified by start_prasadam.sh; skipping duplicate startup check.")
+        else:
+            readiness = adapter.ensure_lm_studio_model_ready(allow_recovery=False)
+            if not readiness.get("ok"):
+                err = readiness.get("error") or (
+                    f"LM Studio is not ready for configured model '{adapter._get_lm_studio_model()}' "
+                    f"at {adapter._get_lm_studio_context_length()} context length"
+                )
+                logger.critical("Backend startup aborted: %s", err)
+                raise RuntimeError(err)
+
     def _warm():
         kokoro_tts.warm_up()
         logger.info("Pre-warmed Kokoro English TTS (%s) and greeting audio caches.", kokoro_tts.default_voice)
@@ -72,7 +110,10 @@ async def lifespan(_app: FastAPI):
             logger.warning("LLM prefix cache warmup notice: %s", e)
 
     threading.Thread(target=_warm, daemon=True).start()
+    threading.Thread(target=menu_postgres_store.ensure_synced_best_effort, daemon=True).start()
     yield
+    behavior_event_store.close(timeout=2.0)
+    interaction_archive.close(timeout=2.0)
 
 
 app = FastAPI(
@@ -102,7 +143,7 @@ async def log_http_activity(request: Request, call_next):
         response = await call_next(request)
         duration_ms = (time.perf_counter() - start_time) * 1000.0
         if not path.startswith(("/menu-items/", "/sections/")):
-            logger.info("HTTP %s %s -> %s (%.1fms)", request.method, path, response.status_code, duration_ms)
+            logger.debug("HTTP %s %s -> %s (%.1fms)", request.method, path, response.status_code, duration_ms)
         return response
 
     raw_iid = request.headers.get("x-interaction-id") or request.query_params.get("interaction_id")
@@ -115,7 +156,7 @@ async def log_http_activity(request: Request, call_next):
         started = start_perf_context(interaction_id=interaction_id, session_id=session_hdr)
         if started is not None:
             rec, token = started
-    elif path in {"/message", "/tts", "/stt", "/clarification/resolve"}:
+    elif path in {"/message", "/message/stream", "/tts", "/stt", "/clarification/resolve"}:
         started = start_perf_context(interaction_id=None, session_id=session_hdr)
         if started is not None:
             rec, token = started
@@ -128,19 +169,27 @@ async def log_http_activity(request: Request, call_next):
         response = await call_next(request)
         duration_ms = (time.perf_counter() - t0) * 1000.0
         if rec is not None:
-            rec.record_endpoint(path=path, method=request.method, status_code=response.status_code, duration_ms=duration_ms)
-            rec.add_span(
-                stage="api_endpoint",
-                operation=f"{request.method} {path}",
-                duration_ms=duration_ms,
-                meta={"status_code": response.status_code},
-            )
+            if path != "/message/stream":
+                rec.record_endpoint(path=path, method=request.method, status_code=response.status_code, duration_ms=duration_ms)
+                rec.add_span(
+                    stage="api_endpoint",
+                    operation=f"{request.method} {path}",
+                    duration_ms=duration_ms,
+                    meta={"status_code": response.status_code},
+                )
             response.headers["X-Interaction-ID"] = rec.interaction_id
             if path in {"/message", "/tts", "/stt", "/clarification/resolve"}:
-                response.headers["X-Perf-Backend"] = build_compact_header_payload(rec, path)
-                if path in {"/message", "/tts", "/clarification/resolve"}:
-                    perf_logger.info("[PERF_REPORT]\n%s", rec.format_table())
-        logger.info("HTTP %s %s -> %s (%.1fms)", request.method, path, response.status_code, duration_ms)
+                try:
+                    response.headers["X-Perf-Backend"] = build_compact_header_payload(rec, path)
+                    if path in {"/message", "/clarification/resolve"} and not getattr(request.state, "perf_summary_logged", False):
+                        perf_logger.info("\n%s", rec.format_performance_summary())
+                        if is_perf_verbose():
+                            perf_logger.info("[PERF_REPORT]\n%s", rec.format_table())
+                    elif path == "/tts" and is_perf_verbose():
+                        perf_logger.info("[PERF_REPORT]\n%s", rec.format_table())
+                except Exception as perf_exc:
+                    logger.warning("Perf middleware serialization notice: %s", perf_exc)
+        logger.debug("HTTP %s %s -> %s (%.1fms)", request.method, path, response.status_code, duration_ms)
         return response
     finally:
         end_perf_context(token)
@@ -190,106 +239,14 @@ order_records: Dict[str, Dict[str, Any]] = {}
 processed_cart_idempotency: Dict[str, Dict[str, Any]] = {}
 processed_order_idempotency: Dict[str, Dict[str, Any]] = {}
 
-# Canonical Menu Groups and 19 Original Sections (Source of Truth)
-MENU_STRUCTURE = [
-    {
-        "id": "south_indian_favourites",
-        "group_letter": "A",
-        "title_english": "South Indian Favourites",
-        "title_kannada": "ದಕ್ಷಿಣ ಭಾರತೀಯ ವಿಶೇಷಗಳು",
-        "sections": [
-            {"id": "south_indian_breakfast", "canonical_name": "South Indian Breakfast", "kannada_name": "ದಕ್ಷಿಣ ಭಾರತೀಯ ಉಪಾಹಾರ"},
-            {"id": "dose_special", "canonical_name": "Dose Special", "kannada_name": "ದೋಸೆ ವಿಶೇಷ"},
-            {"id": "bajji_pakoda_snacks", "canonical_name": "Bajji / Pakoda / Snacks", "kannada_name": "ಬಜ್ಜಿ / ಪಕೋಡ / ತಿಂಡಿಗಳು"}
-        ]
-    },
-    {
-        "id": "meals_and_rice",
-        "group_letter": "B",
-        "title_english": "Meals & Rice",
-        "title_kannada": "ಊಟ ಮತ್ತು ಅನ್ನದ ವಿಧಗಳು",
-        "sections": [
-            {"id": "meals", "canonical_name": "Meals", "kannada_name": "ಊಟ"},
-            {"id": "chinese_rice_items", "canonical_name": "Chinese Rice Items", "kannada_name": "ಚೈನೀಸ್ ರೈಸ್ ಐಟಮ್ಸ್"},
-            {"id": "north_indian_rice_items", "canonical_name": "North Indian Rice Items", "kannada_name": "ಉತ್ತರ ಭಾರತೀಯ ರೈಸ್ ಐಟಮ್ಸ್"}
-        ]
-    },
-    {
-        "id": "curries_and_main_course",
-        "group_letter": "C",
-        "title_english": "Curries & Main Course",
-        "title_kannada": "ಗ್ರೇವಿ ಮತ್ತು ಮುಖ್ಯ ಆಹಾರ",
-        "sections": [
-            {"id": "chinese_main_course", "canonical_name": "Chinese Main Course", "kannada_name": "ಚೈನೀಸ್ ಮೇನ್ ಕೋರ್ಸ್"},
-            {"id": "dal_items", "canonical_name": "Dal Items", "kannada_name": "ದಾಲ್ ಐಟಮ್ಸ್"},
-            {"id": "kadai", "canonical_name": "Kadai", "kannada_name": "ಕಡಾಯಿ"},
-            {"id": "kofta", "canonical_name": "Kofta", "kannada_name": "ಕೊಫ್ತಾ"},
-            {"id": "north_indian_jain_items", "canonical_name": "North Indian Jain Items", "kannada_name": "ಉತ್ತರ ಭಾರತೀಯ ಜೈನ್ ಐಟಮ್ಸ್"},
-            {"id": "indian_curries", "canonical_name": "Indian Curries", "kannada_name": "ಭಾರತೀಯ ಮೇಲೋಗರಗಳು (ಕರಿಗಳು)"}
-        ]
-    },
-    {
-        "id": "starters_and_sides",
-        "group_letter": "D",
-        "title_english": "Starters & Sides",
-        "title_kannada": "ಸ್ಟಾರ್ಟರ್ಸ್ ಮತ್ತು ಸೈಡ್ ಡಿಶ್ಗಳು",
-        "sections": [
-            {"id": "soups", "canonical_name": "Soups", "kannada_name": "ಸೂಪ್ಸ್"},
-            {"id": "salads_raita_papad", "canonical_name": "Salads / Raita / Papad", "kannada_name": "ಸಲಾಡ್ಸ್ / ರಾಯ್ತ / ಹಪ್ಪಳ"},
-            {"id": "chinese_starters", "canonical_name": "Chinese Starters", "kannada_name": "ಚೈನೀಸ್ ಸ್ಟಾರ್ಟರ್ಸ್"},
-            {"id": "indian_starters", "canonical_name": "Indian Starters", "kannada_name": "ಭಾರತೀಯ ಸ್ಟಾರ್ಟರ್ಸ್"}
-        ]
-    },
-    {
-        "id": "indian_breads",
-        "group_letter": "E",
-        "title_english": "Indian Breads",
-        "title_kannada": "ಭಾರತೀಯ ರೊಟ್ಟಿ ಮತ್ತು ಬ್ರೆಡ್",
-        "sections": [
-            {"id": "indian_breads_roti", "canonical_name": "Indian Breads / Roti", "kannada_name": "ಭಾರತೀಯ ರೊಟ್ಟಿ ಮತ್ತು ಬ್ರೆಡ್"}
-        ]
-    },
-    {
-        "id": "beverages_and_sweets",
-        "group_letter": "F",
-        "title_english": "Beverages & Sweets",
-        "title_kannada": "ಪಾನೀಯಗಳು ಮತ್ತು ಸಿಹಿತಿಂಡಿಗಳು",
-        "sections": [
-            {"id": "hot_beverages", "canonical_name": "Hot Beverages", "kannada_name": "ಬಿಸಿ ಪಾನೀಯಗಳು"},
-            {"id": "sweet_items", "canonical_name": "Sweet Items", "kannada_name": "ಸಿಹಿ ಪದಾರ್ಥಗಳು"}
-        ]
-    }
-]
-
-VALID_SECTION_IDS = {
-    s["id"] for g in MENU_STRUCTURE for s in g["sections"]
-}
-
-# Production Section items store populated strictly with confirmed records
-# Complete digitized menu catalogue containing 262 authentic items across 19 canonical sections
-from menu_data import SECTION_ITEMS_DB, REVIEW_ITEMS_DB
-
-# Indexed map of all authentic menu items by their stable ID
-ALL_ITEMS_BY_ID: Dict[str, Dict[str, Any]] = {}
-for sec_id, items in SECTION_ITEMS_DB.items():
-    for item in items:
-        ALL_ITEMS_BY_ID[item["id"]] = {
-            "id": item["id"],
-            "name": item["name"],
-            "kannadaName": item.get("kannadaName"),
-            "kannada_name": item.get("kannadaName"),
-            "price": float(item["price"]),
-            "category": item.get("category"),
-            "section_id": sec_id,
-            "description": item.get("description"),
-            "product_knowledge": item.get("product_knowledge"),
-            "image": item.get("image"),
-            "is_veg": item.get("is_veg", True),
-            "dietary_type": "pure_veg" if item.get("is_veg", True) else "non_veg",
-            "available": bool(item.get("available", True)),
-            "requires_review": bool(item.get("requires_review", False)),
-            **({"review_reason": item["review_reason"]} if item.get("review_reason") else {}),
-        }
+# Canonical Menu Catalogue, Groups, and 19 Original Sections (imported from menu_data)
+from menu_data import (
+    MENU_STRUCTURE,
+    VALID_SECTION_IDS,
+    SECTION_ITEMS_DB,
+    REVIEW_ITEMS_DB,
+    ALL_ITEMS_BY_ID,
+)
 
 # Authoritative conversational AI engine grounded with canonical menu catalogue
 conversation_engine = PrasadamConversationEngine(ALL_ITEMS_BY_ID, MENU_STRUCTURE)
@@ -356,6 +313,21 @@ class ClarificationCancelRequest(BaseModel):
 
 @app.get("/health")
 def health():
+    if _should_enforce_lm_studio_startup_readiness():
+        adapter = conversation_engine.model_adapter
+        if adapter.last_lm_studio_readiness_ok is None:
+            adapter.ensure_lm_studio_model_ready(allow_recovery=False)
+        if adapter.last_lm_studio_readiness_ok is False:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "service": "TheAtom Prasadam Kiosk API",
+                    "version": "1.0.0",
+                    "lm_studio_ready": False,
+                    "error": adapter.last_lm_studio_readiness_error or "LM Studio model is misconfigured or unloaded",
+                },
+            )
     return {
         "status": "running",
         "service": "TheAtom Prasadam Kiosk API",
@@ -364,7 +336,7 @@ def health():
 
 
 @app.post("/session/start")
-def start_session():
+def start_session(raw_req: Request = None):
     """Initializes an authoritative isolated session for the kiosk customer."""
     session_id = str(uuid.uuid4())
     session_data = {
@@ -375,19 +347,104 @@ def start_session():
     with cart_lock:
         active_sessions[session_id] = session_data
         session_carts[session_id] = []
-        session_screens[session_id] = {"screen": "home"}
+        session_screens[session_id] = {
+            "screen": "home",
+            "seq": 0,
+            "extra": {},
+            "updated_at": session_data["created_at"],
+        }
 
     # Initialize fresh conversation memory and state isolated to this session
     conversation_engine.memory_manager.get_memory(session_id).reset_session()
     conversation_engine.sync_state_snapshot(session_id)
+
+    req_hdr = (raw_req.headers.get("x-kiosk-mode", "") if raw_req else "").strip().lower()
+    prev_sid_hdr = (raw_req.headers.get("x-previous-session-id", "") if raw_req else "").strip() or None
+    learning_mode = behavior_learning_engine.register_session(
+        session_id,
+        client_requested_test=(req_hdr == "test"),
+        client_claimed_mode=req_hdr or None,
+    )
+    session_data["learning_mode"] = learning_mode
+    behavior_event_store.record_session_started(
+        session_id=session_id,
+        previous_session_id=prev_sid_hdr,
+        channel="touch",
+    )
+    kiosk_id_hdr = (raw_req.headers.get("x-kiosk-id", "") if raw_req else "").strip() or None
+    consent_hdr = raw_req.headers.get("x-recording-consent") if raw_req else None
+    interaction_archive.record_session_start(
+        session_id=session_id,
+        kiosk_id=kiosk_id_hdr,
+        channel="touch",
+        app_version=app.version,
+        provider=conversation_engine.model_adapter._get_primary_provider(),
+        consent_header=consent_hdr,
+        is_test_mode=(learning_mode == "test"),
+        metadata={"previous_session_id": prev_sid_hdr} if prev_sid_hdr else None,
+    )
+
+    # Silently verify/preload the configured LM Studio model in the background without blocking kiosk startup
+    conversation_engine.model_adapter.preload_lm_studio_model_async()
 
     return {
         "success": True,
         "session_id": session_id,
         "message": "Welcome to Prasadam",
         "greeting": "ನಮಸ್ಕಾರ! ಪ್ರಸಾದಂಗೆ ಸ್ವಾಗತ. ನಿಮಗೆ ಏನು ಬೇಕು?",
-        "created_at": session_data["created_at"]
+        "created_at": session_data["created_at"],
+        "learning_mode": learning_mode,
     }
+
+
+def _record_behavior_navigation(
+    *,
+    session_id: str,
+    prev_entry: Optional[Dict[str, Any]],
+    curr_screen: Optional[str],
+    curr_extra: Optional[Dict[str, Any]],
+    source: str,
+) -> None:
+    """Records a deduplicated anonymous navigation transition using existing page/menu IDs."""
+    prev_map = prev_entry or {}
+    prev_extra = prev_map.get("extra") or {}
+    prev_page = canonical_page_key(
+        prev_map.get("screen"),
+        category_id=prev_extra.get("category_id") or prev_extra.get("category"),
+        section_id=prev_extra.get("section_id") or prev_extra.get("section"),
+        item_id=prev_extra.get("item_id") or prev_extra.get("selected_item_id"),
+    )
+    ex = curr_extra or {}
+    curr_cat = ex.get("category_id") or ex.get("category")
+    curr_sec = ex.get("section_id") or ex.get("section")
+    curr_item = ex.get("item_id") or ex.get("selected_item_id")
+    curr_page = canonical_page_key(
+        curr_screen,
+        category_id=curr_cat,
+        section_id=curr_sec,
+        item_id=curr_item,
+    )
+    if prev_page and curr_page and prev_page != curr_page:
+        behavior_learning_engine.record_navigation(
+            session_id=session_id,
+            prev_page=prev_page,
+            curr_page=curr_page,
+            category_id=curr_cat,
+            section_id=curr_sec,
+            item_id=curr_item,
+            source=source,
+        )
+    if curr_page and prev_page != curr_page:
+        behavior_event_store.record_view_or_navigation(
+            session_id=session_id,
+            prev_page=prev_page,
+            curr_page=curr_page,
+            category_id=curr_cat,
+            subcategory_id=curr_sec,
+            item_id=curr_item,
+            channel="touch" if source == "touch" else "voice",
+            manual_navigation=(source == "touch"),
+        )
 
 
 @app.post("/screen")
@@ -405,17 +462,21 @@ def update_screen(request: Dict[str, Any], raw_req: Request = None):
         header_session_id=raw_req.headers.get("x-session-id") if raw_req else None,
     )
 
+    prev_entry_snapshot: Optional[Dict[str, Any]] = None
+    curr_extra_snapshot: Dict[str, Any] = {}
     with cart_lock:
         if session_id not in session_screens:
             session_screens[session_id] = {"screen": "home", "seq": 0, "extra": {}}
 
+        prev_entry_snapshot = dict(session_screens[session_id])
         last_seq = session_screens[session_id].get("seq", 0)
         seq = int(request.get("seq")) if request.get("seq") is not None else (last_seq + 1)
         if seq >= last_seq:
+            curr_extra_snapshot = {k: v for k, v in request.items() if k not in {"screen", "seq", "session_id"}}
             session_screens[session_id] = {
                 "screen": screen,
                 "seq": seq,
-                "extra": {k: v for k, v in request.items() if k not in {"screen", "seq", "session_id"}},
+                "extra": curr_extra_snapshot,
                 "updated_at": time.time(),
             }
             is_valid = True
@@ -434,6 +495,13 @@ def update_screen(request: Dict[str, Any], raw_req: Request = None):
         session_id,
         screen,
         session_screens[session_id].get("extra", {}),
+    )
+    _record_behavior_navigation(
+        session_id=session_id,
+        prev_entry=prev_entry_snapshot,
+        curr_screen=screen,
+        curr_extra=curr_extra_snapshot,
+        source="touch",
     )
 
     return {
@@ -489,14 +557,26 @@ def get_review_queue():
 
 
 @app.get("/menu/items/{item_id}")
-def get_menu_item(item_id: str):
+def get_menu_item(item_id: str, source: Optional[str] = None):
     """Returns a single menu item by stable ID from the authentic catalogue."""
-    item = ALL_ITEMS_BY_ID.get(item_id)
+    item = menu_postgres_store.get_item(item_id) if source == "postgres" else ALL_ITEMS_BY_ID.get(item_id)
     if not item:
         raise HTTPException(status_code=404, detail=f"Menu item '{item_id}' not found")
     return {
         "success": True,
-        "item": item
+        "item": item,
+        "source": "postgres" if source == "postgres" else "catalogue",
+    }
+
+
+@app.get("/menu/postgres-status")
+def get_menu_postgres_status(sync: bool = False):
+    """Returns the PostgreSQL menu catalogue & structured ingredient sync status."""
+    if sync:
+        menu_postgres_store.ensure_synced_best_effort()
+    return {
+        "success": True,
+        "menu_postgres": menu_postgres_store.get_status_summary(),
     }
 
 
@@ -537,6 +617,11 @@ def resolve_clarification_endpoint(
             session_carts[sid] = []
 
         mem = conversation_engine.memory_manager.get_memory(sid)
+        before_qty_by_id = {
+            str(line.get("id")): int(line.get("quantity", 1))
+            for line in (session_carts[sid] or [])
+            if isinstance(line, dict) and line.get("id")
+        }
 
         def _apply_for_session(actions: List[Dict[str, Any]]) -> Dict[str, Any]:
             snapshot = apply_cart_actions(session_carts[sid], actions, ALL_ITEMS_BY_ID)
@@ -556,6 +641,50 @@ def resolve_clarification_endpoint(
             raise HTTPException(status_code=400, detail=res.get("error") or "Could not apply clarification selection.")
 
         conversation_engine.sync_touch_cart(sid, session_carts[sid])
+        added_list = [
+            it for it in (res.get("added_items") or [])
+            if isinstance(it, dict) and it.get("id")
+        ]
+        if not added_list:
+            added_list = [{"id": request.item_id, "quantity": int(request.order_quantity or 1)}]
+        for idx, added_entry in enumerate(added_list):
+            behavior_learning_engine.record_product_added(
+                session_id=sid,
+                item_id=added_entry["id"],
+                quantity=int(added_entry.get("quantity") or 1),
+                page_key="clarification",
+                source="touch_clarification",
+                idempotency_key=(
+                    f"{request.idempotency_key}:{idx}" if request.idempotency_key else None
+                ),
+            )
+        dest_page = canonical_page_key(
+            res.get("screen"),
+            category_id=res.get("category_id"),
+            section_id=res.get("section_id"),
+        )
+        behavior_event_store.record_cart_mutation_batch(
+            session_id=sid,
+            applied_ops=[
+                {
+                    "type": "add_to_cart",
+                    "id": added_entry["id"],
+                    "quantity": int(added_entry.get("quantity") or 1),
+                }
+                for added_entry in added_list
+            ],
+            cart_after=session_carts[sid],
+            before_qty_by_id=before_qty_by_id,
+            current_page="clarification",
+            destination_page=dest_page or "clarification",
+            channel="touch",
+            subchannel="touch_clarification",
+            base_idempotency_key=(
+                f"touch_clar:{sid}:{request.idempotency_key}"
+                if request.idempotency_key
+                else None
+            ),
+        )
         prev_seq = session_screens.get(sid, {}).get("seq", 0)
         session_screens[sid] = {
             "screen": res["screen"],
@@ -657,6 +786,7 @@ def add_to_cart(
 
         cart = session_carts[session_id]
         existing_index = next((idx for idx, i in enumerate(cart) if i.get("id") == request.item_id), -1)
+        prev_qty = int(cart[existing_index].get("quantity", 1)) if existing_index > -1 else 0
 
         authoritative_price = float(matched_item["price"])
 
@@ -689,6 +819,53 @@ def add_to_cart(
             cart,
             action="add",
             item_id=request.item_id,
+        )
+        scr_entry = session_screens.get(session_id, {})
+        scr_extra = scr_entry.get("extra") or {}
+        cur_page = canonical_page_key(
+            scr_entry.get("screen"),
+            category_id=scr_extra.get("category_id") or scr_extra.get("category"),
+            section_id=scr_extra.get("section_id") or scr_extra.get("section"),
+            item_id=scr_extra.get("item_id") or scr_extra.get("selected_item_id"),
+        )
+        behavior_learning_engine.record_product_added(
+            session_id=session_id,
+            item_id=request.item_id,
+            quantity=request.quantity,
+            page_key=cur_page,
+            source="touch",
+            idempotency_key=request.idempotency_key,
+        )
+        behavior_event_store.record_cart_mutation_batch(
+            session_id=session_id,
+            applied_ops=[
+                {
+                    "type": "add_to_cart",
+                    "id": request.item_id,
+                    "quantity": request.quantity,
+                }
+            ],
+            cart_after=cart,
+            before_qty_by_id={request.item_id: prev_qty},
+            current_page=cur_page or "categories",
+            destination_page=cur_page or "categories",
+            channel="touch",
+            subchannel="touch_direct",
+            base_idempotency_key=(
+                f"touch_add:{session_id}:{request.idempotency_key}"
+                if request.idempotency_key
+                else None
+            ),
+        )
+        interaction_archive.record_pos_snapshot(
+            session_id=session_id,
+            boundary="touch_cart",
+            mutation_requested={"action": "add_to_cart", "item_id": request.item_id, "quantity": request.quantity},
+            mutation_committed={"action": "add_to_cart", "item_id": request.item_id, "quantity": request.quantity},
+            cart_after=list(cart),
+            item_count=item_count,
+            cart_total=total,
+            success=True,
         )
         response_data = {
             "success": True,
@@ -729,8 +906,56 @@ def clear_cart(
     """Authoritatively clears the cart for the specified session."""
     sid = _resolve_session_id(session_id, x_session_id)
     with cart_lock:
+        prior_cart = [dict(c) for c in session_carts.get(sid, []) if isinstance(c, dict)]
+        scr_entry = dict(session_screens.get(sid, {}))
+        scr_extra = scr_entry.get("extra") or {}
+        before_qty_by_id = {
+            str(line.get("id")): int(line.get("quantity", 1))
+            for line in prior_cart
+            if line.get("id")
+        }
         session_carts[sid] = []
         conversation_engine.sync_touch_cart(sid, [], action="clear")
+        if prior_cart:
+            if scr_entry.get("screen") == "home":
+                behavior_event_store.finalize_abandoned_session(
+                    session_id=sid,
+                    reason="home_cart_reset",
+                )
+                interaction_archive.record_session_outcome(
+                    session_id=sid,
+                    outcome="abandoned",
+                    abandonment_reason="home_cart_reset",
+                )
+            else:
+                cur_page = canonical_page_key(
+                    scr_entry.get("screen"),
+                    category_id=scr_extra.get("category_id") or scr_extra.get("category"),
+                    section_id=scr_extra.get("section_id") or scr_extra.get("section"),
+                    item_id=scr_extra.get("item_id") or scr_extra.get("selected_item_id"),
+                )
+                behavior_event_store.record_cart_mutation_batch(
+                    session_id=sid,
+                    applied_ops=[{"type": "clear_cart"}],
+                    cart_after=[],
+                    before_qty_by_id=before_qty_by_id,
+                    prior_cart=prior_cart,
+                    current_page=cur_page or "cart",
+                    destination_page=cur_page or "cart",
+                    channel="touch",
+                    subchannel="touch_clear_cart",
+                )
+                interaction_archive.record_pos_snapshot(
+                    session_id=sid,
+                    boundary="touch_cart",
+                    cart_before=list(prior_cart),
+                    mutation_requested={"action": "clear_cart"},
+                    mutation_committed={"action": "clear_cart"},
+                    cart_after=[],
+                    item_count=0,
+                    cart_total=0.0,
+                    success=True,
+                )
         return {
             "success": True,
             "message": "Cart cleared",
@@ -753,6 +978,11 @@ def update_cart_item(
     session_id = _resolve_session_id(request.session_id, x_session_id)
 
     with cart_lock:
+        if request.idempotency_key:
+            idem_key = f"patch:{session_id}:{request.idempotency_key}"
+            if idem_key in processed_cart_idempotency:
+                return processed_cart_idempotency[idem_key]
+
         if session_id not in session_carts:
             session_carts[session_id] = []
 
@@ -772,26 +1002,32 @@ def update_cart_item(
 
         action = (request.action or "increase").lower()
         target_item = cart[target_idx]
-        matched_db_item = ALL_ITEMS_BY_ID.get(target_item["id"])
+        target_item_id = target_item["id"]
+        old_qty = int(target_item.get("quantity", 1))
+        matched_db_item = ALL_ITEMS_BY_ID.get(target_item_id)
+        applied_op: Optional[Dict[str, Any]] = None
 
         if action == "increase":
             if matched_db_item and (matched_db_item.get("available") is False or matched_db_item.get("requires_review") is True):
                 raise HTTPException(status_code=400, detail=f"'{target_item['name']}' is currently unavailable for order")
-            if target_item.get("quantity", 1) >= 99:
+            if old_qty >= 99:
                 raise HTTPException(status_code=400, detail="Maximum limit of 99 reached for this item")
-            target_item["quantity"] = target_item.get("quantity", 1) + 1
+            target_item["quantity"] = old_qty + 1
             target_item["subtotal"] = round(target_item["price"] * target_item["quantity"], 2)
+            applied_op = {"type": "add_to_cart", "id": target_item_id, "quantity": 1}
 
         elif action == "decrease":
-            new_qty = target_item.get("quantity", 1) - 1
+            new_qty = old_qty - 1
             if new_qty <= 0:
                 cart.pop(target_idx)
             else:
                 target_item["quantity"] = new_qty
                 target_item["subtotal"] = round(target_item["price"] * new_qty, 2)
+            applied_op = {"type": "remove_from_cart", "id": target_item_id, "removed_quantity": 1, "cart_action": "decrease"}
 
         elif action == "remove":
             cart.pop(target_idx)
+            applied_op = {"type": "remove_from_cart", "id": target_item_id, "removed_quantity": old_qty}
 
         elif action == "set_quantity":
             if request.quantity is None or request.quantity < 0:
@@ -801,11 +1037,12 @@ def update_cart_item(
             if request.quantity == 0:
                 cart.pop(target_idx)
             else:
-                if request.quantity > target_item.get("quantity", 1):
+                if request.quantity > old_qty:
                     if matched_db_item and (matched_db_item.get("available") is False or matched_db_item.get("requires_review") is True):
                         raise HTTPException(status_code=400, detail=f"'{target_item['name']}' is currently unavailable for order")
                 target_item["quantity"] = request.quantity
                 target_item["subtotal"] = round(target_item["price"] * request.quantity, 2)
+            applied_op = {"type": "set_quantity", "id": target_item_id, "quantity": int(request.quantity)}
 
         else:
             raise HTTPException(status_code=400, detail=f"Unsupported action '{action}'")
@@ -815,14 +1052,61 @@ def update_cart_item(
             session_id,
             cart,
             action=action,
-            item_id=target_item["id"],
+            item_id=target_item_id,
         )
-        return {
+        scr_entry = session_screens.get(session_id, {})
+        scr_extra = scr_entry.get("extra") or {}
+        cur_page = canonical_page_key(
+            scr_entry.get("screen"),
+            category_id=scr_extra.get("category_id") or scr_extra.get("category"),
+            section_id=scr_extra.get("section_id") or scr_extra.get("section"),
+            item_id=scr_extra.get("item_id") or scr_extra.get("selected_item_id"),
+        )
+        if action == "increase" or (action == "set_quantity" and int(request.quantity or 0) > old_qty):
+            inc_qty = 1 if action == "increase" else (int(request.quantity or 0) - old_qty)
+            behavior_learning_engine.record_product_added(
+                session_id=session_id,
+                item_id=target_item_id,
+                quantity=inc_qty,
+                page_key=cur_page,
+                source="touch_increment",
+                idempotency_key=request.idempotency_key,
+            )
+        if applied_op is not None:
+            behavior_event_store.record_cart_mutation_batch(
+                session_id=session_id,
+                applied_ops=[applied_op],
+                cart_after=cart,
+                before_qty_by_id={target_item_id: old_qty},
+                current_page=cur_page or "categories",
+                destination_page=cur_page or "categories",
+                channel="touch",
+                subchannel="touch_remove" if action == "remove" else "touch_stepper",
+                base_idempotency_key=(
+                    f"touch_patch:{session_id}:{request.idempotency_key}"
+                    if request.idempotency_key
+                    else None
+                ),
+            )
+            interaction_archive.record_pos_snapshot(
+                session_id=session_id,
+                boundary="touch_cart",
+                mutation_requested=applied_op,
+                mutation_committed=applied_op,
+                cart_after=list(cart),
+                item_count=item_count,
+                cart_total=total,
+                success=True,
+            )
+        response_data = {
             "success": True,
             "cart": list(cart),
             "itemCount": item_count,
             "total": total
         }
+        if request.idempotency_key:
+            processed_cart_idempotency[f"patch:{session_id}:{request.idempotency_key}"] = response_data
+        return response_data
 
 
 @app.post("/order/complete")
@@ -937,6 +1221,41 @@ def complete_order(
             action="order_complete",
             order_number=order_number,
         )
+        behavior_learning_engine.record_order_completed(
+            session_id=session_id,
+            validated_items=validated_items,
+            total_amount=total,
+            source="checkout",
+            idempotency_key=request.idempotency_key or order_id,
+        )
+        behavior_event_store.record_order_completed(
+            session_id=session_id,
+            order_id=order_id,
+            order_number=order_number,
+            validated_items=validated_items,
+            total_amount=total,
+            payment_method=method,
+            channel="touch",
+            idempotency_key=request.idempotency_key or order_id,
+        )
+        interaction_archive.record_pos_snapshot(
+            session_id=session_id,
+            boundary="checkout",
+            mutation_requested={"action": "complete_order", "payment_method": method},
+            mutation_committed={"order_id": order_id, "order_number": order_number, "items": validated_items},
+            cart_after=[],
+            item_count=sum(int(it.get("quantity", 1)) for it in validated_items),
+            cart_total=total,
+            order_id=order_id,
+            checkout_outcome="completed",
+            success=True,
+        )
+        interaction_archive.record_session_outcome(
+            session_id=session_id,
+            outcome="completed",
+            order_id=order_id,
+            order_completed=True,
+        )
 
         return {
             "success": True,
@@ -968,6 +1287,37 @@ def get_order(order_id: str):
 # Conversational AI Assistant & Shared Dialogue Processing
 # ==============================================================================
 
+def _check_voice_llm_submission_gate(request: MessageRequest) -> Optional[str]:
+    """
+    Backend defense-in-depth gate for voice modality requests only.
+    Blocks empty/non-speech noise or explicitly rejected STT metadata before LLM execution
+    without altering typed requests or rejecting short valid commands ('Coffee', '2').
+    """
+    if (request.input_modality or "").strip().lower() != "voice":
+        return None
+    msg = (request.message or "").strip()
+    if not msg:
+        return "empty_voice_message"
+    if (msg.startswith("[") and msg.endswith("]")) or (msg.startswith("(") and msg.endswith(")")):
+        return "bracketed_non_speech_artifact"
+    meta = request.stt_metadata if isinstance(request.stt_metadata, dict) else None
+    if meta is not None:
+        if meta.get("utterance_qualified") is False:
+            return "utterance_not_qualified"
+        if meta.get("transcript_validated") is False:
+            return "transcript_not_validated"
+        nsp = meta.get("no_speech_prob")
+        lp = meta.get("avg_logprob")
+        if (
+            isinstance(nsp, (int, float))
+            and isinstance(lp, (int, float))
+            and nsp > 0.85
+            and lp < -1.5
+        ):
+            return "extreme_low_confidence_noise"
+    return None
+
+
 @app.post("/message", response_model=KioskResponse)
 def handle_conversation_message(request: MessageRequest, raw_req: Request = None):
     """
@@ -997,79 +1347,88 @@ def handle_conversation_message(request: MessageRequest, raw_req: Request = None
 
         with perf_span("database", "load_session_screen_and_cart"):
             t_db0 = time.perf_counter()
-            tracked_entry = session_screens.get(session_id, {})
-            tracked_screen = tracked_entry.get("screen") or "home"
-            screen_context = tracked_entry.get("extra") or {}
-            req_screen = request.screen if (request.screen and not str(request.screen).startswith("/")) else None
-            current_screen = req_screen or tracked_screen
-            merged_ui_ctx = {**screen_context, **(request.ui_context or {})}
-            logger.info("INCOMING /message request: interaction=%s, session=%s, screen=%s, modality=%s, message='%s'", (perf_rec.interaction_id if perf_rec else "-"), session_id, current_screen, request.input_modality, request.message)
-
-            with cart_lock:
-                if request.cart_items is not None and not session_carts.get(session_id):
-                    session_carts[session_id] = list(request.cart_items)
-                if session_id not in session_carts:
-                    session_carts[session_id] = []
-                cart_items = list(request.cart_items) if request.cart_items is not None else list(session_carts[session_id])
+            current_screen, screen_context, merged_ui_ctx, cart_items, _mutate_session_cart = (
+                _prepare_message_turn_state(request, session_id)
+            )
+            logger.debug("INCOMING /message request: interaction=%s, session=%s, screen=%s, modality=%s, message='%s'", (perf_rec.interaction_id if perf_rec else "-"), session_id, current_screen, request.input_modality, request.message)
             if perf_rec is not None:
                 perf_rec.record_db_query("load_session_screen_and_cart", (time.perf_counter() - t_db0) * 1000.0, count=len(cart_items))
 
-        def _mutate_session_cart(actions: List[Dict[str, Any]]) -> Dict[str, Any]:
-            with cart_lock:
-                if request.cart_items is not None and not session_carts.get(session_id):
-                    session_carts[session_id] = list(request.cart_items)
-                if session_id not in session_carts:
-                    session_carts[session_id] = []
-                snapshot = apply_cart_actions(session_carts[session_id], actions, ALL_ITEMS_BY_ID)
-                session_carts[session_id] = list(snapshot["cart"])
-                return snapshot
+        voice_gate_block = _check_voice_llm_submission_gate(request)
+        if voice_gate_block is not None:
+            logger.debug(
+                "VOICE_LLM_GATE blocked /message before LLM: session=%s reason=%s",
+                session_id,
+                voice_gate_block,
+            )
+            return KioskResponse(
+                message="",
+                screen=current_screen or "home",
+                intent="ignored_noise",
+                language=(request.detected_language or "en"),
+                data={"blocked_reason": voice_gate_block},
+                actions=[],
+            )
+
+        msg_turn_iid = (
+            request.interaction_id
+            or (raw_req.headers.get("x-interaction-id") if raw_req else None)
+        )
+        msg_idem_key = (
+            request.idempotency_key
+            or (raw_req.headers.get("x-idempotency-key") if raw_req else None)
+        )
+        msg_turn_key = (msg_idem_key or msg_turn_iid or "").strip() or None
 
         # Process unified tool-calling cashier loop -> validated POS execution
-        response = conversation_engine.process_message(
-            message=request.message,
-            session_id=session_id,
-            current_screen=current_screen,
-            cart_items=cart_items,
-            orders_store=order_records,
-            language_preference=request.language_preference,
-            detected_language=request.detected_language,
-            stt_metadata=request.stt_metadata,
-            screen_context=screen_context,
-            cart_mutator=_mutate_session_cart,
-            input_modality=request.input_modality,
-            ui_context=merged_ui_ctx,
-            interaction_id=perf_rec.interaction_id if perf_rec else request.interaction_id,
-            interrupted_assistant_context=(
-                request.interrupted_assistant_context.model_dump()
-                if request.interrupted_assistant_context is not None
-                else None
-            ),
-        )
+        try:
+            response = conversation_engine.process_message(
+                message=request.message,
+                session_id=session_id,
+                current_screen=current_screen,
+                cart_items=cart_items,
+                orders_store=order_records,
+                language_preference=request.language_preference,
+                detected_language=request.detected_language,
+                stt_metadata=request.stt_metadata,
+                screen_context=screen_context,
+                cart_mutator=_mutate_session_cart,
+                input_modality=request.input_modality,
+                ui_context=merged_ui_ctx,
+                interaction_id=msg_turn_iid,
+                idempotency_key=msg_idem_key,
+                interrupted_assistant_context=(
+                    request.interrupted_assistant_context.model_dump()
+                    if request.interrupted_assistant_context is not None
+                    else None
+                ),
+            )
+        except Exception as exc:
+            logger.exception(
+                "Unhandled error during /message processing (session=%s, interaction=%s)",
+                session_id,
+                perf_rec.interaction_id if perf_rec else "-",
+            )
+            failure_details = conversation_engine.get_turn_failure_state(
+                session_id,
+                msg_turn_key,
+                perf_rec=perf_rec,
+            )
+            return Response(
+                content=json.dumps({"detail": str(exc), "error_details": failure_details}, ensure_ascii=False),
+                media_type="application/json",
+                status_code=500,
+            )
 
         # Keep tracked screen snapshot aligned if tool-driven navigation occurred
-        if response.screen and response.screen != "previous":
-            with perf_span("database", "persist_session_screen"):
-                t_sc0 = time.perf_counter()
-                with cart_lock:
-                    prev_seq = session_screens.get(session_id, {}).get("seq", 0)
-                    nav_extra = dict(screen_context)
-                    if response.screen in ("home", "categories"):
-                        for k in ("section_id", "section", "category_id", "category", "item_id"):
-                            nav_extra.pop(k, None)
-                    elif response.screen == "subcategories":
-                        for k in ("section_id", "section", "item_id"):
-                            nav_extra.pop(k, None)
-                    for key in ("section_id", "category_id", "item_id"):
-                        if response.data.get(key) is not None:
-                            nav_extra[key] = response.data[key]
-                    session_screens[session_id] = {
-                        "screen": response.screen,
-                        "seq": prev_seq,
-                        "extra": nav_extra,
-                        "updated_at": time.time(),
-                    }
-                if perf_rec is not None:
-                    perf_rec.record_db_query("persist_session_screen", (time.perf_counter() - t_sc0) * 1000.0, count=1)
+        _persist_session_screen_for_response(
+            session_id=session_id,
+            response=response,
+            screen_context=screen_context,
+            perf_rec=perf_rec,
+            recorded_event_ids=getattr(_mutate_session_cart, "turn_event_ids", None),
+        )
+        conversation_engine.mark_turn_response_delivered(session_id, msg_turn_key)
 
         with perf_span("response_serialization", "serialize_kiosk_response") as ser_meta:
             serialized_json = response.model_dump_json()
@@ -1080,7 +1439,7 @@ def handle_conversation_message(request: MessageRequest, raw_req: Request = None
         options = response.data.get("options") or []
         items_summary = [f"{it.get('name')} (₹{it.get('price', 0):.0f})" for it in options[:4] if isinstance(it, dict) and "name" in it]
         items_str = f", menu_items={items_summary}" if items_summary else ""
-        logger.info(
+        logger.debug(
             "OUTGOING /message response: interaction=%s, provider=%s, model=%s, fallback_attempted=%s, intent=%s, screen=%s, section_id=%s, cart_count=%s, cart_total=%.0f, actions=%s%s, message='%s'",
             (perf_rec.interaction_id if perf_rec else "-"),
             response.data.get("provider"),
@@ -1097,10 +1456,202 @@ def handle_conversation_message(request: MessageRequest, raw_req: Request = None
         )
 
         if rebound_tok is not None and perf_rec is not None:
-            perf_logger.info("[PERF_REPORT]\n%s", perf_rec.format_table())
+            if raw_req is not None:
+                raw_req.state.perf_summary_logged = True
+            try:
+                perf_logger.info("\n%s", perf_rec.format_performance_summary())
+                if is_perf_verbose():
+                    perf_logger.info("[PERF_REPORT]\n%s", perf_rec.format_table())
+            except Exception as perf_exc:
+                logger.warning("Perf /message summary notice: %s", perf_exc)
         return Response(content=serialized_json, media_type="application/json")
     finally:
         end_perf_context(rebound_tok)
+
+
+def _prepare_message_turn_state(
+    request: MessageRequest,
+    session_id: str,
+) -> tuple[str, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]], Any]:
+    """Loads tracked screen context, session cart, and bound cart mutator for /message routes."""
+    tracked_entry = session_screens.get(session_id, {})
+    tracked_screen = tracked_entry.get("screen") or "home"
+    screen_context = tracked_entry.get("extra") or {}
+    req_screen = request.screen if (request.screen and not str(request.screen).startswith("/")) else None
+    current_screen = req_screen or tracked_screen
+    req_ui = request.ui_context or {}
+    merged_ui_ctx = {**screen_context, **req_ui}
+    if req_screen in ("home", "categories"):
+        for k, ui_k in (("section_id", "section_id"), ("section", "section_id"), ("category_id", "category_id"), ("category", "category_id"), ("item_id", "item_id")):
+            if ui_k not in req_ui and k not in req_ui:
+                merged_ui_ctx.pop(k, None)
+    elif req_screen == "subcategories":
+        for k, ui_k in (("section_id", "section_id"), ("section", "section_id"), ("item_id", "item_id")):
+            if ui_k not in req_ui and k not in req_ui:
+                merged_ui_ctx.pop(k, None)
+
+    with cart_lock:
+        if request.cart_items is not None and not session_carts.get(session_id):
+            session_carts[session_id] = list(request.cart_items)
+        if session_id not in session_carts:
+            session_carts[session_id] = []
+        cart_items = list(request.cart_items) if request.cart_items is not None else list(session_carts[session_id])
+
+    modality_norm = (request.input_modality or "voice").strip().lower()
+    event_channel = "touch" if modality_norm in ("touch", "text") else "voice"
+    turn_idem_base = (request.idempotency_key or request.interaction_id or "").strip() or None
+    mut_state = {"call_idx": 0}
+    turn_event_ids: List[str] = []
+
+    def _mutate_session_cart(actions: List[Dict[str, Any]]) -> Dict[str, Any]:
+        with cart_lock:
+            if request.cart_items is not None and not session_carts.get(session_id):
+                session_carts[session_id] = list(request.cart_items)
+            if session_id not in session_carts:
+                session_carts[session_id] = []
+            prior_cart = [dict(line) for line in session_carts[session_id] if isinstance(line, dict)]
+            before_qty_by_id = {
+                str(line.get("id")): int(line.get("quantity", 1))
+                for line in prior_cart
+                if line.get("id")
+            }
+            snapshot = apply_cart_actions(session_carts[session_id], actions, ALL_ITEMS_BY_ID)
+            session_carts[session_id] = list(snapshot["cart"])
+
+            applied_ops = list(snapshot.get("applied") or [])
+            if applied_ops:
+                scr_entry = session_screens.get(session_id, {})
+                scr_extra = scr_entry.get("extra") or {}
+                eff_scr = req_screen or scr_entry.get("screen")
+                eff_cat = merged_ui_ctx.get("category_id") or merged_ui_ctx.get("category") or scr_extra.get("category_id") or scr_extra.get("category")
+                eff_sec = merged_ui_ctx.get("section_id") or merged_ui_ctx.get("section") or scr_extra.get("section_id") or scr_extra.get("section")
+                eff_item = merged_ui_ctx.get("item_id") or scr_extra.get("item_id") or scr_extra.get("selected_item_id")
+                cur_page = canonical_page_key(
+                    eff_scr,
+                    category_id=eff_cat,
+                    section_id=eff_sec,
+                    item_id=eff_item,
+                )
+
+                for ap in applied_ops:
+                    if not isinstance(ap, dict):
+                        continue
+                    ap_type = ap.get("type")
+                    if ap_type == "add_to_cart" and ap.get("id"):
+                        behavior_learning_engine.record_product_added(
+                            session_id=session_id,
+                            item_id=ap["id"],
+                            quantity=int(ap.get("quantity") or 1),
+                            page_key=cur_page,
+                            source=event_channel,
+                        )
+                    elif ap_type == "replace_cart_item" and ap.get("add_id"):
+                        behavior_learning_engine.record_product_added(
+                            session_id=session_id,
+                            item_id=ap["add_id"],
+                            quantity=int(ap.get("add_quantity") or 1),
+                            page_key=cur_page,
+                            source=event_channel,
+                        )
+
+                mut_state["call_idx"] += 1
+                pg_events = behavior_event_store.record_cart_mutation_batch(
+                    session_id=session_id,
+                    applied_ops=applied_ops,
+                    cart_after=session_carts[session_id],
+                    before_qty_by_id=before_qty_by_id,
+                    prior_cart=prior_cart,
+                    current_page=cur_page or "categories",
+                    destination_page=cur_page or "categories",
+                    channel=event_channel,
+                    subchannel=f"{event_channel}_tool",
+                    interaction_id=request.interaction_id,
+                    base_idempotency_key=(
+                        f"msg:{session_id}:{turn_idem_base}:m{mut_state['call_idx']}"
+                        if turn_idem_base
+                        else None
+                    ),
+                )
+                for ev in pg_events:
+                    if ev.get("event_id"):
+                        turn_event_ids.append(ev["event_id"])
+            return snapshot
+
+    _mutate_session_cart.turn_event_ids = turn_event_ids
+    _mutate_session_cart.starting_page = canonical_page_key(
+        current_screen,
+        category_id=merged_ui_ctx.get("category_id") or merged_ui_ctx.get("category"),
+        section_id=merged_ui_ctx.get("section_id") or merged_ui_ctx.get("section"),
+        item_id=merged_ui_ctx.get("item_id") or merged_ui_ctx.get("selected_item_id"),
+    )
+    return current_screen, screen_context, merged_ui_ctx, cart_items, _mutate_session_cart
+
+
+def _persist_session_screen_fields(
+    *,
+    session_id: str,
+    screen: Optional[str],
+    data: Optional[Dict[str, Any]],
+    screen_context: Dict[str, Any],
+    perf_rec: Optional[Any] = None,
+    recorded_event_ids: Optional[List[str]] = None,
+    intent: Optional[str] = None,
+) -> None:
+    if not screen or screen == "previous":
+        return
+    data_map = data or {}
+    with perf_span("database", "persist_session_screen"):
+        t_sc0 = time.perf_counter()
+        prev_entry_snapshot: Optional[Dict[str, Any]] = None
+        nav_extra: Dict[str, Any] = {}
+        with cart_lock:
+            prev_entry_snapshot = dict(session_screens.get(session_id, {}))
+            prev_seq = prev_entry_snapshot.get("seq", 0)
+            nav_extra = dict(screen_context)
+            if screen in ("home", "categories"):
+                for k in ("section_id", "section", "category_id", "category", "item_id"):
+                    nav_extra.pop(k, None)
+            elif screen == "subcategories":
+                for k in ("section_id", "section", "item_id"):
+                    nav_extra.pop(k, None)
+            for key in ("section_id", "category_id", "item_id"):
+                if data_map.get(key) is not None:
+                    nav_extra[key] = data_map[key]
+            session_screens[session_id] = {
+                "screen": screen,
+                "seq": prev_seq,
+                "extra": nav_extra,
+                "updated_at": time.time(),
+            }
+        prev_page = canonical_page_key(
+            prev_entry_snapshot.get("screen"),
+            category_id=(prev_entry_snapshot.get("extra") or {}).get("category_id") or (prev_entry_snapshot.get("extra") or {}).get("category"),
+            section_id=(prev_entry_snapshot.get("extra") or {}).get("section_id") or (prev_entry_snapshot.get("extra") or {}).get("section"),
+            item_id=(prev_entry_snapshot.get("extra") or {}).get("item_id") or (prev_entry_snapshot.get("extra") or {}).get("selected_item_id"),
+        )
+        dest_page = canonical_page_key(
+            screen,
+            category_id=nav_extra.get("category_id") or nav_extra.get("category"),
+            section_id=nav_extra.get("section_id") or nav_extra.get("section"),
+            item_id=nav_extra.get("item_id") or nav_extra.get("selected_item_id"),
+        )
+        if recorded_event_ids and dest_page:
+            behavior_event_store.update_events_destination(
+                session_id=session_id,
+                event_ids=recorded_event_ids,
+                current_page=prev_page,
+                destination_page=dest_page,
+                intent=intent,
+            )
+        _record_behavior_navigation(
+            session_id=session_id,
+            prev_entry=prev_entry_snapshot,
+            curr_screen=screen,
+            curr_extra=nav_extra,
+            source="voice_or_engine",
+        )
+        if perf_rec is not None:
+            perf_rec.record_db_query("persist_session_screen", (time.perf_counter() - t_sc0) * 1000.0, count=1)
 
 
 def _persist_session_screen_for_response(
@@ -1109,30 +1660,17 @@ def _persist_session_screen_for_response(
     response: KioskResponse,
     screen_context: Dict[str, Any],
     perf_rec: Optional[Any] = None,
+    recorded_event_ids: Optional[List[str]] = None,
 ) -> None:
-    if response.screen and response.screen != "previous":
-        with perf_span("database", "persist_session_screen"):
-            t_sc0 = time.perf_counter()
-            with cart_lock:
-                prev_seq = session_screens.get(session_id, {}).get("seq", 0)
-                nav_extra = dict(screen_context)
-                if response.screen in ("home", "categories"):
-                    for k in ("section_id", "section", "category_id", "category", "item_id"):
-                        nav_extra.pop(k, None)
-                elif response.screen == "subcategories":
-                    for k in ("section_id", "section", "item_id"):
-                        nav_extra.pop(k, None)
-                for key in ("section_id", "category_id", "item_id"):
-                    if response.data.get(key) is not None:
-                        nav_extra[key] = response.data[key]
-                session_screens[session_id] = {
-                    "screen": response.screen,
-                    "seq": prev_seq,
-                    "extra": nav_extra,
-                    "updated_at": time.time(),
-                }
-            if perf_rec is not None:
-                perf_rec.record_db_query("persist_session_screen", (time.perf_counter() - t_sc0) * 1000.0, count=1)
+    _persist_session_screen_fields(
+        session_id=session_id,
+        screen=response.screen,
+        data=response.data if isinstance(response.data, dict) else {},
+        screen_context=screen_context,
+        perf_rec=perf_rec,
+        recorded_event_ids=recorded_event_ids,
+        intent=response.intent,
+    )
 
 
 @app.post("/message/stream")
@@ -1147,6 +1685,11 @@ def handle_conversation_message_stream(request: MessageRequest, raw_req: Request
       - {"type": "complete", "response": ..., "perf": ...}
     """
     t_stream_start = time.perf_counter()
+    t_http_entry = (
+        float(raw_req.state.t_http_received)
+        if raw_req is not None and hasattr(raw_req.state, "t_http_received")
+        else t_stream_start
+    )
     raw_iid = (
         request.interaction_id
         or (raw_req.headers.get("x-interaction-id") if raw_req else None)
@@ -1164,29 +1707,31 @@ def handle_conversation_message_stream(request: MessageRequest, raw_req: Request
     if perf_rec is not None:
         perf_rec.session_id = session_id
 
-    tracked_entry = session_screens.get(session_id, {})
-    tracked_screen = tracked_entry.get("screen") or "home"
-    screen_context = tracked_entry.get("extra") or {}
-    req_screen = request.screen if (request.screen and not str(request.screen).startswith("/")) else None
-    current_screen = req_screen or tracked_screen
-    merged_ui_ctx = {**screen_context, **(request.ui_context or {})}
+    current_screen, screen_context, merged_ui_ctx, cart_items, _mutate_session_cart = (
+        _prepare_message_turn_state(request, session_id)
+    )
 
-    with cart_lock:
-        if request.cart_items is not None and not session_carts.get(session_id):
-            session_carts[session_id] = list(request.cart_items)
-        if session_id not in session_carts:
-            session_carts[session_id] = []
-        cart_items = list(request.cart_items) if request.cart_items is not None else list(session_carts[session_id])
+    voice_gate_block = _check_voice_llm_submission_gate(request)
+    if voice_gate_block is not None:
+        logger.debug(
+            "VOICE_LLM_GATE blocked /message/stream before LLM: session=%s reason=%s",
+            session_id,
+            voice_gate_block,
+        )
+        end_perf_context(stream_tok)
+        blocked_resp = KioskResponse(
+            message="",
+            screen=current_screen or "home",
+            intent="ignored_noise",
+            language=(request.detected_language or "en"),
+            data={"blocked_reason": voice_gate_block},
+            actions=[],
+        )
 
-    def _mutate_session_cart(actions: List[Dict[str, Any]]) -> Dict[str, Any]:
-        with cart_lock:
-            if request.cart_items is not None and not session_carts.get(session_id):
-                session_carts[session_id] = list(request.cart_items)
-            if session_id not in session_carts:
-                session_carts[session_id] = []
-            snapshot = apply_cart_actions(session_carts[session_id], actions, ALL_ITEMS_BY_ID)
-            session_carts[session_id] = list(snapshot["cart"])
-            return snapshot
+        async def _blocked_stream():
+            yield json.dumps({"type": "complete", "response": blocked_resp.model_dump()}) + "\n"
+
+        return StreamingResponse(_blocked_stream(), media_type="application/x-ndjson")
 
     ev_q: "queue.Queue[Optional[tuple[str, Dict[str, Any]]]]" = queue.Queue()
     abort_event = threading.Event()
@@ -1194,6 +1739,12 @@ def handle_conversation_message_stream(request: MessageRequest, raw_req: Request
     def _emit_event(ev_type: str, payload: Dict[str, Any]) -> None:
         if not abort_event.is_set():
             ev_q.put((ev_type, payload))
+
+    stream_idem_key = (
+        request.idempotency_key
+        or (raw_req.headers.get("x-idempotency-key") if raw_req else None)
+    )
+    stream_turn_key = (stream_idem_key or raw_iid or "").strip() or None
 
     result_box: Dict[str, Any] = {}
 
@@ -1217,7 +1768,8 @@ def handle_conversation_message_stream(request: MessageRequest, raw_req: Request
                 cart_mutator=_mutate_session_cart,
                 input_modality=request.input_modality,
                 ui_context=merged_ui_ctx,
-                interaction_id=perf_rec.interaction_id if perf_rec else request.interaction_id,
+                interaction_id=raw_iid,
+                idempotency_key=stream_idem_key,
                 emit_event=_emit_event,
                 cancel_check=abort_event.is_set,
                 interrupted_assistant_context=(
@@ -1230,14 +1782,23 @@ def handle_conversation_message_stream(request: MessageRequest, raw_req: Request
         except TurnCancelledError:
             result_box["cancelled"] = True
         except Exception as exc:
+            logger.exception(
+                "Unhandled error during /message/stream processing (session=%s, interaction=%s)",
+                session_id,
+                perf_rec.interaction_id if perf_rec else "-",
+            )
             result_box["error"] = exc
         finally:
             end_perf_context(re_tok)
             ev_q.put(None)
 
     async def _ndjson_iter():
+        t_iter_start = time.perf_counter()
         first_audio_ms: Optional[float] = None
         slow_ack_sent = False
+        complete_yielded = False
+        perf_logged = False
+        worker: Optional[threading.Thread] = None
         iter_tok = None
         if perf_rec is not None and get_current_perf_record() is not perf_rec:
             re_iter = start_perf_context(interaction_id=perf_rec.interaction_id, session_id=session_id)
@@ -1354,7 +1915,16 @@ def handle_conversation_message_stream(request: MessageRequest, raw_req: Request
                 return
             worker.join(timeout=1.0)
             if "error" in result_box:
-                err_ev = {"type": "error", "message": str(result_box["error"])}
+                failure_details = conversation_engine.get_turn_failure_state(
+                    session_id,
+                    stream_turn_key,
+                    perf_rec=perf_rec,
+                )
+                err_ev = {
+                    "type": "error",
+                    "message": str(result_box["error"]),
+                    "error_details": failure_details,
+                }
                 yield (json.dumps(err_ev, ensure_ascii=False) + "\n").encode("utf-8")
                 return
             if "response" not in result_box:
@@ -1366,19 +1936,32 @@ def handle_conversation_message_stream(request: MessageRequest, raw_req: Request
                 response=resp,
                 screen_context=screen_context,
                 perf_rec=perf_rec,
+                recorded_event_ids=getattr(_mutate_session_cart, "turn_event_ids", None),
             )
-            total_stream_ms = (time.perf_counter() - t_stream_start) * 1000.0
+            total_stream_ms = (time.perf_counter() - t_http_entry) * 1000.0
+            stream_iter_ms = (time.perf_counter() - t_iter_start) * 1000.0
             perf_summary = None
             if perf_rec is not None:
-                perf_rec.record_endpoint(path="/message/stream", method="POST", status_code=200, duration_ms=total_stream_ms)
-                perf_summary = json.loads(build_compact_header_payload(perf_rec, "/message/stream"))
-                check_ms = first_audio_ms if first_audio_ms is not None else total_stream_ms
-                log_sla_breach_if_needed(
-                    interaction_id=perf_rec.interaction_id,
-                    first_audio_ms=check_ms,
-                    threshold_ms=3000.0,
-                    stages_ms=perf_summary.get("stages_ms"),
-                )
+                try:
+                    perf_rec.record_turn_meta({
+                        "pre_stream_setup_ms": round(pre_stream_setup_ms, 3),
+                        "stream_iter_ms": round(stream_iter_ms, 3),
+                    })
+                    perf_rec.record_endpoint(path="/message/stream", method="POST", status_code=200, duration_ms=total_stream_ms)
+                    perf_summary = json.loads(build_compact_header_payload(perf_rec, "/message/stream"))
+                    check_ms = first_audio_ms if first_audio_ms is not None else total_stream_ms
+                    log_sla_breach_if_needed(
+                        interaction_id=perf_rec.interaction_id,
+                        first_audio_ms=check_ms,
+                        threshold_ms=3000.0,
+                        stages_ms=perf_summary.get("stages_ms"),
+                    )
+                    perf_logger.info("\n%s", perf_rec.format_performance_summary())
+                    perf_logged = True
+                    if is_perf_verbose():
+                        perf_logger.info("[PERF_REPORT]\n%s", perf_rec.format_table())
+                except Exception as perf_exc:
+                    logger.warning("Perf /message/stream summary notice: %s", perf_exc)
             complete_ev = {
                 "type": "complete",
                 "response": resp.model_dump(),
@@ -1386,14 +1969,64 @@ def handle_conversation_message_stream(request: MessageRequest, raw_req: Request
                 "first_audio_ms": round(first_audio_ms, 1) if first_audio_ms is not None else None,
                 "total_ms": round(total_stream_ms, 1),
             }
+            if raw_req is not None and await raw_req.is_disconnected():
+                return
             yield (json.dumps(complete_ev, ensure_ascii=False) + "\n").encode("utf-8")
+            complete_yielded = True
+            conversation_engine.mark_turn_response_delivered(session_id, stream_turn_key)
         finally:
+            if not complete_yielded:
+                abort_event.set()
+                if worker is not None and worker.is_alive():
+                    worker.join(timeout=1.5)
+                interrupted_meta = conversation_engine.mark_turn_response_interrupted(
+                    session_id=session_id,
+                    turn_key=stream_turn_key,
+                )
+                if perf_rec is not None and not perf_logged and (perf_rec.llm_calls or perf_rec.tool_calls or perf_rec.tts_syntheses):
+                    try:
+                        abort_total_ms = (time.perf_counter() - t_http_entry) * 1000.0
+                        abort_iter_ms = (time.perf_counter() - t_iter_start) * 1000.0
+                        perf_rec.record_turn_meta({
+                            "pre_stream_setup_ms": round(pre_stream_setup_ms, 3),
+                            "stream_iter_ms": round(abort_iter_ms, 3),
+                        })
+                        perf_rec.record_endpoint(path="/message/stream", method="POST", status_code=499, duration_ms=abort_total_ms)
+                        perf_logger.info("\n%s", perf_rec.format_performance_summary())
+                        perf_logged = True
+                    except Exception as perf_exc:
+                        logger.warning("Perf /message/stream abort summary notice: %s", perf_exc)
+                if "response" in result_box:
+                    _persist_session_screen_for_response(
+                        session_id=session_id,
+                        response=result_box["response"],
+                        screen_context=screen_context,
+                        perf_rec=perf_rec,
+                        recorded_event_ids=getattr(_mutate_session_cart, "turn_event_ids", None),
+                    )
+                elif isinstance(interrupted_meta, dict) and (
+                    interrupted_meta.get("cart_mutated") or interrupted_meta.get("ui_mutated")
+                ):
+                    meta_data: Dict[str, Any] = dict(interrupted_meta.get("data_extras") or {})
+                    if interrupted_meta.get("category_id") is not None:
+                        meta_data["category_id"] = interrupted_meta["category_id"]
+                    if interrupted_meta.get("section_id") is not None:
+                        meta_data["section_id"] = interrupted_meta["section_id"]
+                    _persist_session_screen_fields(
+                        session_id=session_id,
+                        screen=interrupted_meta.get("screen"),
+                        data=meta_data,
+                        screen_context=screen_context,
+                        perf_rec=perf_rec,
+                        recorded_event_ids=getattr(_mutate_session_cart, "turn_event_ids", None),
+                    )
             end_perf_context(iter_tok)
             end_perf_context(stream_tok)
 
     headers = {"Cache-Control": "no-cache"}
     if perf_rec is not None:
         headers["X-Interaction-ID"] = perf_rec.interaction_id
+    pre_stream_setup_ms = (time.perf_counter() - t_http_entry) * 1000.0
     return StreamingResponse(_ndjson_iter(), media_type="application/x-ndjson", headers=headers)
 
 
@@ -1414,12 +2047,24 @@ def text_to_speech(request: Dict[str, Any], raw_req: Request = None):
 
     voice = request.get("voice")
     speed = float(request.get("speed", 1.0))
-    logger.info("INCOMING /tts request: voice=%s, text='%s'", voice or "default", text[:80])
+    logger.debug("INCOMING /tts request: voice=%s, text='%s'", voice or "default", text[:80])
 
 
     try:
+        t_tts0 = time.perf_counter()
         with perf_span("tts", "tts_synthesize_endpoint", meta={"voice": voice or "default", "text_chars": len(text)}):
             meta = kokoro_tts.synthesize_with_metadata(text, voice=voice, speed=speed)
+        tts_lat_ms = round((time.perf_counter() - t_tts0) * 1000.0, 3)
+        tts_sid = (request.get("session_id") or (raw_req.headers.get("x-session-id") if raw_req else "") or "").strip() or None
+        if tts_sid:
+            interaction_archive.update_assistant_response_delivery(
+                session_id=tts_sid,
+                turn_id=request.get("turn_id"),
+                tts_status="synthesized",
+                tts_provider=meta.get("engine"),
+                tts_voice=meta.get("voice"),
+                tts_latency_ms=tts_lat_ms,
+            )
         with perf_span("audio_delivery", "build_tts_http_response", meta={"audio_bytes": len(meta["audio_bytes"])}):
             audio_bytes = meta["audio_bytes"]
             media_type = meta.get("content_type", "audio/wav")
@@ -1433,7 +2078,7 @@ def text_to_speech(request: Dict[str, Any], raw_req: Request = None):
             }
             if "voice" in meta:
                 headers["X-TTS-Voice"] = str(meta["voice"])
-            logger.info(
+            logger.debug(
                 "COMPLETED /tts synthesis: provider=%s, lang=%s, voice=%s, fallback=%s, audio_size=%d bytes",
                 meta.get("engine"), meta.get("lang"), meta.get("voice"),
                 meta.get("fallback_used", False), len(audio_bytes)
@@ -1472,7 +2117,7 @@ def text_to_speech(request: Dict[str, Any], raw_req: Request = None):
 def tts_status():
     """Returns TTS engine status and diagnostic information."""
     status = kokoro_tts.get_status()
-    logger.info(
+    logger.debug(
         "INCOMING /tts/status -> active_engine=%s, primary=%s, kokoro_enabled=%s, voice=%s, google_tts_ready=%s",
         status.get("active_engine"), status.get("primary_provider"),
         status.get("kokoro_enabled"), status.get("default_voice"),
@@ -1485,8 +2130,70 @@ def tts_status():
 # Speech to Text (STT) Endpoint
 # ==============================================================================
 
+def _build_dynamic_stt_prompt_bundle_for_request(
+    *,
+    session_id: Optional[str],
+    language: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Builds a page-aware English Whisper prompt bundle (text + pre-tokenized IDs + metadata)."""
+    raw_lang = (language or "").strip().lower()
+    if raw_lang and raw_lang != "auto" and not raw_lang.startswith("en"):
+        return None
+    if not session_id:
+        return dynamic_stt_vocab_builder.build_prompt_with_metadata(
+            screen=None,
+            data_scope="production",
+        )
+
+    with cart_lock:
+        scr_entry = dict(session_screens.get(session_id) or {})
+        cart_snapshot = list(session_carts.get(session_id) or [])
+    mem = conversation_engine.memory_manager.get_memory(session_id) if session_id else None
+    extra = scr_entry.get("extra") or {}
+    active_clar = mem.get_active_display_selection() if mem else None
+
+    screen = scr_entry.get("screen") or (mem.active_screen if mem and session_id in active_sessions else None)
+    cat_id = extra.get("category_id") or extra.get("category") or (mem.active_category if mem else None)
+    sec_id = extra.get("section_id") or extra.get("section") or (mem.active_section if mem else None)
+    item_id = extra.get("item_id") or extra.get("selected_item_id") or (mem.selected_item_id if mem else None)
+    updated_at = scr_entry.get("updated_at") or (mem.updated_at if mem and scr_entry else None)
+
+    return dynamic_stt_vocab_builder.build_prompt_with_metadata(
+        screen=screen,
+        category_id=cat_id,
+        section_id=sec_id,
+        item_id=item_id,
+        previous_screen=mem.previous_screen if mem else None,
+        previous_category_id=mem.previous_category if mem else None,
+        previous_section_id=mem.previous_section if mem else None,
+        screen_updated_at=updated_at,
+        cart_items=cart_snapshot,
+        clarification_options=(active_clar.get("options") if isinstance(active_clar, dict) else None),
+        data_scope="production",
+    )
+
+
+def _build_dynamic_stt_prompt_for_request(
+    *,
+    session_id: Optional[str],
+    language: Optional[str],
+) -> Optional[str]:
+    """Builds a page-aware English Whisper prompt string from backend-verified screen state."""
+    bundle = _build_dynamic_stt_prompt_bundle_for_request(
+        session_id=session_id,
+        language=language,
+    )
+    return bundle["prompt"] if bundle else None
+
+
 @app.post("/stt")
-async def speech_to_text(file: UploadFile = File(...), language: Optional[str] = None, raw_req: Request = None):
+async def speech_to_text(
+    file: UploadFile = File(...),
+    language: Optional[str] = None,
+    session_id: Optional[str] = Query(None),
+    x_session_id: Optional[str] = Header(None, alias="X-Session-ID"),
+    raw_req: Request = None,
+):
     """
     Accepts uploaded audio blob from frontend microphone, normalizes to 16 kHz mono PCM,
     and transcribes via the unified multilingual Whisper STT pipeline.
@@ -1511,6 +2218,14 @@ async def speech_to_text(file: UploadFile = File(...), language: Optional[str] =
         elif "wav" in file.content_type:
             orig_ext = "wav"
 
+    eff_sid = (session_id or x_session_id or "").strip() or None
+    prompt_bundle = _build_dynamic_stt_prompt_bundle_for_request(
+        session_id=eff_sid,
+        language=language,
+    )
+    dynamic_prompt = prompt_bundle["prompt"] if prompt_bundle else None
+    dynamic_tokens = prompt_bundle.get("token_ids") if prompt_bundle else None
+
     t_stt0 = time.perf_counter()
     stt_ctx = contextvars.copy_context()
 
@@ -1520,21 +2235,39 @@ async def speech_to_text(file: UploadFile = File(...), language: Optional[str] =
                 audio_bytes=audio_bytes,
                 filename=f"raw_audio.{orig_ext}",
                 language=language,
+                prompt_override=dynamic_prompt,
+                prompt_tokens_override=dynamic_tokens,
             )
 
     result = await asyncio.to_thread(stt_ctx.run, _run_stt)
 
     if result.get("success"):
         transcript = result.get("text", "")
+        stt_dur_ms = round((time.perf_counter() - t_stt0) * 1000.0, 3)
         perf_rec = get_current_perf_record()
         if perf_rec:
             perf_rec.record_stt({
-                "duration_ms": round((time.perf_counter() - t_stt0) * 1000.0, 3),
+                "duration_ms": stt_dur_ms,
                 "audio_bytes": len(audio_bytes),
                 "transcript_chars": len(transcript),
                 "detected_language": result.get("detected_language"),
                 "stt_model": result.get("model"),
             })
+        if eff_sid:
+            interaction_archive.record_event(
+                session_id=eff_sid,
+                event_type="stt_completed",
+                source_component="api.speech_to_text",
+                interaction_id=getattr(perf_rec, "interaction_id", None) if perf_rec else None,
+                channel="voice",
+                payload={
+                    "transcript": transcript,
+                    "detected_language": result.get("detected_language"),
+                    "stt_model": result.get("model"),
+                    "duration_ms": stt_dur_ms,
+                    "audio_bytes": len(audio_bytes),
+                },
+            )
 
     return result
 
@@ -1565,6 +2298,111 @@ async def voice_endpoint_check(request: EndpointCheckRequest):
         conversation_engine.classify_endpoint_completeness,
         transcript=request.transcript,
     )
+
+
+@app.get("/behavior/status")
+def get_behavior_learning_status():
+    """Returns separated TEST vs PRODUCTION behaviour dataset counts, collection controls, and PostgreSQL status."""
+    return {
+        "success": True,
+        **behavior_learning_engine.get_stats_summary(),
+        "behavior_tracking_enabled": is_behavior_tracking_enabled(),
+        "behavior_auto_learning_enabled": is_behavior_auto_learning_configured(),
+        "behavior_auto_learning_active": is_behavior_auto_learning_active(),
+        "postgres_store": behavior_event_store.get_status_summary(),
+        "menu_postgres_store": menu_postgres_store.get_status_summary(),
+        "interaction_archive": interaction_archive.get_status_summary(),
+    }
+
+
+class SessionOutcomeRequest(BaseModel):
+    session_id: Optional[str] = None
+    outcome: str = "abandoned"
+    reason: Optional[str] = None
+
+
+@app.post("/session/end")
+def end_session_outcome(
+    request: SessionOutcomeRequest,
+    x_session_id: Optional[str] = Header(None, alias="X-Session-ID"),
+):
+    """Records session completion, timeout, cancellation, or abandonment."""
+    sid = (request.session_id or x_session_id or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    interaction_archive.record_session_outcome(
+        session_id=sid,
+        outcome=request.outcome,
+        abandonment_reason=request.reason,
+    )
+    return {"success": True, "session_id": sid, "outcome": request.outcome}
+
+
+@app.get("/archive/status")
+def get_archive_status():
+    """Returns aggregate interaction archive health and counts without exposing raw transcripts."""
+    return {
+        "success": True,
+        **interaction_archive.get_status_summary(),
+    }
+
+
+@app.get("/archive/session/{session_id}")
+def inspect_archived_session(
+    session_id: str,
+    raw_req: Request = None,
+    x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+):
+    """
+    Developer inspection endpoint for a single session's event trace.
+    Requires PRASADAM_ADMIN_TOKEN if configured, or localhost/testclient access in dev.
+    """
+    configured_token = (os.getenv("PRASADAM_ADMIN_TOKEN") or "").strip()
+    if configured_token:
+        bearer = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            bearer = authorization[7:].strip()
+        if (x_admin_token or "").strip() != configured_token and bearer != configured_token:
+            raise HTTPException(status_code=403, detail="Unauthorized archive inspection")
+    else:
+        client_host = raw_req.client.host if (raw_req and raw_req.client) else ""
+        if client_host not in {"127.0.0.1", "::1", "localhost", "testclient", ""}:
+            raise HTTPException(status_code=403, detail="Archive inspection restricted to localhost")
+
+    trace = interaction_archive.get_session_trace(session_id, actor="api_developer")
+    if trace is None:
+        raise HTTPException(status_code=404, detail="Session not found in archive")
+    return {"success": True, **trace}
+
+
+@app.get("/behavior/predictions")
+def get_behavior_predictions(
+    screen: str = Query("categories"),
+    category_id: Optional[str] = Query(None),
+    section_id: Optional[str] = Query(None),
+    item_id: Optional[str] = Query(None),
+    data_scope: str = Query("production"),
+):
+    """
+    Inspects transition predictions for a canonical page.
+    Defaults strictly to `data_scope='production'`; pass `data_scope='test_simulation'`
+    explicitly to simulate predictions on test data without polluting production stats.
+    """
+    if data_scope not in ("production", "test_simulation"):
+        raise HTTPException(status_code=400, detail="data_scope must be 'production' or 'test_simulation'")
+    page_key = canonical_page_key(
+        screen,
+        category_id=category_id,
+        section_id=section_id,
+        item_id=item_id,
+    )
+    if not page_key:
+        raise HTTPException(status_code=400, detail="Invalid or missing screen/menu identifiers")
+    return {
+        "success": True,
+        **behavior_learning_engine.predict_next_pages(page_key, data_scope=data_scope),
+    }
 
 
 if __name__ == "__main__":

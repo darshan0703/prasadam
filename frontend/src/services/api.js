@@ -1,3 +1,5 @@
+import { getStoredSessionId } from "./sessionStorage";
+
 const BASE_URL = "";
 
 /**
@@ -9,11 +11,17 @@ export async function startSession() {
     localStorage.setItem("session_start_perf", String(performance.now()));
   }
 
+  const prevSessionId = getStoredSessionId("");
+  const headers = {
+    "Content-Type": "application/json",
+  };
+  if (prevSessionId && prevSessionId !== "default" && prevSessionId !== "default-kiosk-session") {
+    headers["X-Previous-Session-ID"] = prevSessionId;
+  }
+
   const response = await fetch(`${BASE_URL}/session/start`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    headers,
   });
 
   if (!response.ok) {

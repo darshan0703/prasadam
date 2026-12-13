@@ -3,8 +3,9 @@ import { useNavigate, useSearchParams, useLocation } from "react-router-dom";
 import CompactHeader from "../components/CompactHeader";
 import SectionItemsView from "../components/SectionItemsView";
 import CartSummaryDock from "../components/CartSummaryDock";
-import { findSectionById, MENU_GROUPS } from "../data/prasadamMenuStructure";
-import { useCart } from "../context/CartContext";
+import CartDrawer from "../components/CartDrawer";
+import { findSectionById } from "../data/prasadamMenuStructure";
+import { useUIActionListener } from "../hooks/useUIActionListener";
 import { syncScreen } from "../services/screenService";
 import "./Categories.css";
 
@@ -17,7 +18,6 @@ export function MenuItems() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const location = useLocation();
-  const { cart, total, clearCart } = useCart();
   const [showCartDrawer, setShowCartDrawer] = useState(false);
 
   const querySection = searchParams.get("section");
@@ -39,6 +39,7 @@ export function MenuItems() {
     if (sectionId) {
       syncScreen("menu_items", { section_id: sectionId });
     }
+    setShowCartDrawer(false);
   }, [sectionId]);
 
   const handleBackNavigation = () => {
@@ -49,16 +50,12 @@ export function MenuItems() {
     }
   };
 
-  useEffect(() => {
-    const handleVoiceAction = (event) => {
-      const { action } = event.detail || {};
-      if (action === "go_back") {
-        handleBackNavigation();
-      }
-    };
-    window.addEventListener("kiosk-ui-action", handleVoiceAction);
-    return () => window.removeEventListener("kiosk-ui-action", handleVoiceAction);
-  }, [activeGroup]);
+  useUIActionListener((event) => {
+    const { action } = event.detail || {};
+    if (action === "go_back") {
+      handleBackNavigation();
+    }
+  });
 
   if (!activeSection) {
     return (
@@ -107,92 +104,11 @@ export function MenuItems() {
       <CartSummaryDock onViewCart={() => setShowCartDrawer(true)} />
 
       {/* Cart Review Drawer / Modal */}
-      {showCartDrawer && (
-        <div className="cart-drawer-overlay" onClick={() => setShowCartDrawer(false)}>
-          <div
-            className="cart-drawer-content"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-label="Your Order Tray"
-          >
-            <div className="drawer-header">
-              <div className="drawer-title-group">
-                <h3 className="drawer-title">Your Order Tray</h3>
-                <span className="drawer-kannada" lang="kn">ನಿಮ್ಮ ಆಹಾರ ತಟ್ಟೆ</span>
-              </div>
-              <button
-                type="button"
-                className="drawer-close-btn"
-                onClick={() => setShowCartDrawer(false)}
-              >
-                ✕ Close
-              </button>
-            </div>
-
-            <div className="drawer-items-list">
-              {cart.length === 0 ? (
-                <div className="drawer-empty-state">
-                  <p>Your cart is empty.</p>
-                  <span>Select items from any menu section to build your order.</span>
-                </div>
-              ) : (
-                cart.map((item) => (
-                  <div key={item._uniqueKey || item.id} className="drawer-item-row">
-                    <div className="drawer-item-info">
-                      <span className="drawer-item-name">{item.name}</span>
-                      <span className="drawer-item-price">
-                        ₹ {item.price} × {item.quantity}
-                      </span>
-                    </div>
-                    <span className="drawer-item-subtotal">
-                      ₹ {(Number(item.price) || 0) * (Number(item.quantity) || 1)}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <div className="drawer-footer">
-              <div className="drawer-total-row">
-                <span>Total Amount / ಒಟ್ಟು:</span>
-                <strong>₹ {total.toLocaleString("en-IN")}/-</strong>
-              </div>
-              <div className="drawer-action-buttons">
-                <button
-                  type="button"
-                  className="drawer-clear-btn"
-                  onClick={clearCart}
-                  disabled={cart.length === 0}
-                >
-                  Clear Cart
-                </button>
-                <button
-                  type="button"
-                  className="drawer-continue-btn"
-                  onClick={() => setShowCartDrawer(false)}
-                >
-                  Continue Browsing
-                </button>
-                {cart.length > 0 && (
-                  <button
-                    type="button"
-                    className="drawer-checkout-btn"
-                    onClick={() => {
-                      setShowCartDrawer(false);
-                      navigate("/cart", {
-                        state: { origin: `/menu-items?section=${sectionId}` },
-                      });
-                    }}
-                  >
-                    <span>Review & Pay</span>
-                    <span>→</span>
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <CartDrawer
+        open={showCartDrawer}
+        onClose={() => setShowCartDrawer(false)}
+        cartOrigin={`/menu-items?section=${sectionId}`}
+      />
     </div>
   );
 }

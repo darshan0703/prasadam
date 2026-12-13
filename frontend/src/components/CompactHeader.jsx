@@ -4,13 +4,13 @@ import {
   ShoppingBag,
   ShieldCheck,
   Mic,
-  Sparkles,
   Volume2,
   AlertCircle,
 } from "lucide-react";
 import { useCart } from "../context/CartContext";
 import { useVoiceConversation } from "../context/VoiceConversationProvider";
 import { unlockAudio } from "../services/voice/ttsService";
+import { getStoredSessionId } from "../services/sessionStorage";
 import "./CompactHeader.css";
 
 export function CompactHeader({
@@ -48,10 +48,7 @@ export function CompactHeader({
     // Graceful fallback if outside provider
   }
 
-  const sessionId =
-    (typeof window !== "undefined" &&
-      (sessionStorage.getItem("session_id") || localStorage.getItem("session_id"))) ||
-    "";
+  const sessionId = getStoredSessionId("");
 
   const shortSession = sessionId ? `${sessionId.slice(0, 8)}...` : "";
 
@@ -60,7 +57,10 @@ export function CompactHeader({
     if (!voiceActive) {
       startVoiceConversation();
     } else if (voiceState === "speaking") {
-      stopVoiceConversation();
+      stopVoiceConversation({
+        caller: "CompactHeader.handleVoiceButtonClick",
+        reason: "header_voice_button_while_speaking",
+      });
     } else if (voiceState === "idle" || voiceState === "error") {
       listenForCustomer();
     }

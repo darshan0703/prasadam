@@ -28,6 +28,11 @@ import numpy as np
 import soundfile as sf
 from google_tts_service import GoogleCloudTTSService, GoogleCloudTTSAPIError
 from perf_instrumentation import get_current_perf_record, perf_span
+from text_utils import (
+    clean_text_for_kannada as _shared_clean_text_for_kannada,
+    has_kannada_script as _shared_has_kannada_script,
+    split_speech_clauses as _shared_split_speech_clauses,
+)
 
 logger = logging.getLogger("prasadam.tts")
 logging.basicConfig(level=logging.INFO)
@@ -47,6 +52,11 @@ except ImportError:
     GenerationConfig = None
     KokoroSynthesizer = None
     SynthesisConfig = None
+
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
 
 
 class DualLanguageTTSService:
@@ -116,9 +126,17 @@ class DualLanguageTTSService:
         if os.path.exists(espeak_bin) and not os.getenv("ESPEAKNG_RUNTIME_EXECUTABLE"):
             os.environ["ESPEAKNG_RUNTIME_EXECUTABLE"] = espeak_bin
         target_voice = voice if (voice and voice in self.SUPPORTED_VOICES) else self.default_voice
+        session_options = None
+        if ort is not None:
+            session_options = ort.SessionOptions()
+            session_options.intra_op_num_threads = 4
+            session_options.inter_op_num_threads = 1
         return SynthesisConfig(
             voice=target_voice,
             generation=GenerationConfig(lang=self._resolve_kokoro_lang(), speed=float(speed)),
+            model_quality="q8",
+            provider="cpu",
+            session_options=session_options,
             long_text_split="sentence",
             long_text_use_spacy=False,
         )
@@ -164,9 +182,7 @@ class DualLanguageTTSService:
 
     def has_kannada_script(self, text: str) -> bool:
         """Checks if the text contains Kannada Unicode characters (\u0C80-\u0CFF)."""
-        if not text:
-            return False
-        return bool(re.search(r"[\u0C80-\u0CFF]", text))
+        return _shared_has_kannada_script(text)
 
     def clean_text_for_english(self, text: str) -> str:
         """Prepares English text for Kokoro phonemizer."""
@@ -183,17 +199,7 @@ class DualLanguageTTSService:
 
     def clean_text_for_kannada(self, text: str) -> str:
         """Prepares Kannada or code-mixed text for speech synthesis."""
-        if not text:
-            return ""
-        cleaned = text.strip()
-        # Normalize rupee currency to Kannada word 'ರೂಪಾಯಿ'
-        cleaned = re.sub(r"₹\s*(\d+(?:\.\d+)?)", r"\1 ರೂಪಾಯಿ", cleaned)
-        cleaned = re.sub(r"(?:Rs\.?|INR)\s*(\d+(?:\.\d+)?)", r"\1 ರೂಪಾಯಿ", cleaned, flags=re.IGNORECASE)
-        cleaned = re.sub(r"₹", " ರೂಪಾಯಿ", cleaned)
-        # Remove markdown symbols and brackets
-        cleaned = re.sub(r"[*_~`#\[\](){}\"\<\>]", " ", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        return cleaned
+        return _shared_clean_text_for_kannada(text)
 
     def synthesize_kannada(self, text: str) -> bytes:
         """
@@ -211,7 +217,7 @@ class DualLanguageTTSService:
 
                 # Step 1: Synthesize using macOS say
                 say_cmd = [self.say_bin, "-v", self.kannada_voice, "-o", str(aiff_path), clean_text]
-                logger.info("Generating Kannada audio with %s: '%s'", self.kannada_voice, clean_text[:60])
+                logger.debug("Generating Kannada audio with %s: '%s'", self.kannada_voice, clean_text[:60])
                 res = subprocess.run(say_cmd, capture_output=True, text=True, timeout=10)
                 if res.returncode != 0 or not aiff_path.exists():
                     raise RuntimeError(f"macOS say failed: {res.stderr or res.stdout}")
@@ -226,7 +232,7 @@ class DualLanguageTTSService:
                     raise RuntimeError(f"ffmpeg conversion failed: {ff_res.stderr}")
 
                 audio_bytes = wav_path.read_bytes()
-                logger.info("Kannada audio synthesized: %d bytes (24 kHz mono WAV)", len(audio_bytes))
+                logger.debug("Kannada audio synthesized: %d bytes (24 kHz mono WAV)", len(audio_bytes))
                 return audio_bytes
 
     def synthesize_english(
@@ -276,7 +282,7 @@ class DualLanguageTTSService:
 
         with self._kokoro_lock:
             try:
-                logger.info("Generating PyKokoro audio with voice '%s': '%s'", target_voice, clean_text[:60])
+                logger.debug("Generating PyKokoro audio with voice '%s': '%s'", target_voice, clean_text[:60])
                 if abs(safe_speed - 1.0) < 1e-3:
                     rendered = self.pipeline.synthesize_text(
                         clean_text,
@@ -327,7 +333,7 @@ class DualLanguageTTSService:
                         "text_chars": len(clean_text),
                     })
 
-                logger.info(
+                logger.debug(
                     "Kokoro audio generated successfully: %d samples, %d bytes (%.2fs @ %d Hz, %.1fms)",
                     len(audio_data),
                     len(audio_bytes),
@@ -361,28 +367,7 @@ class DualLanguageTTSService:
     @staticmethod
     def split_speech_clauses(text: str, min_clause_chars: int = 12) -> List[str]:
         """Splits a multi-sentence reply into ordered natural spoken clauses for chunked TTS."""
-        raw = (text or "").strip()
-        if not raw:
-            return []
-        parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+|\n+", raw) if p and p.strip()]
-        if len(parts) <= 1:
-            return [raw]
-        merged: List[str] = []
-        buf = ""
-        for part in parts:
-            if not buf:
-                buf = part
-            elif len(buf) < min_clause_chars:
-                buf = f"{buf} {part}"
-            else:
-                merged.append(buf)
-                buf = part
-        if buf:
-            if merged and len(buf) < 12:
-                merged[-1] = f"{merged[-1]} {buf}"
-            else:
-                merged.append(buf)
-        return merged or [raw]
+        return _shared_split_speech_clauses(text, min_clause_chars=min_clause_chars)
 
     def warm_up(self) -> None:
         """Warms Kokoro English TTS + Google Cloud connection + startup greeting/filler WAV caches."""
@@ -425,7 +410,7 @@ class DualLanguageTTSService:
 
         # 1. Kannada script routing: Google Cloud TTS (kn-IN-Chirp3-HD-Despina)
         if self.has_kannada_script(text):
-            logger.info("Synthesizing Kannada text with Google Cloud TTS (kn-IN-Chirp3-HD-Despina)")
+            logger.debug("Synthesizing Kannada text with Google Cloud TTS (kn-IN-Chirp3-HD-Despina)")
             with perf_span("tts", "route_kannada_google_cloud"):
                 result = self.google_tts.synthesize(text, voice_name=voice, speaking_rate=speed)
             result["fallback_used"] = False

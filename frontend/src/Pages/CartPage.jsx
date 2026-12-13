@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { Plus, Minus, Trash2, ArrowLeft, Check, AlertCircle, ShoppingBag, CreditCard, QrCode, Banknote } from "lucide-react";
 import CompactHeader from "../components/CompactHeader";
 import { useCart } from "../context/CartContext";
+import { useUIActionListener } from "../hooks/useUIActionListener";
 import { syncScreen } from "../services/screenService";
 import { getMenuItemImage } from "../data/menuItemImageManifest";
 import defaultFallbackImg from "../assets/images/prasadam_hero.jpg";
@@ -79,32 +80,31 @@ export function CartPage() {
     syncScreen("cart");
   }, []);
 
-  useEffect(() => {
-    const handleVoiceAction = (event) => {
-      const { action, value, backendCartSynced } = event.detail || {};
-      if (!action) return;
+  useUIActionListener((event) => {
+    const { action, value, backendCartSynced } = event.detail || {};
+    if (!action) return;
 
-      if (action === "go_back") {
-        handleBack();
-      } else if (action === "checkout") {
-        const paymentSection = document.querySelector(".payment-methods-card");
-        paymentSection?.scrollIntoView({ behavior: "smooth" });
-      } else if (action === "select_payment" || action === "payment_method") {
-        const method = String(value || "").toLowerCase();
-        if (method.includes("upi")) setSelectedPayment("demo_upi");
-        else if (method.includes("card")) setSelectedPayment("demo_card");
-        else if (method.includes("cash")) setSelectedPayment("demo_cash");
-      } else if (action === "confirm_order") {
-        handleCompleteOrder();
-      } else if (action === "clear_cart") {
-        if (backendCartSynced || value?.backendCartSynced) return;
-        clearCart();
-      }
-    };
-
-    window.addEventListener("kiosk-ui-action", handleVoiceAction);
-    return () => window.removeEventListener("kiosk-ui-action", handleVoiceAction);
-  }, [origin, isEmpty, isSubmitting, selectedPayment]);
+    if (action === "go_back") {
+      handleBack();
+    } else if (action === "checkout") {
+      const paymentSection = document.querySelector(".payment-methods-card");
+      paymentSection?.scrollIntoView({ behavior: "smooth" });
+    } else if (action === "select_payment" || action === "payment_method") {
+      const rawMethod =
+        typeof value === "object" && value !== null
+          ? value.payment_method || value.method || value.value || ""
+          : value;
+      const method = String(rawMethod || "").toLowerCase();
+      if (method.includes("upi")) setSelectedPayment("demo_upi");
+      else if (method.includes("card")) setSelectedPayment("demo_card");
+      else if (method.includes("cash")) setSelectedPayment("demo_cash");
+    } else if (action === "confirm_order") {
+      handleCompleteOrder();
+    } else if (action === "clear_cart") {
+      if (backendCartSynced || value?.backendCartSynced) return;
+      clearCart();
+    }
+  });
 
   return (
     <div className="prasadam-cart-page">

@@ -25,13 +25,13 @@ import hashlib
 import json
 import logging
 import os
-import re
 import time
 import urllib.error
 import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from model_adapter import ModelAdapter
 from perf_instrumentation import get_current_perf_record, perf_span
 
 logger = logging.getLogger("prasadam.gemini_interactions")
@@ -43,8 +43,8 @@ class GeminiInteractionsAdapter:
     Returns normalized dicts matching `ModelAdapter.generate_with_tools()`.
     """
 
-    DEFAULT_USER_AGENT = "TheAtom-Prasadam-Kiosk/1.0"
-    DEFAULT_GEMINI_MODEL = "gemini-flash-lite-latest"
+    DEFAULT_USER_AGENT = ModelAdapter.DEFAULT_USER_AGENT
+    DEFAULT_GEMINI_MODEL = ModelAdapter.DEFAULT_GEMINI_MODEL
     INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
     def __init__(self) -> None:
@@ -55,13 +55,11 @@ class GeminiInteractionsAdapter:
 
     @staticmethod
     def _has_valid_key(key: Optional[str]) -> bool:
-        k = (key or "").strip()
-        return bool(k and not k.startswith("your_"))
+        return ModelAdapter._has_valid_key(key)
 
     @staticmethod
     def _sanitize_error(err: Any) -> str:
-        cleaned = re.sub(r"([?&]key=)[^&\s\"']+", r"\1REDACTED", str(err or ""))
-        return re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED_KEY]", cleaned)
+        return ModelAdapter._sanitize_error(err)
 
     def _get_gemini_key(self) -> str:
         return (os.getenv("GEMINI_API_KEY") or self.gemini_key or "").strip()
@@ -81,41 +79,7 @@ class GeminiInteractionsAdapter:
     @classmethod
     def _sanitize_schema_lowercase(cls, schema: Any, defs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Normalizes JSON Schema / Pydantic schemas into lowercase JSON Schema types accepted by Interactions tools."""
-        if not isinstance(schema, dict):
-            return {"type": "object"}
-        root_defs = defs or schema.get("$defs") or schema.get("definitions") or {}
-
-        if "$ref" in schema and isinstance(schema["$ref"], str):
-            ref_name = schema["$ref"].rsplit("/", 1)[-1]
-            if ref_name in root_defs:
-                return cls._sanitize_schema_lowercase(root_defs[ref_name], root_defs)
-
-        if "anyOf" in schema and isinstance(schema["anyOf"], list):
-            non_null = [s for s in schema["anyOf"] if isinstance(s, dict) and s.get("type") != "null"]
-            chosen = cls._sanitize_schema_lowercase(non_null[0], root_defs) if non_null else {"type": "string"}
-            if "description" in schema and "description" not in chosen:
-                chosen["description"] = schema["description"]
-            return chosen
-
-        out: Dict[str, Any] = {}
-        raw_type = schema.get("type")
-        if isinstance(raw_type, str):
-            out["type"] = raw_type.lower()
-        elif "properties" in schema:
-            out["type"] = "object"
-
-        for k in ("description", "enum", "required"):
-            if k in schema and schema[k] is not None:
-                out[k] = [str(v) for v in schema["enum"]] if k == "enum" else schema[k]
-
-        if "properties" in schema and isinstance(schema["properties"], dict):
-            out["properties"] = {
-                pname: cls._sanitize_schema_lowercase(pschema, root_defs)
-                for pname, pschema in schema["properties"].items()
-            }
-        if "items" in schema and isinstance(schema["items"], dict):
-            out["items"] = cls._sanitize_schema_lowercase(schema["items"], root_defs)
-        return out
+        return ModelAdapter._sanitize_gemini_schema(schema, defs, uppercase_types=False)
 
     @classmethod
     def _build_interactions_tools(cls, tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:

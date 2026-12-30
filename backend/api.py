@@ -1,5 +1,6 @@
 import os
 import re
+import hashlib
 import json
 import uuid
 import time
@@ -53,6 +54,7 @@ from behavior_events_store import (
     is_behavior_tracking_enabled,
 )
 from interaction_archive import interaction_archive
+from partial_transcript_gate import partial_transcript_gate
 from menu_postgres_store import menu_postgres_store
 from stt_vocabulary_builder import dynamic_stt_vocab_builder
 from perf_instrumentation import (
@@ -2130,6 +2132,27 @@ def tts_status():
 # Speech to Text (STT) Endpoint
 # ==============================================================================
 
+# Track hashed session IDs that already emitted first-/stt prompt diagnostics (bounded, no PII).
+_first_stt_diag_seen: set[str] = set()
+_first_stt_diag_lock = threading.Lock()
+
+
+def _hash_session_id_for_diag(session_id: Optional[str]) -> str:
+    if not session_id:
+        return "none"
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
+
+
+def _should_log_first_stt_diag(session_hash: str) -> bool:
+    with _first_stt_diag_lock:
+        if session_hash in _first_stt_diag_seen:
+            return False
+        if len(_first_stt_diag_seen) >= 1024:
+            _first_stt_diag_seen.clear()
+        _first_stt_diag_seen.add(session_hash)
+        return True
+
+
 def _build_dynamic_stt_prompt_bundle_for_request(
     *,
     session_id: Optional[str],
@@ -2140,17 +2163,30 @@ def _build_dynamic_stt_prompt_bundle_for_request(
     if raw_lang and raw_lang != "auto" and not raw_lang.startswith("en"):
         return None
     if not session_id:
-        return dynamic_stt_vocab_builder.build_prompt_with_metadata(
+        bundle = dynamic_stt_vocab_builder.build_prompt_with_metadata(
             screen=None,
             data_scope="production",
         )
+        bundle["diagnostic_inputs"] = {
+            "session_start_screen": None,
+            "current_screen": None,
+            "previous_screen": None,
+            "cart_item_count": 0,
+            "cart_item_names": [],
+            "clarification_option_count": 0,
+            "clarification_option_names": [],
+            "prompt_source": "fallback" if bundle.get("is_fallback") else "dynamic",
+        }
+        return bundle
 
     with cart_lock:
         scr_entry = dict(session_screens.get(session_id) or {})
         cart_snapshot = list(session_carts.get(session_id) or [])
+        sess_meta = dict(active_sessions.get(session_id) or {})
     mem = conversation_engine.memory_manager.get_memory(session_id) if session_id else None
     extra = scr_entry.get("extra") or {}
     active_clar = mem.get_active_display_selection() if mem else None
+    clar_opts = active_clar.get("options") if isinstance(active_clar, dict) else None
 
     screen = scr_entry.get("screen") or (mem.active_screen if mem and session_id in active_sessions else None)
     cat_id = extra.get("category_id") or extra.get("category") or (mem.active_category if mem else None)
@@ -2158,7 +2194,7 @@ def _build_dynamic_stt_prompt_bundle_for_request(
     item_id = extra.get("item_id") or extra.get("selected_item_id") or (mem.selected_item_id if mem else None)
     updated_at = scr_entry.get("updated_at") or (mem.updated_at if mem and scr_entry else None)
 
-    return dynamic_stt_vocab_builder.build_prompt_with_metadata(
+    bundle = dynamic_stt_vocab_builder.build_prompt_with_metadata(
         screen=screen,
         category_id=cat_id,
         section_id=sec_id,
@@ -2168,9 +2204,24 @@ def _build_dynamic_stt_prompt_bundle_for_request(
         previous_section_id=mem.previous_section if mem else None,
         screen_updated_at=updated_at,
         cart_items=cart_snapshot,
-        clarification_options=(active_clar.get("options") if isinstance(active_clar, dict) else None),
+        clarification_options=clar_opts,
         data_scope="production",
     )
+    bundle["diagnostic_inputs"] = {
+        "session_start_screen": "home" if sess_meta else None,
+        "current_screen": screen,
+        "previous_screen": mem.previous_screen if mem else None,
+        "cart_item_count": len(cart_snapshot),
+        "cart_item_names": [str(c.get("name", "")) for c in cart_snapshot if isinstance(c, dict) and c.get("name")],
+        "clarification_option_count": len(clar_opts) if isinstance(clar_opts, list) else 0,
+        "clarification_option_names": [
+            str(o.get("name", ""))
+            for o in (clar_opts or [])
+            if isinstance(o, dict) and o.get("name")
+        ],
+        "prompt_source": "fallback" if bundle.get("is_fallback") else "dynamic",
+    }
+    return bundle
 
 
 def _build_dynamic_stt_prompt_for_request(
@@ -2191,6 +2242,7 @@ async def speech_to_text(
     file: UploadFile = File(...),
     language: Optional[str] = None,
     session_id: Optional[str] = Query(None),
+    utterance_id: Optional[str] = Query(None),
     x_session_id: Optional[str] = Header(None, alias="X-Session-ID"),
     raw_req: Request = None,
 ):
@@ -2219,12 +2271,17 @@ async def speech_to_text(
             orig_ext = "wav"
 
     eff_sid = (session_id or x_session_id or "").strip() or None
+    if eff_sid and utterance_id:
+        partial_transcript_gate.mark_final(eff_sid, utterance_id)
     prompt_bundle = _build_dynamic_stt_prompt_bundle_for_request(
         session_id=eff_sid,
         language=language,
     )
     dynamic_prompt = prompt_bundle["prompt"] if prompt_bundle else None
     dynamic_tokens = prompt_bundle.get("token_ids") if prompt_bundle else None
+    session_hash = _hash_session_id_for_diag(eff_sid)
+    capture_first_stt_diag = _should_log_first_stt_diag(session_hash)
+    decoder_diag: Optional[Dict[str, Any]] = {} if capture_first_stt_diag else None
 
     t_stt0 = time.perf_counter()
     stt_ctx = contextvars.copy_context()
@@ -2237,9 +2294,47 @@ async def speech_to_text(
                 language=language,
                 prompt_override=dynamic_prompt,
                 prompt_tokens_override=dynamic_tokens,
+                diag_out=decoder_diag,
             )
 
     result = await asyncio.to_thread(stt_ctx.run, _run_stt)
+
+    if capture_first_stt_diag:
+        diag_inputs = (prompt_bundle or {}).get("diagnostic_inputs") or {}
+        tiers_map = (prompt_bundle or {}).get("tiers") or {}
+        logger.info(
+            "[STT_FIRST_PREFILL_DIAG] %s",
+            json.dumps(
+                {
+                    "session_id_hash": session_hash,
+                    "session_start_screen": diag_inputs.get("session_start_screen"),
+                    "current_screen": diag_inputs.get("current_screen"),
+                    "current_page": (prompt_bundle or {}).get("current_page"),
+                    "previous_screen": diag_inputs.get("previous_screen"),
+                    "previous_page": (prompt_bundle or {}).get("previous_page"),
+                    "predicted_pages": (prompt_bundle or {}).get("predicted_pages") or [],
+                    "cart_vocab_inputs": {
+                        "count": diag_inputs.get("cart_item_count", 0),
+                        "names": diag_inputs.get("cart_item_names", []),
+                    },
+                    "clarification_inputs": {
+                        "count": diag_inputs.get("clarification_option_count", 0),
+                        "option_names": diag_inputs.get("clarification_option_names", []),
+                    },
+                    "tier_accepted_terms": tiers_map,
+                    "tier_accepted_counts": {k: len(v) for k, v in tiers_map.items()},
+                    "excluded_by_tier": (prompt_bundle or {}).get("excluded_by_tier") or {},
+                    "exclusion_reasons": (prompt_bundle or {}).get("exclusion_reasons") or {},
+                    "final_prompt": dynamic_prompt,
+                    "whisper_token_count": (prompt_bundle or {}).get("token_count", 0),
+                    "prompt_source": diag_inputs.get("prompt_source", "static" if not prompt_bundle else "dynamic"),
+                    "prompt_tokens_cached": bool((prompt_bundle or {}).get("cache_hit")),
+                    "prediction_cache_hit": bool((prompt_bundle or {}).get("prediction_cache_hit")),
+                    "decoder": decoder_diag or {},
+                },
+                ensure_ascii=False,
+            ),
+        )
 
     if result.get("success"):
         transcript = result.get("text", "")
@@ -2270,6 +2365,86 @@ async def speech_to_text(
             )
 
     return result
+
+
+@app.post("/stt/partial")
+async def partial_speech_to_text(
+    file: UploadFile = File(...),
+    language: Optional[str] = None,
+    session_id: Optional[str] = Query(None),
+    utterance_id: Optional[str] = Query(None),
+    transcript_version: Optional[int] = Query(None),
+    x_session_id: Optional[str] = Header(None, alias="X-Session-ID"),
+    raw_req: Request = None,
+):
+    """
+    Incremental partial transcription + read-only LLM prefill (max_tokens=0, cache_prompt=True).
+    Never mutates cart, order, or conversation state.
+    """
+    audio_bytes = await file.read()
+    if raw_req is not None and await raw_req.is_disconnected():
+        return {"success": False, "cancelled": True, "message": "Request cancelled."}
+    if not audio_bytes or len(audio_bytes) > 10 * 1024 * 1024:
+        return {"success": False, "message": "Invalid partial audio payload."}
+
+    eff_sid = (session_id or x_session_id or "").strip() or None
+    eff_utt = (utterance_id or "").strip() or None
+    if eff_sid and eff_utt and transcript_version is not None:
+        if partial_transcript_gate.is_superseded(eff_sid, eff_utt, transcript_version):
+            return {"success": False, "cancelled": True, "reason": "superseded"}
+
+    prompt_bundle = _build_dynamic_stt_prompt_bundle_for_request(
+        session_id=eff_sid,
+        language=language,
+    )
+    dynamic_prompt = prompt_bundle["prompt"] if prompt_bundle else None
+    dynamic_tokens = prompt_bundle.get("token_ids") if prompt_bundle else None
+
+    def _run_partial_stt():
+        return multilingual_stt_service.transcribe_partial_audio(
+            audio_bytes=audio_bytes,
+            filename="partial_audio.wav",
+            language=language,
+            prompt_override=dynamic_prompt,
+            prompt_tokens_override=dynamic_tokens,
+        )
+
+    result = await asyncio.to_thread(_run_partial_stt)
+    if not result.get("success") or not (result.get("text") or "").strip():
+        return result
+
+    prefill_res: Dict[str, Any] = {"prefilled": False, "reason": "missing_session_or_utterance"}
+    if eff_sid and eff_utt:
+        with cart_lock:
+            cur_cart = list(session_carts.get(eff_sid) or [])
+            cur_scr_entry = dict(session_screens.get(eff_sid) or {})
+        merged_ui = {"screen": cur_scr_entry.get("screen") or "home", **(cur_scr_entry.get("extra") or {})}
+        prefill_res = await asyncio.to_thread(
+            conversation_engine.prefill_partial_turn,
+            session_id=eff_sid,
+            utterance_id=eff_utt,
+            partial_transcript=result["text"],
+            transcript_version=transcript_version,
+            language_preference=language or "AUTO",
+            detected_language=result.get("detected_language"),
+            stt_metadata={
+                "detected_language": result.get("detected_language"),
+                "language_probability": result.get("language_probability"),
+                "language_detection_method": result.get("language_detection_method"),
+                "uncertain": result.get("uncertain"),
+                "model": result.get("model"),
+            },
+            avg_logprob=result.get("avg_logprob"),
+            no_speech_prob=result.get("no_speech_prob"),
+            effective_cart=cur_cart,
+            merged_ui=merged_ui,
+        )
+
+    return {
+        **result,
+        "utterance_id": eff_utt,
+        "prefill": prefill_res,
+    }
 
 
 class BargeInCheckRequest(BaseModel):

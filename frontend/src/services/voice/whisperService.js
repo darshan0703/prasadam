@@ -4,12 +4,12 @@
  * in AUTO mode, returning original transcript plus native STT language metadata.
  */
 
-import { sendAudioForTranscription } from "./conversationService";
+import { sendAudioForTranscription, sendPartialAudioForTranscription } from "./conversationService";
 import { logVoiceEvent } from "./voiceLogger";
 
 export async function sendAudioToWhisper(
   blob,
-  { language = "en", interactionId = null, signal = null } = {}
+  { language = "en", interactionId = null, utteranceId = null, signal = null } = {}
 ) {
   if (!blob || blob.size === 0) {
     return {
@@ -42,6 +42,7 @@ export async function sendAudioToWhisper(
     const result = await sendAudioForTranscription(blob, blob.type || "audio/wav", {
       language: reqLang,
       interactionId,
+      utteranceId,
       signal,
     });
     const roundTripMs =
@@ -111,5 +112,31 @@ export async function sendAudioToWhisper(
       stt_latency_ms: roundTripMs,
       error,
     };
+  }
+}
+
+export async function sendPartialAudioToWhisper(
+  blob,
+  { language = "en", utteranceId = null, transcriptVersion = null, signal = null } = {}
+) {
+  if (!blob || blob.size === 0) return { success: false };
+  const reqLang =
+    language === undefined
+      ? "en"
+      : typeof language === "string" && language.trim() && language.trim().toLowerCase() !== "auto"
+        ? language.trim()
+        : null;
+  try {
+    return await sendPartialAudioForTranscription(blob, blob.type || "audio/wav", {
+      language: reqLang,
+      utteranceId,
+      transcriptVersion,
+      signal,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      return { success: false, cancelled: true };
+    }
+    return { success: false };
   }
 }

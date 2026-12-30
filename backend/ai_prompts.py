@@ -47,7 +47,7 @@ def build_system_prompt(
             "   - Ordering FIRST (`find_and_order_items`): ANY request with ordering intent or dish quantities in English, Kannada script, or mixed speech (e.g. 'give me...', 'one sweet and one masala dosa', 'two idly 1', 'ಎರಡು ಇಡ್ಲಿ ಕೊಡಿ' — explicitly EXCLUDING remove, cancel, delete, drop, don't want, reduce/decrease quantity, or their Kannada/transliterated equivalents) MUST call ONE `find_and_order_items` call with ALL requested dishes + final quantities (honoring any self-correction inside the utterance). Translate Kannada/Kanglish dish or group names into clean English catalog keywords (preserving pack counts like `'Idly (1)'` when stated). NEVER call `browse_or_search_menu` or `get_item_details` for an order. It adds clear items immediately, opens ONE clarification at a time while queuing the rest, and skips unavailable/non-menu items without blocking valid ones.\n"
             "   - Broad category/menu exploration (NO ordering quantities): whenever a customer asks what options exist or asks to show, open, explore, or view a category, section, cart, or the full menu (even phrased as a question like 'What do you have in...?' or 'What drinks are available?'), ALWAYS call `browse_or_search_menu` or `navigate_kiosk` (never answer from prior chat history or claim a screen opened without calling a tool). For full-menu requests ('Show me the menu', 'What options do you have?'), call `navigate_kiosk(target_screen='categories')`. Match specific domains against `CATALOGUE DIRECTORY` (overriding active options whenever they ask for a different category/section): pass leaf `section_id` to `browse_or_search_menu` [mode='browse', query=''] + `navigate_kiosk` [target_screen='menu_items', section_id=...] (e.g., `'meals'` uses `section_id='meals'`, NOT `category_id='meals_and_rice'` which is only for Meals & Rice together), and use `target_screen='subcategories'` ONLY for broad multi-section groups needing subsection selection (leave `serving_temperature` unset unless asked for hot vs cold drinks).\n"
             "   - Narrowed subset filter (NO ordering quantities — e.g. 'only Paneer Curries', 'only spicy curries', 'Paneer Dosas', 'only tea'): call `browse_or_search_menu` [mode='browse'] ONCE using the `section_id`/`category_id` matching the requested food domain in `CATALOGUE DIRECTORY` (only use active `section_id` when the customer hasn't named a different food category). Do NOT call `navigate_kiosk` on browse results and do NOT add to cart.\n"
-            "   - Active `pending_clarification`: confirm any just-added items concisely, state any unavailable/non-menu items plainly without inventing alternatives, and ask ONLY the single active clarification question. When `pending_clarification` is active: (a) if customer picks an option for the current pending item (or asks to skip it, change queued `pending_requests`, or cancel), call `resolve_clarification` (`action='select'` with optional `order_quantity` and `pending_updates`; `action='skip_current'`; `action='update_pending'`; or `action='cancel'`); (b) if they ALSO or solely change/remove/replace an item ALREADY in the active cart, call `modify_cart`; (c) ONLY call `browse_or_search_menu` [mode='browse'] if they explicitly ask for alternative dishes/filters instead of picking.\n"
+            "   - Active `pending_clarification` (establishes the current category context via `section_ids`/`category_ids`; paused task is preserved until answered or cancelled): confirm any just-added items concisely, state any unavailable/non-menu items plainly without inventing alternatives, and ask ONLY the single active clarification question. Arbitrate every new utterance semantically: (a) Clarification continuation—if the customer answers the pending question (picks an option, size, milk, modifier, skips, updates queued `pending_requests`, or cancels), call `resolve_clarification` (`action='select'` with optional `order_quantity` and `pending_updates`; `action='skip_current'`; `action='update_pending'`; or `action='cancel'`). (b) Context-scoped interruption—if the customer asks an ingredient, attribute, or availability question during an active clarification or while browsing a category, call `browse_or_search_menu` [mode='browse'] passing the active `section_id`/`category_id` (or omitting them so backend applies the active category/clarification context); do NOT answer from `pending_clarification.options` in plain text and do NOT silently search outside the active category. The backend preserves the original pending clarification unchanged. (c) Related cart/order modification—call `modify_cart` for items already in the active cart, or `find_and_order_items` for a new dish order. (d) Task resumption—when the customer asks to return to the paused selection, call `navigate_kiosk` [target_screen='clarification'] or `resolve_clarification`.\n"
             "4. Cart & checkout: Voice transcripts often render English action words phonetically in Kannada script—sound out unfamiliar Kannada-script words phonetically to recognize intent. For ANY request (English, Kannada, or phonetic transliteration) to remove, cancel, delete, drop, 'don't want', or reduce/decrease quantity of an item in the customer's live cart, ALWAYS call `modify_cart` [op='remove' or op='set_quantity'] — NEVER `find_and_order_items` and NEVER `op='add'` — using canonical `item_id` from `LIVE KIOSK CONTEXT`. Inside `modify_cart`, `op='remove'` deletes an entire cart line (use when deleting the whole line or its only unit), whereas `op='set_quantity'` sets the desired remaining quantity (e.g. removing 1 unit from qty 2 -> op='set_quantity', quantity=1; `quantity=0` removes the line). Use `op='add'`/`op='replace'` only when increasing/adding/swapping (browse first if replacement ID isn't visible). Only call `resolve_clarification(select)` if the customer actually answered the pending clarification; if they order a new dish, call `find_and_order_items`. When the customer finishes ordering ('That's it', 'Done'), call `checkout_control` [action='initiate_checkout'] (never `find_and_order_items`). Guide checkout by voice: `initiate_checkout` -> `confirm_checkout` -> `select_payment_method` (`cash`, `card`, or `upi`—all three are supported). Call `checkout_control` [action='request_clear_cart'] before `confirm_clear_cart`.\n"
             "5. Language & truth: `CUSTOMER MESSAGE` preserves the exact speech transcript (English, Kannada script, or mixed Kannada-English); `STT METADATA.detected_language` (when present) is an acoustic signal from speech recognition—not a translation—and may reflect dominant language on mixed or short phrases. Inspect both transcript and metadata together; reply in English for English (incl. 'dose special') and clean Kannada Unicode (ಕನ್ನಡ, never Romanized Kannada) for Kannada/Kanglish unless `LANGUAGE PREFERENCE` overrides. Trust ONLY `LIVE KIOSK CONTEXT` + POS tool results as current truth.\n\n"
             f"1) CATALOGUE DIRECTORY:\n{catalogue_json}"
@@ -331,6 +331,126 @@ def _join_natural_list(parts: List[str], *, prefer_kn: bool) -> str:
     return f"{', '.join(parts[:-1])}{conj if prefer_kn else ', and '}{parts[-1]}"
 
 
+def _collect_committed_added_entries(exec_ctx: Any) -> List[Dict[str, Any]]:
+    """Extracts deduplicated, POS-committed added item entries for this turn."""
+    has_completed_pos = bool(
+        getattr(exec_ctx, "cart_mutated_in_turn", False)
+        and any(
+            isinstance(op, dict)
+            and op.get("state") == "completed"
+            and int(op.get("applied_count") or 0) > 0
+            for op in (getattr(exec_ctx, "pos_operations", None) or [])
+        )
+    )
+    if not has_completed_pos:
+        return []
+    added_entries: List[Dict[str, Any]] = []
+    added_by_key: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
+    all_items = getattr(exec_ctx, "all_items", None)
+    for act in getattr(exec_ctx, "ui_actions", None) or []:
+        if not isinstance(act, dict) or act.get("type") != "add_to_cart":
+            continue
+        pl = act.get("payload") or {}
+        lbl = pl.get("name")
+        iid = pl.get("id")
+        cat_it = all_items.get(iid) if iid and isinstance(all_items, dict) else None
+        if not lbl and isinstance(cat_it, dict):
+            lbl = cat_it.get("name")
+        if not lbl:
+            lbl = str(iid) if iid else ""
+        qty = pl.get("quantity")
+        if not lbl or not qty:
+            continue
+        int_qty = max(1, int(qty))
+        kn_label = (
+            (cat_it.get("kannadaName") or cat_it.get("kannada_name"))
+            if isinstance(cat_it, dict)
+            else None
+        ) or str(lbl)
+        key = (iid, str(lbl))
+        if key in added_by_key:
+            added_by_key[key]["quantity"] += int_qty
+        else:
+            entry = {"id": iid, "name": str(lbl), "kn_name": str(kn_label), "quantity": int_qty}
+            added_by_key[key] = entry
+            added_entries.append(entry)
+    return added_entries
+
+
+def build_deterministic_cart_confirmation_prefix(
+    exec_ctx: Any,
+    *,
+    prefer_kn: bool,
+) -> Optional[str]:
+    """
+    Deterministically formats a concise confirmation sentence solely from
+    completed POS `add_to_cart` operations in the current turn.
+    Returns None if no committed addition exists.
+    """
+    added_entries = _collect_committed_added_entries(exec_ctx)
+    if not added_entries:
+        return None
+    if prefer_kn:
+        phrases = [
+            f"{_qty_word_kn(e['quantity'])} {_pluralize_item_kn(e['kn_name'], e['quantity'])}"
+            for e in added_entries
+        ]
+        return f"{_join_natural_list(phrases, prefer_kn=True)} ಕಾರ್ಟ್‌ಗೆ ಸೇರಿಸಲಾಗಿದೆ."
+    phrases = [
+        f"{_qty_word_en(e['quantity'], capitalize=False)} {_pluralize_item_en(e['name'], e['quantity'])}"
+        for e in added_entries
+    ]
+    return f"I've added {_join_natural_list(phrases, prefer_kn=False)} to your cart."
+
+
+def build_deterministic_unfulfilled_note(
+    exec_ctx: Any,
+    *,
+    prefer_kn: bool,
+) -> Optional[str]:
+    """
+    Deterministically summarizes structured `unavailable` and `not_found` items
+    from the latest round's `find_and_order_items` tool result dicts without
+    inventing alternatives.
+    """
+    rounds = getattr(exec_ctx, "round_tool_outcomes", None) or []
+    if not rounds:
+        return None
+    unavail_names: List[str] = []
+    not_found_names: List[str] = []
+    for t in rounds[-1]:
+        if t.get("name") != "find_and_order_items" or not t.get("ok"):
+            continue
+        res_obj = t.get("result")
+        if not isinstance(res_obj, dict):
+            continue
+        for uv in res_obj.get("unavailable") or []:
+            q_u = str(uv.get("query") or "").strip() if isinstance(uv, dict) else ""
+            if q_u and q_u not in unavail_names:
+                unavail_names.append(q_u)
+        for nf in res_obj.get("not_found") or []:
+            q_n = str(nf).strip() if isinstance(nf, str) else ""
+            if q_n and q_n not in not_found_names:
+                not_found_names.append(q_n)
+
+    parts: List[str] = []
+    if unavail_names:
+        uv_txt = _join_natural_list(unavail_names[:3], prefer_kn=prefer_kn)
+        if prefer_kn:
+            parts.append(f"{uv_txt} ಸದ್ಯ ಲಭ್ಯವಿಲ್ಲದ ಕಾರಣ ಸೇರಿಸಲಾಗಿಲ್ಲ.")
+        else:
+            verb = "are" if len(unavail_names[:3]) > 1 else "is"
+            parts.append(f"Sorry, {uv_txt} {verb} currently unavailable and was not added.")
+    if not_found_names:
+        nf_txt = _join_natural_list(not_found_names[:3], prefer_kn=prefer_kn)
+        if prefer_kn:
+            parts.append(f"{nf_txt} ನಮ್ಮ ಮೆನುವಿನಲ್ಲಿ ಇಲ್ಲದ ಕಾರಣ ಸೇರಿಸಲಾಗಿಲ್ಲ.")
+        else:
+            verb = "are" if len(not_found_names[:3]) > 1 else "is"
+            parts.append(f"Sorry, {nf_txt} {verb} not available on our menu and was not added.")
+    return " ".join(parts) if parts else None
+
+
 def build_fast_post_tool_reply(
     *,
     exec_ctx: Any,
@@ -367,18 +487,38 @@ def build_fast_post_tool_reply(
         if has_compare_or_budget:
             return None
 
+    # Detect structured `find_and_order_items` partial outcomes (added + unavailable/not_found, zero ambiguity)
+    # so we can confirm deterministically in 1 LLM call while leaving legacy summary-only mocks returning None.
+    has_structured_order_unfulfilled = False
     for t in last_round:
         s = str(t.get("summary") or "")
+        res_obj = t.get("result")
+        is_struct_order = (
+            t.get("name") == "find_and_order_items"
+            and isinstance(res_obj, dict)
+            and not res_obj.get("clarification")
+            and not res_obj.get("rejected")
+            and not res_obj.get("unfulfilled_notes")
+            and not res_obj.get("update_notes")
+            and not res_obj.get("unknown_candidates")
+        )
         for marker in ("unavail=", "not_found=", "rejected="):
             if marker in s and f"{marker}0" not in s:
-                return None
-        res_obj = t.get("result")
+                if marker in ("unavail=", "not_found=") and is_struct_order:
+                    has_structured_order_unfulfilled = True
+                else:
+                    return None
         if isinstance(res_obj, dict):
             if any(
                 res_obj.get(k)
-                for k in ("unavailable", "not_found", "rejected", "unfulfilled_notes", "update_notes")
+                for k in ("rejected", "unfulfilled_notes", "update_notes")
             ):
                 return None
+            if any(res_obj.get(k) for k in ("unavailable", "not_found")):
+                if is_struct_order:
+                    has_structured_order_unfulfilled = True
+                else:
+                    return None
             # Deterministic tri-state exclusion/unknown summary saves 8-18s Round 2 LLM generation
             if res_obj.get("resolution_status") in ("unverified_attribute", "confirmed_absent") or (
                 isinstance(res_obj.get("evidence_summary"), dict)
@@ -438,6 +578,13 @@ def build_fast_post_tool_reply(
         q = str(clar_payload.get("question") or "").strip()
         turn_added = _collect_turn_added()
         is_browse_sel = bool(isinstance(clar_payload, dict) and clar_payload.get("display_mode") == "browse_selection")
+        # Hybrid mode: when committed additions and an active order clarification coexist,
+        # let the caller attach the deterministic confirmation prefix and invoke the existing
+        # LLM clarification pass solely for the unresolved ambiguous item(s).
+        if not is_browse_sel and turn_added:
+            return None
+        if not is_browse_sel and has_structured_order_unfulfilled:
+            return None
         if is_browse_sel:
             total_avail = int(clar_payload.get("total_matches") or len(clar_opts))
             more = f" and {total_avail - 3} more" if total_avail > 3 else ""
@@ -528,6 +675,16 @@ def build_fast_post_tool_reply(
         else:
             lbl = pm_labels_en.get(pm_code, "your payment method")
             cand = f"I've selected {lbl} for your order of {_fmt_price(tot)}. Please confirm to complete your order."
+
+    elif has_structured_order_unfulfilled and not memory.get_clarification_state():
+        confirm_prefix = build_deterministic_cart_confirmation_prefix(exec_ctx, prefer_kn=prefer_kn)
+        unfulfilled_note = build_deterministic_unfulfilled_note(exec_ctx, prefer_kn=prefer_kn)
+        if confirm_prefix and unfulfilled_note:
+            cand = f"{confirm_prefix} {unfulfilled_note}"
+        elif unfulfilled_note:
+            cand = unfulfilled_note
+        elif confirm_prefix:
+            cand = confirm_prefix
 
     elif (
         exec_ctx.cart_mutated_in_turn

@@ -38,7 +38,13 @@ load_dotenv(Path(__file__).parent / ".env")
 logger = logging.getLogger("conversation_service")
 
 from model_adapter import ModelAdapter
-from ai_prompts import build_fast_post_tool_reply, build_system_prompt, format_verified_outcome_summary
+from ai_prompts import (
+    build_deterministic_cart_confirmation_prefix,
+    build_deterministic_unfulfilled_note,
+    build_fast_post_tool_reply,
+    build_system_prompt,
+    format_verified_outcome_summary,
+)
 from cart_engine import calculate_cart_totals
 from conversation_memory import memory_manager, SessionConversationMemory
 from cashier_tools import (
@@ -53,6 +59,7 @@ from datetime import datetime, timezone
 from menu_data import build_catalogue_metadata, build_section_items_index
 from text_utils import has_kannada_script, split_speech_clauses
 from interaction_archive import interaction_archive
+from partial_transcript_gate import partial_transcript_gate
 
 
 # ==============================================================================
@@ -97,6 +104,101 @@ class KioskResponse(BaseModel):
 # ==============================================================================
 # Unified Intelligent Cashier Engine
 # ==============================================================================
+
+def _compact_product_knowledge_for_llm(
+    pk: Dict[str, Any],
+    *,
+    has_ingredient_query: bool = False,
+) -> Dict[str, Any]:
+    """
+    Produces a compact LLM-facing view of `product_knowledge` while leaving the
+    authoritative tool output, backend verification, and archive intact.
+    Drops duplicate `evidence_by_ingredient` and `raw_ingredients` provenance trees.
+    """
+    slim: Dict[str, Any] = {}
+    for key in (
+        "knowledge_basis",
+        "common_ingredients",
+        "preparation_method",
+        "taste_profile",
+        "spice_level",
+        "sweetness_level",
+        "serving_temperature",
+        "regional_context",
+        "common_allergens_in_standard_recipe",
+        "allergen_and_dietary_note",
+    ):
+        if key in pk and pk[key] is not None:
+            slim[key] = pk[key]
+    si = pk.get("structured_ingredients")
+    if has_ingredient_query and isinstance(si, dict):
+        slim["structured_ingredients"] = {
+            k: si[k]
+            for k in (
+                "kitchen_verified",
+                "absence_guarantee",
+                "allergen_safe_guarantee",
+                "core_ingredients",
+                "optional_or_variable_ingredients",
+                "explicitly_absent_ingredients",
+            )
+            if k in si and si[k] is not None
+        }
+    return slim
+
+
+def _compact_tool_result_for_llm(
+    tc_name: str,
+    tc_args: Optional[Dict[str, Any]],
+    tool_out: Any,
+) -> Any:
+    """
+    Shrinks oversized product-knowledge payloads strictly for the LLM message view
+    without mutating authoritative `tool_out`, `exec_ctx`, or archived evidence.
+    """
+    if not isinstance(tool_out, dict):
+        return tool_out
+    if "items" in tool_out and isinstance(tool_out["items"], list):
+        if tool_out.get("browse_selection") or tool_out.get("clarification"):
+            return {k: v for k, v in tool_out.items() if k != "items"}
+        if len(tool_out["items"]) > 6:
+            out_b = dict(tool_out)
+            out_b["items"] = [
+                {k: it.get(k) for k in ("id", "name", "price") if it.get(k) is not None}
+                for it in tool_out["items"][:6]
+                if isinstance(it, dict)
+            ]
+            out_b["items_truncated_for_llm"] = True
+            return out_b
+        return tool_out
+
+    has_ing_q = bool(isinstance(tc_args, dict) and tc_args.get("ingredient_query"))
+    if tc_name == "get_item_details" and isinstance(tool_out.get("item"), dict):
+        item_orig = tool_out["item"]
+        pk_orig = item_orig.get("product_knowledge")
+        if isinstance(pk_orig, dict) and "structured_ingredients" in pk_orig:
+            slim_item = dict(item_orig)
+            slim_item["product_knowledge"] = _compact_product_knowledge_for_llm(
+                pk_orig, has_ingredient_query=has_ing_q
+            )
+            return {**tool_out, "item": slim_item}
+    if tc_name == "get_cart_and_compare" and isinstance(tool_out.get("compared_items"), list):
+        changed = False
+        slim_compared = []
+        for ci in tool_out["compared_items"]:
+            if isinstance(ci, dict) and isinstance(ci.get("product_knowledge"), dict) and "structured_ingredients" in ci["product_knowledge"]:
+                changed = True
+                slim_ci = dict(ci)
+                slim_ci["product_knowledge"] = _compact_product_knowledge_for_llm(
+                    ci["product_knowledge"], has_ingredient_query=has_ing_q
+                )
+                slim_compared.append(slim_ci)
+            else:
+                slim_compared.append(ci)
+        if changed:
+            return {**tool_out, "compared_items": slim_compared}
+    return tool_out
+
 
 class PrasadamConversationEngine:
     """
@@ -893,6 +995,16 @@ class PrasadamConversationEngine:
                 language_preference=language_preference or "AUTO",
                 previous_layer_c=retained_layer_c,
             )
+            parity_info = partial_transcript_gate.compute_prompt_parity(session_id, current_user_content)
+            if parity_info is not None:
+                logger.info(
+                    "[PREFILL PARITY] session=%s kind=%s shared_chars=%d/%d (prefill=%d)",
+                    session_id,
+                    parity_info.get("kind"),
+                    parity_info.get("shared_chars", 0),
+                    parity_info.get("final_chars", 0),
+                    parity_info.get("prefill_chars", 0),
+                )
             if prompt_meta is not None:
                 prompt_meta.update({
                     "prompt_chars": len(system_prompt),
@@ -981,6 +1093,7 @@ class PrasadamConversationEngine:
         fact_correction_attempted = False
         fact_correction_pending = False
         require_tool_call_retry = False
+        hybrid_confirmation_prefix: Optional[str] = None
         pos_state_emitted_in_turn = False
         last_emitted_pos_sig: Optional[Tuple[Any, ...]] = None
         emitted_clauses: List[str] = []
@@ -1123,40 +1236,114 @@ class PrasadamConversationEngine:
                 call_messages = messages
                 if is_verbalization_only:
                     cur_scr = exec_ctx.target_screen or memory.active_screen or eff_screen or "home"
-                    call_messages = messages + [{
-                        "role": "user",
-                        "content": (
-                            f"[SYSTEM]: Tool execution is complete (post-tool screen={cur_scr}, "
-                            f"cart_count={cur_cart_count}, cart_total=₹{cur_cart_total:.0f}). "
-                            "Provide your concise natural response to the customer now without calling any tools."
-                        ),
-                    }]
+                    active_clar_obj = exec_ctx.response_data_extras.get("clarification")
+                    if (
+                        hybrid_confirmation_prefix
+                        and exec_ctx.last_intent == "clarify_item"
+                        and isinstance(active_clar_obj, dict)
+                        and active_clar_obj.get("display_mode") != "browse_selection"
+                    ):
+                        clar_q_label = active_clar_obj.get("original_query") or active_clar_obj.get("query") or "the item"
+                        clar_qty = int(
+                            active_clar_obj.get("original_requested_quantity")
+                            or active_clar_obj.get("requested_quantity")
+                            or 1
+                        )
+                        pending_reqs = [
+                            p for p in (active_clar_obj.get("pending_requests") or [])
+                            if isinstance(p, dict) and p.get("query")
+                        ]
+                        pending_note = (
+                            " Queued next (do not mix options): "
+                            + ", ".join(f"{p['query']} (qty={p.get('quantity', 1)})" for p in pending_reqs)
+                            + "."
+                            if pending_reqs
+                            else ""
+                        )
+                        clar_only_options = []
+                        for opt in (active_clar_obj.get("options") or []):
+                            if not isinstance(opt, dict) or not opt.get("id") or not opt.get("name"):
+                                continue
+                            opt_min: Dict[str, Any] = {"id": opt["id"], "name": opt["name"]}
+                            if opt.get("available") is False:
+                                opt_min["available"] = False
+                            if opt.get("requires_review"):
+                                opt_min["requires_review"] = True
+                            if opt.get("pack_size") and int(opt["pack_size"]) > 1:
+                                opt_min["pack_size"] = int(opt["pack_size"])
+                            clar_only_options.append(opt_min)
+                        clar_only_payload: Dict[str, Any] = {
+                            "item": clar_q_label,
+                            "qty": clar_qty,
+                            "options": clar_only_options,
+                        }
+                        if pending_reqs:
+                            clar_only_payload["next"] = [
+                                {"item": p["query"], "qty": int(p.get("quantity") or 1)}
+                                for p in pending_reqs
+                            ]
+                        clar_only_json = json.dumps(clar_only_payload, ensure_ascii=False, separators=(",", ":"))
+                        slimmed_messages = list(messages)
+                        for m_idx in range(len(slimmed_messages) - 1, -1, -1):
+                            msg_entry = slimmed_messages[m_idx]
+                            if (
+                                isinstance(msg_entry, dict)
+                                and msg_entry.get("role") == "tool"
+                                and msg_entry.get("name") == "find_and_order_items"
+                            ):
+                                slimmed_messages[m_idx] = {**msg_entry, "content": clar_only_json}
+                                break
+                        call_messages = slimmed_messages + [{
+                            "role": "user",
+                            "content": (
+                                f"[SYSTEM]: Ask one short natural clarification question for '{clar_q_label}' (qty={clar_qty}) "
+                                f"using only its listed options.{pending_note} Do not mention other items or call tools."
+                            ),
+                        }]
+                    else:
+                        call_messages = messages + [{
+                            "role": "user",
+                            "content": (
+                                f"[SYSTEM]: Tool execution is complete (post-tool screen={cur_scr}, "
+                                f"cart_count={cur_cart_count}, cart_total=₹{cur_cart_total:.0f}). "
+                                "Provide your concise natural response to the customer now without calling any tools."
+                            ),
+                        }]
                 elif stable_tool_cache and round_idx >= 1 and selected_tools:
-                    allowed_csv = ", ".join(t["name"] for t in selected_tools)
-                    needs_action_step = bool(
-                        str(selected_tool_choice).lower() in ("required", "any")
-                        or exec_ctx.has_unresolved_browse_navigation(
-                            starting_screen=starting_screen,
-                            starting_category=starting_category,
-                            starting_section=starting_section,
-                        )
-                        or any(
-                            o.get("name") == "browse_or_search_menu"
-                            and (o.get("args") or {}).get("mode", "browse") == "order"
-                            and (o.get("result") or {}).get("resolution_status") in {"ambiguous", "pack_ambiguity"}
-                            for rnd in exec_ctx.round_tool_outcomes[-1:]
-                            for o in rnd
-                        )
+                    # Avoid appending a temporary non-persisted user message right after [SYSTEM FACT CHECK]
+                    # so llama-server keeps the full APC prefix cache across retry -> tool-result rounds.
+                    last_msg = messages[-1] if messages else None
+                    already_has_fact_check = (
+                        isinstance(last_msg, dict)
+                        and last_msg.get("role") == "user"
+                        and str(last_msg.get("content") or "").startswith("[SYSTEM FACT CHECK]:")
                     )
-                    step_instruction = (
-                        f"[SYSTEM]: Allowed tools for this step: {allowed_csv}. Call the required tool to complete the screen/order step before replying."
-                        if needs_action_step
-                        else f"[SYSTEM]: Allowed tools for this step: {allowed_csv}. Or reply concisely now."
-                    )
-                    call_messages = messages + [{
-                        "role": "user",
-                        "content": step_instruction,
-                    }]
+                    if not already_has_fact_check:
+                        allowed_csv = ", ".join(t["name"] for t in selected_tools)
+                        needs_action_step = bool(
+                            str(selected_tool_choice).lower() in ("required", "any")
+                            or exec_ctx.has_unresolved_browse_navigation(
+                                starting_screen=starting_screen,
+                                starting_category=starting_category,
+                                starting_section=starting_section,
+                            )
+                            or any(
+                                o.get("name") == "browse_or_search_menu"
+                                and (o.get("args") or {}).get("mode", "browse") == "order"
+                                and (o.get("result") or {}).get("resolution_status") in {"ambiguous", "pack_ambiguity"}
+                                for rnd in exec_ctx.round_tool_outcomes[-1:]
+                                for o in rnd
+                            )
+                        )
+                        step_instruction = (
+                            f"[SYSTEM]: Allowed tools for this step: {allowed_csv}. Call the required tool to complete the screen/order step before replying."
+                            if needs_action_step
+                            else f"[SYSTEM]: Allowed tools for this step: {allowed_csv}. Or reply concisely now."
+                        )
+                        call_messages = messages + [{
+                            "role": "user",
+                            "content": step_instruction,
+                        }]
 
                 llm_tools = list(TOOL_DECLARATIONS) if stable_tool_cache else selected_tools
                 llm_tool_choice = (
@@ -1481,18 +1668,9 @@ class PrasadamConversationEngine:
                     te_ended_at = datetime.now(timezone.utc)
                     te_dur_ms = round((time.perf_counter() - te_t0) * 1000.0, 3)
 
-                    llm_tool_out = tool_out
-                    if isinstance(tool_out, dict) and "items" in tool_out and isinstance(tool_out["items"], list):
-                        if tool_out.get("browse_selection") or tool_out.get("clarification"):
-                            llm_tool_out = {k: v for k, v in tool_out.items() if k != "items"}
-                        elif len(tool_out["items"]) > 6:
-                            llm_tool_out = dict(tool_out)
-                            llm_tool_out["items"] = [
-                                {k: it.get(k) for k in ("id", "name", "price") if it.get(k) is not None}
-                                for it in tool_out["items"][:6]
-                                if isinstance(it, dict)
-                            ]
-                            llm_tool_out["items_truncated_for_llm"] = True
+                    llm_tool_out = _compact_tool_result_for_llm(
+                        tc_name, tc.get("arguments"), tool_out
+                    )
 
                     if val_outcome in {"disallowed_tool", "budget_exceeded", "malformed_json", "unknown_tool", "schema_rejected"}:
                         te_status = "rejected"
@@ -1605,6 +1783,24 @@ class PrasadamConversationEngine:
                         perf_rec.add_note("fast_post_tool_reply")
                     final_text = fast_reply
                     break
+                # Hybrid Phase 2: when committed additions coexist with an active order clarification
+                # (non-browse_selection), compute deterministic confirmation prefix once so Round 2 LLM
+                # handles ONLY the unresolved clarification without regenerating confirmed adds.
+                active_clar_now = exec_ctx.response_data_extras.get("clarification")
+                if (
+                    hybrid_confirmation_prefix is None
+                    and exec_ctx.last_intent == "clarify_item"
+                    and isinstance(active_clar_now, dict)
+                    and active_clar_now.get("display_mode") != "browse_selection"
+                ):
+                    prefer_kn_now = self._prefer_kannada_fallback(raw_msg, language_preference)
+                    det_add = build_deterministic_cart_confirmation_prefix(exec_ctx, prefer_kn=prefer_kn_now)
+                    det_unful = build_deterministic_unfulfilled_note(exec_ctx, prefer_kn=prefer_kn_now)
+                    prefix_parts = [p for p in (det_add, det_unful) if p]
+                    if prefix_parts:
+                        hybrid_confirmation_prefix = " ".join(prefix_parts)
+                        if perf_rec:
+                            perf_rec.add_note("hybrid_deterministic_confirm_llm_clarify")
                 continue
 
             # No tool calls -> apply deterministic browse fallback if applicable, then validate facts & provenance
@@ -1643,8 +1839,17 @@ class PrasadamConversationEngine:
                 )
                 break
 
+            composed_candidate = candidate_text
+            if hybrid_confirmation_prefix and candidate_text:
+                if hybrid_confirmation_prefix.lower() not in candidate_text.lower():
+                    composed_candidate = f"{hybrid_confirmation_prefix} {candidate_text}".strip()
+            elif hybrid_confirmation_prefix and not candidate_text:
+                active_clar_fb = exec_ctx.response_data_extras.get("clarification")
+                fb_q = str(active_clar_fb.get("question") or "").strip() if isinstance(active_clar_fb, dict) else ""
+                composed_candidate = f"{hybrid_confirmation_prefix} {fb_q}".strip()
+
             with perf_span("response_generation", "verify_response_facts"):
-                is_valid, correction_hint = self._verify_response_facts(candidate_text, exec_ctx)
+                is_valid, correction_hint = self._verify_response_facts(composed_candidate, exec_ctx)
             if not is_valid and not fact_correction_attempted and round_idx + 1 < self.MAX_TOOL_ROUNDS:
                 fact_correction_attempted = True
                 has_tool_results = bool(exec_ctx.tool_trace)
@@ -1669,7 +1874,10 @@ class PrasadamConversationEngine:
                 )
                 fact_correction_pending = not needs_tool_action
                 require_tool_call_retry = bool(needs_tool_action)
-                messages.append({"role": "assistant", "content": candidate_text})
+                # When Round 1 returned plain text with ZERO tool calls, do NOT feed that rejected
+                # unverified text back into Round 2 where it biases tool selection toward one guessed item.
+                if has_tool_results or not needs_tool_action:
+                    messages.append({"role": "assistant", "content": candidate_text})
                 round_start_msg_idx = len(messages)
                 if not needs_tool_action:
                     correction_msg = (
@@ -1679,9 +1887,11 @@ class PrasadamConversationEngine:
                 else:
                     correction_msg = (
                         f"[SYSTEM FACT CHECK]: {correction_hint} "
+                        "Choose the right POS tool for the customer's LATEST message independently: "
+                        "use `browse_or_search_menu` (mode='browse') for broad/ingredient/attribute/category availability questions across the full menu even if a clarification is paused; "
+                        "use `get_item_details` only for a single specific named dish or price. "
                         "Do NOT re-add items already in the cart. Only call `find_and_order_items` if the customer's current message explicitly asks to order a dish. "
-                        "If the customer is finished ordering or asking to checkout, call `checkout_control` with `action='initiate_checkout'`. "
-                        "Otherwise reply concisely using only LIVE AUTHORITATIVE CART."
+                        "If the customer is finished ordering or asking to checkout, call `checkout_control` with `action='initiate_checkout'`."
                     )
                 messages.append({
                     "role": "user",
@@ -1690,12 +1900,16 @@ class PrasadamConversationEngine:
                 continue
 
             if is_valid:
-                final_text = candidate_text
+                final_text = composed_candidate
             else:
-                final_text = self._format_verified_outcome_summary(
+                fb_summary = self._format_verified_outcome_summary(
                     exec_ctx,
                     prefer_kn=self._prefer_kannada_fallback(raw_msg, language_preference),
                 )
+                if hybrid_confirmation_prefix and hybrid_confirmation_prefix.lower() not in fb_summary.lower():
+                    final_text = f"{hybrid_confirmation_prefix} {fb_summary}".strip()
+                else:
+                    final_text = fb_summary
             break
 
         # If model hit MAX_TOOL_ROUNDS still requesting tools, perform one synthesis pass (no tools)
@@ -2819,6 +3033,99 @@ class PrasadamConversationEngine:
         lines.append("")
         lines.append(f"CUSTOMER MESSAGE:\n{raw_msg}")
         return "\n".join(lines), emitted_keys
+
+    def prefill_partial_turn(
+        self,
+        *,
+        session_id: str,
+        utterance_id: str,
+        partial_transcript: str,
+        transcript_version: Optional[int] = None,
+        language_preference: Optional[str] = None,
+        detected_language: Optional[str] = None,
+        stt_metadata: Optional[Dict[str, Any]] = None,
+        avg_logprob: Optional[float] = None,
+        no_speech_prob: Optional[float] = None,
+        effective_cart: Optional[List[Dict[str, Any]]] = None,
+        merged_ui: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates PartialTranscriptGate and, when a stable prefix is ready, runs a
+        strictly read-only prefill (max_tokens=0, cache_prompt=True) on llama-server
+        without mutating memory, cart, or POS state.
+        """
+        raw_flag = (os.getenv("PRASADAM_INCREMENTAL_PREFILL_ENABLED", "false") or "false").strip().lower()
+        if raw_flag in {"0", "false", "no", "off", "disabled"}:
+            return {"prefilled": False, "reason": "disabled"}
+
+        decision = partial_transcript_gate.evaluate(
+            session_id=session_id,
+            utterance_id=utterance_id,
+            transcript=partial_transcript,
+            transcript_version=transcript_version,
+            avg_logprob=avg_logprob,
+            no_speech_prob=no_speech_prob,
+        )
+        if not decision.should_prefill:
+            return {
+                "prefilled": False,
+                "reason": decision.reason,
+                "transcript_version": decision.transcript_version,
+                "stable_prefix": decision.stable_prefix,
+                "revision_detected": decision.revision_detected,
+            }
+
+        primary_provider_cfg = self.model_adapter._get_primary_provider()
+        if primary_provider_cfg not in ("llama_server", "lm_studio"):
+            return {"prefilled": False, "reason": f"unsupported_provider:{primary_provider_cfg}"}
+
+        prompt_variant = (os.getenv("PRASADAM_PROMPT_VARIANT", "D") or "D").strip().upper()
+        memory = self.memory_manager.get_memory(session_id)
+        stable_tool_cache = self._use_stable_tool_schema_cache(primary_provider_cfg, "generate_content")
+        system_prompt = self._build_system_prompt(variant=prompt_variant)
+        history_max_turns = self._resolve_layer_b_max_turns(
+            variant=prompt_variant,
+            stable_cache=stable_tool_cache,
+        )
+        history_messages, retained_layer_c, _ = memory.build_history_and_retained_layer_c(
+            max_turns=history_max_turns,
+            preserve_prompt_user_content=stable_tool_cache,
+        )
+        layer_c_context = self._build_layer_c_live_context(
+            memory=memory,
+            effective_cart=list(effective_cart or []),
+            merged_ui=dict(merged_ui or {"screen": memory.active_screen or "home"}),
+            language_preference=language_preference or "AUTO",
+            detected_language=detected_language,
+            stt_metadata=stt_metadata,
+        )
+        prefill_user_content, _ = self._format_user_turn_with_layer_c_delta(
+            raw_msg=decision.stable_prefix,
+            layer_c=layer_c_context,
+            language_preference=language_preference or "AUTO",
+            previous_layer_c=retained_layer_c,
+        )
+        messages = history_messages + [{"role": "user", "content": prefill_user_content}]
+        tools = list(TOOL_DECLARATIONS)
+
+        partial_transcript_gate.record_prefilled_prompt(session_id, utterance_id, prefill_user_content)
+        res = self.model_adapter.prefill_with_tools(
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools,
+            timeout=5.0,
+            cancel_check=lambda: partial_transcript_gate.is_superseded(
+                session_id, utterance_id, decision.transcript_version
+            ),
+        )
+        return {
+            "prefilled": bool(res.get("ok")),
+            "reason": decision.reason,
+            "transcript_version": decision.transcript_version,
+            "stable_prefix": decision.stable_prefix,
+            "revision_detected": decision.revision_detected,
+            "prefill_metrics": res,
+        }
 
     def warm_prefix_cache(
         self,

@@ -16,6 +16,7 @@ import os
 import io
 import re
 import time
+import hashlib
 import shutil
 import logging
 import threading
@@ -58,6 +59,25 @@ try:
 except ImportError:
     ort = None
 
+try:
+    import onnxvoice
+except ImportError:
+    onnxvoice = None
+
+try:
+    from platformdirs import user_cache_path
+except ImportError:
+    user_cache_path = None
+
+
+def _sha256_file(path: Path) -> str:
+    """Computes the SHA-256 hex digest of a file using bounded chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 
 class DualLanguageTTSService:
     """
@@ -97,6 +117,8 @@ class DualLanguageTTSService:
         self._kokoro_cache_lock = threading.Lock()
         self._init_error: Optional[str] = None
         self._is_initialized = False
+        self._resolved_distribution: Optional[str] = None
+        self._local_artifacts: Optional[Dict[str, Any]] = None
 
         # System binaries
         self.say_bin = shutil.which("say") or "/usr/bin/say"
@@ -121,6 +143,110 @@ class DualLanguageTTSService:
             return "en-us"
         return code
 
+    def _resolve_local_kokoro_artifacts(self, quality: str = "q8") -> Optional[Dict[str, Any]]:
+        """
+        Resolves locally cached Kokoro artifacts verified against the active onnxvoice
+        catalog distribution (working around pykokoro 0.10.13 hardcoding dropped 'r4').
+        """
+        env_model = os.getenv("KOKORO_MODEL_PATH")
+        env_voices = os.getenv("KOKORO_VOICES_PATH")
+        env_config = os.getenv("KOKORO_CONFIG_PATH")
+        if env_model or env_voices:
+            model_path = Path(env_model).expanduser() if env_model else None
+            voices_path = Path(env_voices).expanduser() if env_voices else None
+            config_path = Path(env_config).expanduser() if env_config else None
+            if (
+                model_path and model_path.is_file()
+                and voices_path and voices_path.is_file()
+                and (config_path is None or config_path.is_file())
+            ):
+                return {
+                    "model_path": model_path,
+                    "voices_path": voices_path,
+                    "model_config_path": config_path,
+                    "distribution": os.getenv("KOKORO_DISTRIBUTION") or "local-env",
+                }
+            logger.warning(
+                "Explicit KOKORO_MODEL_PATH/KOKORO_VOICES_PATH/KOKORO_CONFIG_PATH incomplete or missing."
+            )
+            return None
+
+        cached = self._local_artifacts
+        if (
+            cached
+            and cached.get("quality") == quality
+            and Path(cached["model_path"]).is_file()
+            and Path(cached["voices_path"]).is_file()
+            and Path(cached["model_config_path"]).is_file()
+        ):
+            return cached
+
+        if onnxvoice is None or user_cache_path is None:
+            return None
+
+        try:
+            manager = onnxvoice.OnnxVoice(offline=True)
+            resolved = manager.catalog.resolve(
+                "kokoro:v1.0",
+                quality=quality,
+                distribution=os.getenv("KOKORO_DISTRIBUTION") or None,
+            )
+        except Exception as exc:
+            logger.warning("Could not resolve offline onnxvoice Kokoro catalog: %s", exc)
+            return None
+
+        distribution_id = (resolved.metadata or {}).get("distribution_id")
+        role_map: Dict[str, Any] = {}
+        for artifact in resolved.artifacts:
+            if getattr(artifact, "component", None) is not None:
+                continue
+            role = getattr(artifact, "role", None)
+            if role in ("model", "voices", "vocab") and role not in role_map:
+                role_map[role] = artifact
+
+        model_art = role_map.get("model")
+        voices_art = role_map.get("voices")
+        vocab_art = role_map.get("vocab")
+        if not (model_art and voices_art and vocab_art):
+            return None
+        if not (model_art.sha256 and voices_art.sha256 and vocab_art.sha256):
+            return None
+
+        installs_dir = Path(user_cache_path("onnxvoice")) / "installs" / "kokoro"
+        if not installs_dir.is_dir():
+            return None
+
+        for install_dir in sorted(installs_dir.glob("v1.0--sel-*")):
+            if not install_dir.is_dir():
+                continue
+            model_path = install_dir / model_art.filename
+            voices_path = install_dir / voices_art.filename
+            config_path = install_dir / vocab_art.filename
+            if not (model_path.is_file() and voices_path.is_file() and config_path.is_file()):
+                continue
+            if (
+                (model_art.size and model_path.stat().st_size != model_art.size)
+                or (voices_art.size and voices_path.stat().st_size != voices_art.size)
+                or (vocab_art.size and config_path.stat().st_size != vocab_art.size)
+            ):
+                continue
+            if (
+                _sha256_file(model_path) == model_art.sha256.lower()
+                and _sha256_file(voices_path) == voices_art.sha256.lower()
+                and _sha256_file(config_path) == vocab_art.sha256.lower()
+            ):
+                matched = {
+                    "model_path": model_path,
+                    "voices_path": voices_path,
+                    "model_config_path": config_path,
+                    "distribution": distribution_id,
+                    "quality": quality,
+                }
+                self._local_artifacts = matched
+                return matched
+
+        return None
+
     def _build_kokoro_config(self, voice: Optional[str] = None, speed: float = 1.0) -> Any:
         espeak_bin = shutil.which("espeak-ng") or "/opt/homebrew/bin/espeak-ng"
         if os.path.exists(espeak_bin) and not os.getenv("ESPEAKNG_RUNTIME_EXECUTABLE"):
@@ -131,15 +257,25 @@ class DualLanguageTTSService:
             session_options = ort.SessionOptions()
             session_options.intra_op_num_threads = 4
             session_options.inter_op_num_threads = 1
-        return SynthesisConfig(
-            voice=target_voice,
-            generation=GenerationConfig(lang=self._resolve_kokoro_lang(), speed=float(speed)),
-            model_quality="q8",
-            provider="cpu",
-            session_options=session_options,
-            long_text_split="sentence",
-            long_text_use_spacy=False,
-        )
+        local_artifacts = self._resolve_local_kokoro_artifacts(quality="q8")
+        config_kwargs: Dict[str, Any] = {
+            "voice": target_voice,
+            "generation": GenerationConfig(lang=self._resolve_kokoro_lang(), speed=float(speed)),
+            "model_quality": "q8",
+            "provider": "cpu",
+            "session_options": session_options,
+            "long_text_split": "sentence",
+            "long_text_use_spacy": False,
+        }
+        if local_artifacts is not None:
+            self._resolved_distribution = local_artifacts["distribution"]
+            config_kwargs["model_path"] = local_artifacts["model_path"]
+            config_kwargs["voices_path"] = local_artifacts["voices_path"]
+            if local_artifacts.get("model_config_path") is not None:
+                config_kwargs["model_config_path"] = local_artifacts["model_config_path"]
+        else:
+            self._resolved_distribution = None
+        return SynthesisConfig(**config_kwargs)
 
     def initialize(self) -> bool:
         """Initializes the PyKokoro ONNX synthesizer instance once."""
@@ -162,9 +298,10 @@ class DualLanguageTTSService:
                 self._is_initialized = True
                 self._init_error = None
                 logger.info(
-                    "PyKokoro TTS initialized! (Voice: %s, Rate: %d Hz). Legacy macOS voice: %s (%s)",
+                    "PyKokoro TTS initialized! (Voice: %s, Rate: %d Hz, Distribution: %s). Legacy macOS voice: %s (%s)",
                     self.default_voice,
                     self.sample_rate,
+                    self._resolved_distribution or "pykokoro-default",
                     self.kannada_voice,
                     "available" if os.path.exists(self.say_bin) else "unavailable",
                 )

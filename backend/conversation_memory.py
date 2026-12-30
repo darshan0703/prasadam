@@ -136,6 +136,12 @@ def project_clarification_for_llm(
     }
     if disc_query:
         out["latest_discovery_query"] = disc_query
+    clar_sec_ids = [s for s in (clar_payload.get("clarification_section_ids") or []) if s]
+    if clar_sec_ids:
+        out["section_ids"] = clar_sec_ids
+    clar_cat_ids = [c for c in (clar_payload.get("clarification_category_ids") or []) if c]
+    if clar_cat_ids:
+        out["category_ids"] = clar_cat_ids
     pending = clar_payload.get("pending_requests") or []
     if pending:
         out["pending_requests"] = list(pending)

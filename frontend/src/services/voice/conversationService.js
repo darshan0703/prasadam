@@ -266,9 +266,11 @@ export async function sendAudioForTranscription(blob, mimeType = "audio/webm", o
       ? options.language.trim()
       : null;
 
-  const sttUrl = reqLang
-    ? `/stt?language=${encodeURIComponent(reqLang)}`
-    : "/stt";
+  const params = new URLSearchParams();
+  if (reqLang) params.set("language", reqLang);
+  if (options?.utteranceId) params.set("utterance_id", String(options.utteranceId));
+  const qs = params.toString();
+  const sttUrl = qs ? `/stt?${qs}` : "/stt";
 
   const t0 = typeof performance !== "undefined" ? performance.now() : 0;
   const response = await fetch(sttUrl, {
@@ -300,6 +302,37 @@ export async function sendAudioForTranscription(blob, mimeType = "audio/webm", o
     markPerf(iid, "stt_response_complete", { stt_ms: Number((performance.now() - t0).toFixed(3)) });
   }
   return parsed;
+}
+
+export async function sendPartialAudioForTranscription(blob, mimeType = "audio/wav", options = {}) {
+  const formData = new FormData();
+  formData.append("file", blob, "partial_audio.wav");
+  const sid = getStoredSessionId("");
+  const headers = {};
+  if (sid) headers["X-Session-ID"] = sid;
+
+  const params = new URLSearchParams();
+  const reqLang =
+    typeof options?.language === "string" &&
+    options.language.trim() &&
+    options.language.trim().toLowerCase() !== "auto"
+      ? options.language.trim()
+      : null;
+  if (reqLang) params.set("language", reqLang);
+  if (options?.utteranceId) params.set("utterance_id", String(options.utteranceId));
+  if (options?.transcriptVersion != null) params.set("transcript_version", String(options.transcriptVersion));
+  const qs = params.toString();
+
+  const response = await fetch(qs ? `/stt/partial?${qs}` : "/stt/partial", {
+    method: "POST",
+    headers,
+    body: formData,
+    signal: options?.signal,
+  });
+  if (!response.ok) {
+    return { success: false };
+  }
+  return response.json();
 }
 
 export async function classifyBargeIn(transcript, assistantSpokenText = "", options = {}) {

@@ -64,6 +64,9 @@ class MultilingualSTTService:
     def __init__(self):
         self._models: Dict[str, Any] = {}
         self._lock = threading.Lock()
+        # Whisper PyTorch models install mutable forward hooks for KV caching during decode(),
+        # so inference calls must never execute concurrently on the shared model instance.
+        self._inference_lock = threading.Lock()
         self._ffmpeg_path = self._resolve_ffmpeg_path()
 
     @staticmethod
@@ -201,11 +204,32 @@ class MultilingualSTTService:
         language: Optional[str] = None,
         prompt_override: Optional[Union[str, List[int]]] = None,
         prompt_tokens_override: Optional[List[int]] = None,
+        diag_out: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Transcribes customer audio via one shared multilingual Whisper path.
         When `language` is None or "auto", runs native per-utterance language detection.
         """
+        with self._inference_lock:
+            return self._transcribe_audio_unlocked(
+                audio_bytes=audio_bytes,
+                filename=filename,
+                language=language,
+                prompt_override=prompt_override,
+                prompt_tokens_override=prompt_tokens_override,
+                diag_out=diag_out,
+            )
+
+    def _transcribe_audio_unlocked(
+        self,
+        audio_bytes: bytes,
+        filename: str = "audio.wav",
+        language: Optional[str] = None,
+        prompt_override: Optional[Union[str, List[int]]] = None,
+        prompt_tokens_override: Optional[List[int]] = None,
+        diag_out: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Executes Whisper transcription while caller holds `self._inference_lock`."""
         t0 = time.perf_counter()
         if not audio_bytes:
             return {"success": False, "message": "Uploaded audio file is empty."}
@@ -284,6 +308,7 @@ class MultilingualSTTService:
                     _detect_from_features(audio_features)
                     decode_lang = detected_language or explicit_lang
                     active_en_prompt: Optional[Union[str, List[int]]] = None
+                    active_en_prompt_source = "none"
                     if decode_lang == "en":
                         is_ml_model = bool(getattr(model, "is_multilingual", True))
                         if (
@@ -293,14 +318,43 @@ class MultilingualSTTService:
                         ):
                             # Pre-tokenized IDs share the exact small.en (multilingual=False) tokenizer.
                             active_en_prompt = [int(t) for t in prompt_tokens_override]
+                            active_en_prompt_source = "dynamic_or_fallback_token_ids"
                         elif not is_ml_model and isinstance(prompt_override, (list, tuple)) and 0 < len(prompt_override) <= 220:
                             active_en_prompt = [int(t) for t in prompt_override]
+                            active_en_prompt_source = "prompt_override_token_ids"
                         elif isinstance(prompt_override, str) and prompt_override.strip():
                             active_en_prompt = prompt_override.strip()
+                            active_en_prompt_source = "prompt_override_str"
                         elif not is_ml_model and PRASADAM_ENGLISH_ACOUSTIC_PROMPT_TOKENS:
                             active_en_prompt = list(PRASADAM_ENGLISH_ACOUSTIC_PROMPT_TOKENS)
+                            active_en_prompt_source = "static_fallback_token_ids"
                         else:
                             active_en_prompt = PRASADAM_ENGLISH_ACOUSTIC_PROMPT
+                            active_en_prompt_source = "static_fallback_str"
+                    if isinstance(diag_out, dict):
+                        n_ctx = int(getattr(getattr(model, "dims", None), "n_text_ctx", 448) or 448)
+                        max_prompt_toks = n_ctx // 2 - 1
+                        if isinstance(active_en_prompt, list):
+                            passed_type = "token_ids"
+                            passed_tok_count = len(active_en_prompt)
+                        elif isinstance(active_en_prompt, str):
+                            passed_type = "str"
+                            passed_tok_count = dynamic_stt_vocab_builder.count_prompt_tokens(active_en_prompt)
+                        else:
+                            passed_type = "none"
+                            passed_tok_count = 0
+                        diag_out.update({
+                            "model_name": model_name,
+                            "is_multilingual_model": bool(getattr(model, "is_multilingual", False)),
+                            "decode_lang": decode_lang,
+                            "decode_path": "whisper.decode",
+                            "prompt_source_at_decoder": active_en_prompt_source,
+                            "passed_type": passed_type,
+                            "passed_token_count": passed_tok_count,
+                            "whisper_max_prompt_tokens": max_prompt_toks,
+                            "silently_truncated": passed_tok_count > max_prompt_toks,
+                            "decoder_kv_cache_reused": False,
+                        })
                     dec_kwargs: Dict[str, Any] = {
                         "language": decode_lang,
                         "fp16": False,
@@ -360,11 +414,27 @@ class MultilingualSTTService:
                     transcribe_kwargs["language"] = decode_lang
                 # Apply English menu spelling hint ONLY when decoding English so Kannada never gets Latin/loop bias
                 if decode_lang == "en":
+                    used_override = isinstance(prompt_override, str) and bool(prompt_override.strip())
                     transcribe_kwargs["initial_prompt"] = (
                         prompt_override.strip()
-                        if (isinstance(prompt_override, str) and prompt_override.strip())
+                        if used_override
                         else PRASADAM_ENGLISH_ACOUSTIC_PROMPT
                     )
+                    if isinstance(diag_out, dict):
+                        ptxt = transcribe_kwargs["initial_prompt"]
+                        ptok = dynamic_stt_vocab_builder.count_prompt_tokens(ptxt)
+                        diag_out.update({
+                            "model_name": model_name,
+                            "is_multilingual_model": bool(getattr(model, "is_multilingual", False)),
+                            "decode_lang": decode_lang,
+                            "decode_path": "model.transcribe",
+                            "prompt_source_at_decoder": "prompt_override_str" if used_override else "static_fallback_str",
+                            "passed_type": "str",
+                            "passed_token_count": ptok,
+                            "whisper_max_prompt_tokens": 223,
+                            "silently_truncated": ptok > 223,
+                            "decoder_kv_cache_reused": False,
+                        })
 
                 result = model.transcribe(audio_array, **transcribe_kwargs)
                 transcript = (result.get("text") or "").strip()
@@ -387,6 +457,32 @@ class MultilingualSTTService:
         except Exception as exc:
             logger.warning("Whisper STT transcription failed: %s", exc)
             return {"success": False, "message": f"Speech recognition failed: {exc}"}
+
+    def transcribe_partial_audio(
+        self,
+        audio_bytes: bytes,
+        filename: str = "partial_audio.wav",
+        language: Optional[str] = None,
+        prompt_override: Optional[str] = None,
+        prompt_tokens_override: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fast greedy partial transcription for in-flight utterances.
+        Never mutates state; skips immediately when Whisper is busy so it never
+        corrupts shared PyTorch KV-cache hooks or queues ahead of final /stt.
+        """
+        if not self._inference_lock.acquire(blocking=False):
+            return {"success": False, "cancelled": True, "reason": "stt_busy"}
+        try:
+            return self._transcribe_audio_unlocked(
+                audio_bytes=audio_bytes,
+                filename=filename,
+                language=language,
+                prompt_override=prompt_override,
+                prompt_tokens_override=prompt_tokens_override,
+            )
+        finally:
+            self._inference_lock.release()
 
 
 multilingual_stt_service = MultilingualSTTService()

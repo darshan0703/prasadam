@@ -80,7 +80,7 @@ coverage/
 experiments/
 datasets/
 exports/
-reports/
+/reports/
 
 # Local Model Weights
 *.gguf

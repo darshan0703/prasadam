@@ -37,7 +37,7 @@ import {
   cleanupRecorder,
   getRecorderPerfSnapshot,
 } from "./recorderService";
-import { sendAudioToWhisper } from "./whisperService";
+import { sendAudioToWhisper, sendPartialAudioToWhisper } from "./whisperService";
 import { validateWhisperTranscript } from "./transcriptFilter";
 import * as ttsService from "./ttsService";
 import { classifyBargeIn } from "./conversationService";
@@ -105,13 +105,9 @@ function markPostTtsEchoWindow(reason = "tts_ended") {
   clearPreRollBuffer(reason);
 }
 
-// Keep continuous playback-aware VAD monitoring active for conversation replies,
-// while keeping microphone strictly off during the initial startup greeting
+// Keep continuous playback-aware VAD monitoring active throughout all assistant speech,
+// including the initial startup greeting, so customers can barge in immediately.
 registerSpeechStartListener?.(() => {
-  if (optTtsCall("isGreetingSpeaking")) {
-    stopListening("greeting_speaking");
-    return;
-  }
   if (!stopping && sessionActive && transcriptCallback) {
     startPlaybackMonitoring();
   }
@@ -172,7 +168,21 @@ function clearRestartTimer() {
   }
 }
 
+let activePartialSttController = null;
+
+export function abortActivePartialStt() {
+  if (activePartialSttController) {
+    try {
+      activePartialSttController.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    activePartialSttController = null;
+  }
+}
+
 export function abortActiveStt() {
+  abortActivePartialStt();
   if (activeSttController) {
     try {
       activeSttController.abort();
@@ -325,11 +335,29 @@ async function _runCaptureLoop({ allowDuringPlayback = false, isBargeIn = false,
       cleanupRecorder();
     }
 
+    const captureUtteranceId = `utt_cap_${epoch}_${Date.now().toString(36)}`;
+
     await startRecording({
       isBargeIn,
       deferCaptureUntilSpeech: !isBargeIn,
       enableSilenceTimeout: !allowDuringPlayback && !isBargeIn,
+      onPartialAudio: !isBargeIn && !allowDuringPlayback
+        ? ({ blob, sequence }) => {
+          if (stopping || epoch !== listeningEpoch || sttSubmissionInFlight) return;
+          abortActivePartialStt();
+          const partialCtrl = new AbortController();
+          activePartialSttController = partialCtrl;
+          const languageOverride = resolveExplicitSttOverride(activeLanguagePreference);
+          sendPartialAudioToWhisper(blob, {
+            language: languageOverride,
+            utteranceId: captureUtteranceId,
+            transcriptVersion: sequence,
+            signal: partialCtrl.signal,
+          }).catch(() => { });
+        }
+        : null,
       onComplete: async ({ blob, mimeType, reason, durationMs }) => {
+        abortActivePartialStt();
         stopVoiceDetection();
         listeningActive = false;
         captureAllowDuringPlayback = false;
@@ -493,6 +521,7 @@ async function _runCaptureLoop({ allowDuringPlayback = false, isBargeIn = false,
           const sttResult = await sendAudioToWhisper(blob, {
             language: languageOverride,
             interactionId,
+            utteranceId: captureUtteranceId,
             signal: sttController.signal,
           });
 
@@ -916,8 +945,32 @@ export async function startListening(callback, onError, options = {}) {
   return _runCaptureLoop({ allowDuringPlayback: false, isBargeIn, silenceDelay });
 }
 
+export function primeListeningSession(callback, onError, options = {}) {
+  if (callback) {
+    transcriptCallback = callback;
+  }
+  if (onError) {
+    errorCallback = onError;
+  }
+  if (typeof options?.onInterruption === "function") {
+    interruptionHandler = options.onInterruption;
+  }
+  if (options?.onSilence !== undefined) {
+    silenceCallback = options.onSilence ?? null;
+  }
+  const requestedPref =
+    typeof options === "string"
+      ? options
+      : options?.lang ?? options?.languagePreference;
+  if (requestedPref !== undefined) {
+    activeLanguagePreference = requestedPref || "en";
+  }
+  stopping = false;
+  sessionActive = true;
+}
+
 export async function startPlaybackMonitoring() {
-  if (stopping || !sessionActive || !transcriptCallback || optTtsCall("isGreetingSpeaking")) return;
+  if (stopping || !sessionActive || !transcriptCallback) return;
   processingWatchActive = false;
   stopVoiceDetection();
   if (processingTurn) {
@@ -1040,8 +1093,8 @@ export function stopVoiceSession(diagnostics = {}) {
   const debugEnabled = isVoiceDebugEnabled();
   const isFailureTeardown = Boolean(
     diag.isError ||
-      diag.error ||
-      (!_EXPECTED_TEARDOWN_REASONS.has(reason) && /fail|error|disconnect|lost/i.test(String(reason)))
+    diag.error ||
+    (!_EXPECTED_TEARDOWN_REASONS.has(reason) && /fail|error|disconnect|lost/i.test(String(reason)))
   );
   const stackTrace =
     debugEnabled || isFailureTeardown

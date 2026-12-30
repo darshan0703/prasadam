@@ -1021,39 +1021,12 @@ export function VoiceConversationProvider({ children }) {
   executeAgentTurnRef.current = executeAgentTurn;
 
   // ====================================================
-  // LISTEN FOR CUSTOMER (SINGLE ENTRY POINT)
+  // SHARED VOICE CALLBACK REGISTRATION (GREETING + TURNS)
   // ====================================================
-  const listenForCustomer = useCallback(
+  const buildListeningHandlers = useCallback(
     (listenOptions = {}) => {
-      if (!voiceEnabledRef.current || processingRef.current || voiceService.isSpeaking()) {
-        logVoiceEvent("LISTENING_REARM_FAILED", {
-          reason: !voiceEnabledRef.current
-            ? "voice_disabled"
-            : processingRef.current
-              ? "processing_ref_busy"
-              : "tts_still_speaking",
-          source: listenOptions?.source || "direct",
-          turnId: listenOptions?.turnId ?? activeTurnIdRef.current,
-          sessionEpoch: activeSessionEpochRef.current,
-        });
-        return;
-      }
-
       const listenerSessionEpoch = activeSessionEpochRef.current;
       const capturedSessionId = getActiveSessionId();
-
-      logVoiceEvent("LISTENING_REARM_REQUESTED", {
-        source: listenOptions?.source || "direct",
-        turnId: listenOptions?.turnId ?? activeTurnIdRef.current,
-        sessionEpoch: listenerSessionEpoch,
-        isBargeIn: Boolean(listenOptions?.isBargeIn),
-      });
-
-      turnPhaseRef.current = "listening";
-      setVoiceState("listening");
-      if (!listenOptions.preserveError) {
-        setErrorMessage("");
-      }
 
       if (typeof handleVoiceInterruptionRef.current === "function") {
         optCall(voiceService, "setInterruptionHandler", handleVoiceInterruptionRef.current);
@@ -1148,29 +1121,90 @@ export function VoiceConversationProvider({ children }) {
         setErrorMessage(error?.message || "Microphone input unavailable.");
       };
 
+      const handleSilence = (info) => {
+        if (listenerSessionEpoch !== activeSessionEpochRef.current || !voiceEnabledRef.current) {
+          return;
+        }
+        if (info?.emptyOrUncertain && info?.uncertain && !info?.transcript) {
+          setErrorMessage("Didn't catch that clearly — please speak again.");
+        }
+      };
+
       listenForCustomerRef.current = {
         onTranscript: handleTranscript,
         onError: handleMicError,
         rearm: (opts) => {
           if (listenerSessionEpoch !== activeSessionEpochRef.current) return;
-          listenForCustomer(opts);
+          listenForCustomerRef.current?.start?.(opts);
         },
+        start: listenForCustomerRef.current?.start,
       };
 
-      const startPromise = voiceService.startListening(handleTranscript, handleMicError, {
-        lang: languagePreferenceRef.current || "en",
-        silenceDelay: listenOptions.silenceDelay ?? VOICE_CALIBRATION.VAD.silenceDelayMs,
-        isBargeIn: Boolean(listenOptions.isBargeIn),
-        onInterruption: handleVoiceInterruptionRef.current,
-        onSilence: (info) => {
-          if (listenerSessionEpoch !== activeSessionEpochRef.current || !voiceEnabledRef.current) {
-            return;
-          }
-          if (info?.emptyOrUncertain && info?.uncertain && !info?.transcript) {
-            setErrorMessage("Didn't catch that clearly — please speak again.");
-          }
+      return {
+        listenerSessionEpoch,
+        handleTranscript,
+        handleMicError,
+        options: {
+          lang: languagePreferenceRef.current || "en",
+          silenceDelay: listenOptions.silenceDelay ?? VOICE_CALIBRATION.VAD.silenceDelayMs,
+          isBargeIn: Boolean(listenOptions.isBargeIn),
+          onInterruption: handleVoiceInterruptionRef.current,
+          onSilence: handleSilence,
         },
+      };
+    },
+    [clearPendingContinuation, getActiveSessionId]
+  );
+
+  // ====================================================
+  // LISTEN FOR CUSTOMER (SINGLE ENTRY POINT)
+  // ====================================================
+  const listenForCustomer = useCallback(
+    (listenOptions = {}) => {
+      if (!voiceEnabledRef.current || processingRef.current || voiceService.isSpeaking()) {
+        logVoiceEvent("LISTENING_REARM_FAILED", {
+          reason: !voiceEnabledRef.current
+            ? "voice_disabled"
+            : processingRef.current
+              ? "processing_ref_busy"
+              : "tts_still_speaking",
+          source: listenOptions?.source || "direct",
+          turnId: listenOptions?.turnId ?? activeTurnIdRef.current,
+          sessionEpoch: activeSessionEpochRef.current,
+        });
+        return;
+      }
+
+      const {
+        listenerSessionEpoch,
+        handleTranscript,
+        handleMicError,
+        options: listenerOpts,
+      } = buildListeningHandlers(listenOptions);
+
+      logVoiceEvent("LISTENING_REARM_REQUESTED", {
+        source: listenOptions?.source || "direct",
+        turnId: listenOptions?.turnId ?? activeTurnIdRef.current,
+        sessionEpoch: listenerSessionEpoch,
+        isBargeIn: Boolean(listenOptions?.isBargeIn),
       });
+
+      turnPhaseRef.current = "listening";
+      setVoiceState("listening");
+      if (!listenOptions.preserveError) {
+        setErrorMessage("");
+      }
+
+      listenForCustomerRef.current = {
+        ...listenForCustomerRef.current,
+        rearm: (opts) => {
+          if (listenerSessionEpoch !== activeSessionEpochRef.current) return;
+          listenForCustomer(opts);
+        },
+        start: listenForCustomer,
+      };
+
+      const startPromise = voiceService.startListening(handleTranscript, handleMicError, listenerOpts);
       if (startPromise && typeof startPromise.catch === "function") {
         startPromise.catch((err) => {
           logVoiceEvent("LISTENING_REARM_FAILED", {
@@ -1183,13 +1217,14 @@ export function VoiceConversationProvider({ children }) {
         });
       }
     },
-    [clearPendingContinuation, getActiveSessionId]
+    [buildListeningHandlers]
   );
 
   useEffect(() => {
     listenForCustomerRef.current = {
       ...(listenForCustomerRef.current || {}),
       rearm: (opts) => listenForCustomer(opts),
+      start: listenForCustomer,
     };
   }, [listenForCustomer]);
 
@@ -1199,6 +1234,8 @@ export function VoiceConversationProvider({ children }) {
   const handleVoiceInterruption = useCallback(
     (info = {}) => {
       if (!voiceEnabledRef.current) return;
+      isStartingRef.current = false;
+      startupGreetingInFlightRef.current = false;
       const isShortConfirmed = info?.type === "confirmed_short_barge_in";
       cancelInFlightTurn({
         preserveAudio: isShortConfirmed,
@@ -1456,27 +1493,52 @@ export function VoiceConversationProvider({ children }) {
       setErrorMessage("");
 
       try {
-        Promise.resolve(voiceService.prepareVoiceInput()).catch((err) => {
+        const startSessionEpoch = activeSessionEpochRef.current;
+
+        // Acquire microphone, analyser, pre-roll buffer, and VAD before greeting TTS plays.
+        let micInitFailed = null;
+        try {
+          await Promise.resolve(voiceService.prepareVoiceInput());
+        } catch (err) {
           console.warn("Ambient microphone preparation notice:", err);
+          micInitFailed = err;
           micInitErrorRef.current = err;
-          if (
-            isMountedRef.current &&
-            voiceEnabledRef.current &&
-            !voiceService.isSpeaking() &&
-            !startupGreetingInFlightRef.current
-          ) {
-            processingRef.current = false;
-            turnPhaseRef.current = "error";
-            setVoiceState("error");
-            setErrorMessage(err?.message || "Microphone input unavailable.");
-          }
-        });
+        }
+
+        if (
+          startSessionEpoch !== activeSessionEpochRef.current ||
+          !voiceEnabledRef.current ||
+          !isMountedRef.current
+        ) {
+          isStartingRef.current = false;
+          return;
+        }
+
+        if (!micInitFailed) {
+          // Prime callbacks and mark session active right before greeting playback
+          // so playback-aware VAD monitoring starts immediately when the greeting begins.
+          const {
+            handleTranscript,
+            handleMicError,
+            options: listenerOpts,
+          } = buildListeningHandlers();
+          optCall(voiceService, "primeListeningSession", handleTranscript, handleMicError, listenerOpts);
+        }
 
         if (alreadyGreeted || voiceService.isSpeaking()) {
           if (alreadyGreeted && sessionId && sessionId !== "default-kiosk-session" && typeof window !== "undefined") {
             sessionStorage.setItem(`kiosk_greeting_played_${sessionId}`, "true");
           }
           isStartingRef.current = false;
+          if (micInitFailed) {
+            if (!voiceService.isSpeaking() && !startupGreetingInFlightRef.current) {
+              processingRef.current = false;
+              turnPhaseRef.current = "error";
+              setVoiceState("error");
+              setErrorMessage(micInitFailed?.message || "Microphone input unavailable.");
+            }
+            return;
+          }
           if (!voiceService.isSpeaking() && !startupGreetingInFlightRef.current) {
             listenForCustomer();
           }
@@ -1486,7 +1548,6 @@ export function VoiceConversationProvider({ children }) {
         markGreetingPlayed(sessionId);
 
         const greetingText = customGreeting || CANONICAL_ENGLISH_GREETING;
-        const startSessionEpoch = activeSessionEpochRef.current;
 
         setVoiceState("speaking");
         setSpeakingMessage(greetingText);
@@ -1499,7 +1560,14 @@ export function VoiceConversationProvider({ children }) {
             setVoiceState("idle");
             setSpeakingMessage("");
             if (voiceEnabledRef.current) {
-              listenForCustomer();
+              if (micInitErrorRef.current) {
+                processingRef.current = false;
+                turnPhaseRef.current = "error";
+                setVoiceState("error");
+                setErrorMessage(micInitErrorRef.current?.message || "Microphone input unavailable.");
+              } else {
+                listenForCustomer();
+              }
             }
           },
           {
@@ -1549,7 +1617,7 @@ export function VoiceConversationProvider({ children }) {
         setErrorMessage(error?.message || "Microphone access needed for voice.");
       }
     },
-    [flushPendingAudio, getActiveSessionId, listenForCustomer, markGreetingPlayed]
+    [buildListeningHandlers, flushPendingAudio, getActiveSessionId, listenForCustomer, markGreetingPlayed]
   );
 
   // ====================================================

@@ -4394,7 +4394,7 @@ def test_in_scope_browse_during_active_order_clarification_stays_on_clarificatio
 
 
 def test_active_section_autolock_widens_for_cross_category_and_keeps_same_section():
-    """Fix 4: Auto-locked active_section_id='hot_beverages' scopes 'coffee' locally, yet widens cleanly for 'desserts' and 'spicy'."""
+    """Phase 1: Auto-locked active_section_id='hot_beverages' stays strictly scoped without silent global fallback."""
     _, mem_c, ctx_coffee = _new_multi_item_ctx()
     mem_c.update_screen_context(screen="menu_items", category="beverages_and_sweets", section="hot_beverages")
     ctx_coffee.begin_round()
@@ -4402,13 +4402,14 @@ def test_active_section_autolock_widens_for_cross_category_and_keeps_same_sectio
     assert r_coffee["resolution_status"] != "not_found"
     assert all(it["section_id"] == "hot_beverages" for it in (r_coffee.get("items") or []))
 
+    # Without explicit category_id, 'desserts' inside auto-locked 'hot_beverages' must NOT silently widen globally.
     _, mem_d, ctx_dessert = _new_multi_item_ctx()
     mem_d.update_screen_context(screen="menu_items", category="beverages_and_sweets", section="hot_beverages")
     ctx_dessert.begin_round()
     r_dessert = ctx_dessert.execute_tool("browse_or_search_menu", {"query": "desserts", "mode": "browse"})
-    assert r_dessert["resolution_status"] != "not_found"
-    dessert_ids = {it["id"] for it in (r_dessert.get("items") or [])}
-    assert "carrot_halwa" in dessert_ids and "kashi_halwa" in dessert_ids
+    assert r_dessert["resolution_status"] == "not_found"
+    assert not (r_dessert.get("items") or [])
+    assert "Hot Beverages" in (r_dessert.get("next_action_guidance") or "")
 
     # Passing category_id='beverages_and_sweets' while active_section='hot_beverages' must search the full category, not trap in hot_beverages
     _, mem_d2, ctx_dessert2 = _new_multi_item_ctx()
@@ -4422,12 +4423,15 @@ def test_active_section_autolock_widens_for_cross_category_and_keeps_same_sectio
     dessert_ids2 = {it["id"] for it in (r_dessert2.get("items") or [])}
     assert "carrot_halwa" in dessert_ids2 and "kashi_halwa" in dessert_ids2
 
+    # Phase 1: attribute-only search inside active_section='hot_beverages' must stay strictly scoped
+    # (zero spicy drinks -> not_found, ZERO items from other categories).
     _, mem_s, ctx_spicy = _new_multi_item_ctx()
     mem_s.update_screen_context(screen="menu_items", category="beverages_and_sweets", section="hot_beverages")
     ctx_spicy.begin_round()
     r_spicy = ctx_spicy.execute_tool("browse_or_search_menu", {"spice_level": "spicy", "mode": "browse"})
-    assert r_spicy["resolution_status"] != "not_found"
-    assert len(r_spicy.get("items") or []) >= 5
+    assert r_spicy["resolution_status"] == "not_found"
+    assert not (r_spicy.get("items") or [])
+    assert all(it.get("section_id") == "hot_beverages" for it in (r_spicy.get("items") or []))
 
 
 def test_view_cart_produces_cart_navigation_action(monkeypatch):

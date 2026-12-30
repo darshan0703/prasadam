@@ -1142,43 +1142,109 @@ class TurnExecutionContext:
         effective_section_id = args.section_id
         effective_category_id = args.category_id
         auto_locked_active_section = False
+        auto_locked_clar_scope = False
         matched_sec_ids_pre: set[str] = set()
+        has_attr_filter_pre = bool(
+            args.dietary_filter
+            or args.spice_level
+            or args.serving_temperature
+            or args.max_price is not None
+            or args.include_ingredients
+            or args.exclude_ingredients
+            or args.exclude_keywords
+            or args.require_definite
+            or args.optional_only
+        )
+        # Priority 2: active browsing section/category context
         if (
             not effective_section_id
             and args.mode == "browse"
-            and query
+            and (query or has_attr_filter_pre)
             and self.memory.active_screen == "menu_items"
             and self.memory.active_section in self.section_meta
         ):
             active_sec = self.memory.active_section
             active_cat = self.section_meta[active_sec].get("parent_category")
             q_toks_pre = _norm_tokens(query)
-            for s_id, s_meta in self.section_meta.items():
-                sec_en_pre = (s_meta.get("canonical_name") or "").lower()
-                sec_kn_pre = (s_meta.get("kannada_name") or "").lower()
-                sec_words_pre = _norm_tokens(f"{sec_en_pre} {sec_kn_pre}")
-                if max((_word_similarity(qt, sw) for qt in q_toks_pre for sw in sec_words_pre), default=0.0) >= 0.82:
-                    matched_sec_ids_pre.add(s_id)
+            if q_toks_pre:
+                for s_id, s_meta in self.section_meta.items():
+                    sec_en_pre = (s_meta.get("canonical_name") or "").lower()
+                    sec_kn_pre = (s_meta.get("kannada_name") or "").lower()
+                    sec_words_pre = _norm_tokens(f"{sec_en_pre} {sec_kn_pre}")
+                    if max((_word_similarity(qt, sw) for qt in q_toks_pre for sw in sec_words_pre), default=0.0) >= 0.82:
+                        matched_sec_ids_pre.add(s_id)
             if (
                 not effective_category_id
                 or (effective_category_id == active_cat and active_sec in matched_sec_ids_pre)
             ) and (not matched_sec_ids_pre or active_sec in matched_sec_ids_pre):
                 effective_section_id = active_sec
                 auto_locked_active_section = not matched_sec_ids_pre
+        elif (
+            not effective_section_id
+            and not effective_category_id
+            and args.mode == "browse"
+            and (query or has_attr_filter_pre)
+            and self.memory.active_screen in ("subcategories", "menu_items")
+            and self.memory.active_category in self.category_meta
+        ):
+            effective_category_id = self.memory.active_category
+            auto_locked_active_section = True
+        # Priority 3: pending clarification's authoritative category/section scope
+        elif (
+            not effective_section_id
+            and not effective_category_id
+            and args.mode == "browse"
+            and (query or has_attr_filter_pre)
+            and (self.memory.active_screen == "clarification" or self._starting_screen == "clarification")
+        ):
+            active_clar_pre = self.memory.get_clarification_state()
+            if isinstance(active_clar_pre, dict) and active_clar_pre.get("active"):
+                clar_secs_pre, clar_cats_pre = self._clarification_scope_sets(active_clar_pre)
+                valid_clar_secs = [s for s in sorted(clar_secs_pre) if s in self.section_meta]
+                valid_clar_cats = [c for c in sorted(clar_cats_pre) if c in self.category_meta]
+                # Do not trap explicit category/section-name navigation (e.g. "Show me starters") inside the clarification domain,
+                # while keeping ingredient/attribute queries (e.g. "rice", "paneer", "cheese") strictly locked to it.
+                q_toks_clar = _norm_tokens(query)
+                names_other_domain = False
+                if q_toks_clar:
+                    from ingredient_knowledge import resolve_active_ingredient_ids
+                    is_ingredient_query = bool(resolve_active_ingredient_ids(q_toks_clar, primary_match_count=0))
+                    if not is_ingredient_query:
+                        for s_id, s_meta in self.section_meta.items():
+                            sec_words_c = _norm_tokens(f"{s_meta.get('canonical_name') or ''} {s_meta.get('kannada_name') or ''}")
+                            if max((_word_similarity(qt, sw) for qt in q_toks_clar for sw in sec_words_c), default=0.0) >= 0.85:
+                                if s_id not in clar_secs_pre:
+                                    names_other_domain = True
+                                    break
+                        if not names_other_domain:
+                            for c_id, c_meta in self.category_meta.items():
+                                cat_words_c = _norm_tokens(f"{c_meta.get('title_english') or ''} {c_meta.get('title_kannada') or ''}")
+                                if max((_word_similarity(qt, cw) for qt in q_toks_clar for cw in cat_words_c), default=0.0) >= 0.85:
+                                    if c_id not in clar_cats_pre:
+                                        names_other_domain = True
+                                        break
+                if not names_other_domain:
+                    if len(valid_clar_secs) == 1:
+                        effective_section_id = valid_clar_secs[0]
+                        effective_category_id = self.section_meta[effective_section_id].get("parent_category")
+                        auto_locked_clar_scope = True
+                    elif len(valid_clar_cats) == 1:
+                        effective_category_id = valid_clar_cats[0]
+                        auto_locked_clar_scope = True
 
         widened_scope = False
 
         # Filter pool strictly from authoritative catalog
         t_db0 = time.perf_counter()
-        with perf_span("database", "catalog_pool_lookup", meta={"section_id": effective_section_id, "category_id": args.category_id}):
+        with perf_span("database", "catalog_pool_lookup", meta={"section_id": effective_section_id, "category_id": effective_category_id}):
             if effective_section_id:
                 full_pool = [
                     self.all_items[it["id"]]
                     for it in self.section_items_db.get(effective_section_id, [])
                     if it.get("id") in self.all_items
                 ]
-            elif args.category_id:
-                allowed_secs = set(self.category_meta[args.category_id]["sections"])
+            elif effective_category_id:
+                allowed_secs = set(self.category_meta[effective_category_id]["sections"])
                 full_pool = [it for it in self.all_items.values() if it.get("section_id") in allowed_secs]
             else:
                 full_pool = list(self.all_items.values())
@@ -1195,7 +1261,7 @@ class TurnExecutionContext:
             require_definite=bool(args.require_definite),
             allow_optional=bool(args.allow_optional),
             optional_only=bool(args.optional_only),
-            category_id=args.category_id,
+            category_id=effective_category_id,
             section_id=effective_section_id,
         )
         excluded_toks = _norm_tokens(" ".join(str(x) for x in merged_excl_args if x))
@@ -1756,13 +1822,33 @@ class TurnExecutionContext:
                 )
                 or any(mc.get("category_id") != effective_category_id for mc in matching_categories)
             )
-            if (auto_locked_active_section or (cross_domain_match and not has_explicit_filters)) and not selected:
-                # Active screen section/category context yielded no matches for a cross-domain query; widen to full catalogue cleanly.
+            if (
+                not auto_locked_clar_scope
+                and cross_domain_match
+                and not has_explicit_filters
+                and not selected
+            ):
+                # Only widen active menu_items browse context when the query explicitly names another domain/category.
+                # NEVER silently widen an auto-locked attribute/ingredient search (browse or clarification) to global.
                 effective_section_id = None
                 effective_category_id = None
                 widened_scope = True
                 selected, total_matches_count, resolution_info, is_subset_filter, subset_toks = _evaluate_query_pool(
                     list(self.all_items.values()), None, None
+                )
+            elif (auto_locked_clar_scope or auto_locked_active_section) and not selected:
+                scope_label = (
+                    (self.section_meta.get(effective_section_id or "") or {}).get("canonical_name")
+                    or (self.category_meta.get(effective_category_id or "") or {}).get("title_english")
+                    or effective_section_id
+                    or effective_category_id
+                    or "this category"
+                )
+                resolution_info["resolution_status"] = "not_found"
+                resolution_info["next_action_guidance"] = (
+                    f"No matching items were found in '{scope_label}' for '{query or 'those criteria'}'. "
+                    "Do NOT search globally and do NOT invent items. Tell the customer clearly there are no matching options in that category"
+                    + (" and let them continue their pending clarification." if auto_locked_clar_scope else ".")
                 )
         else:
             subset_toks = []
@@ -2030,10 +2116,19 @@ class TurnExecutionContext:
                 for it in selected
                 if it.get("section_id")
             }
-            overlaps_clar_domain = bool(
+            explicit_in_clar_scope = bool(
+                (args.category_id and clar_cats and args.category_id in clar_cats)
+                or (args.section_id and clar_secs and args.section_id in clar_secs)
+            )
+            # Only treat a browse query as an in-place refinement of the active clarification
+            # when explicitly scoped to it OR when all matched categories stay inside it.
+            # Cross-category ingredient/attribute questions (e.g. "anything in paneer?" during
+            # a dosa clarification) must use isolated `browse_selection` so the original
+            # pending clarification options and quantity remain 100% untouched.
+            scoped_to_clar_domain = bool(
                 not clar_cats
-                or (selected_cats & clar_cats)
-                or any(it.get("section_id") in clar_secs for it in selected)
+                or explicit_in_clar_scope
+                or (bool(selected_cats) and selected_cats <= clar_cats)
             )
             cross_cat_named = bool(
                 matching_categories
@@ -2049,10 +2144,11 @@ class TurnExecutionContext:
             if (
                 has_discovery_term
                 and is_browse_discovery
+                and not auto_locked_clar_scope
                 and not explicit_cat_outside
                 and not explicit_sec_outside
                 and not cross_cat_named
-                and overlaps_clar_domain
+                and scoped_to_clar_domain
             ):
                 disc_label = query or "matching options"
                 clar_refreshed_payload = self._refresh_clarification_candidates(

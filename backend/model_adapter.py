@@ -2535,6 +2535,86 @@ class ModelAdapter:
             "error": last_err or f"{provider_label} tool request failed",
         }
 
+    def prefill_with_tools(
+        self,
+        *,
+        system_prompt: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        timeout: float = 5.0,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Executes a strictly read-only prompt prefill (max_tokens=0, cache_prompt=True)
+        against llama_server / lm_studio. Discards any 1-token output and NEVER returns
+        or executes tool_calls.
+        """
+        provider_name = self._get_primary_provider()
+        if provider_name not in ("llama_server", "lm_studio"):
+            return {"ok": False, "prefill_only": True, "skipped": True, "reason": f"unsupported_provider:{provider_name}"}
+        if not self._is_provider_configured(provider_name):
+            return {"ok": False, "prefill_only": True, "skipped": True, "reason": "not_configured"}
+        if cancel_check is not None and cancel_check():
+            return {"ok": False, "prefill_only": True, "cancelled": True}
+
+        url, headers, model, _ = self._get_openai_compat_config(
+            provider_name, timeout=timeout, default_groq_timeout=timeout
+        )
+        openai_messages = self._build_openai_messages(system_prompt, messages)
+        openai_tools = self._build_openai_tools(tools or [])
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": openai_messages,
+            "temperature": 0.0,
+            "max_tokens": 0,
+            "stream": False,
+            "cache_prompt": True,
+        }
+        eff_reasoning = self._get_lm_studio_reasoning_effort()
+        if eff_reasoning is not None:
+            payload["reasoning_effort"] = eff_reasoning
+            if eff_reasoning == "none":
+                payload["enable_thinking"] = False
+        if openai_tools:
+            payload["tools"] = openai_tools
+            payload["tool_choice"] = "auto"
+
+        t0 = time.perf_counter()
+        try:
+            body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            sess = self._get_http_session()
+            resp = sess.post(url, data=body_bytes, headers=headers, timeout=timeout)
+            dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            if resp.status_code != 200:
+                return {
+                    "ok": False,
+                    "prefill_only": True,
+                    "duration_ms": dur_ms,
+                    "error": f"HTTP {resp.status_code}",
+                }
+            data = resp.json() if resp.content else {}
+            timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            pt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+            return {
+                "ok": True,
+                "prefill_only": True,
+                "provider": provider_name,
+                "model": data.get("model") or model,
+                "duration_ms": dur_ms,
+                "cache_n": timings.get("cache_n", pt_details.get("cached_tokens")),
+                "prompt_n": timings.get("prompt_n"),
+                "prompt_ms": timings.get("prompt_ms"),
+                "prompt_tokens": usage.get("prompt_tokens"),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "prefill_only": True,
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "error": self._sanitize_error(exc),
+            }
+
     def _generate_groq_with_tools(
         self,
         *,

@@ -705,8 +705,8 @@ describe("Single English Intelligent Voice Pipeline — Barge-In, Pause Recovery
     expect(screen.getByTestId("speaking-message").textContent).toBe("Sure, iced black coffee added.");
   });
 
-  it("coordinates startup greeting with mic so greeting playback is never recorded/transcribed as customer speech", async () => {
-    sessionStorage.setItem("session_id", "greeting-mic-isolation-session");
+  it("keeps playback-aware mic monitoring active during startup greeting without echo false-triggers, then continues normal listening", async () => {
+    sessionStorage.setItem("session_id", "greeting-mic-monitor-session");
 
     const sttSpy = vi.spyOn(conversationApi, "sendAudioForTranscription");
     vi.spyOn(global, "fetch").mockResolvedValue({
@@ -729,18 +729,20 @@ describe("Single English Intelligent Voice Pipeline — Barge-In, Pause Recovery
 
     await waitFor(() => expect(screen.getByTestId("voice-state").textContent).toBe("speaking"));
     expect(ttsService.isGreetingSpeaking()).toBe(true);
-    // Microphone listening MUST stay inactive while initial greeting plays
-    expect(isListening()).toBe(false);
+    // Playback-aware microphone monitoring MUST remain active during initial greeting
+    await waitFor(() => expect(isListening()).toBe(true));
+    await waitFor(() => expect(rafCallbacks.size).toBeGreaterThan(0));
 
-    // Even if speaker sound enters mic level during greeting playback, /stt must NOT be called
-    audioLevel = 0.22;
+    // Low-level speaker echo below interruption threshold MUST NOT trigger barge-in or /stt
+    audioLevel = 0.03;
     stepRafAndTime(500);
-    emitAudioFrame(0.22);
+    emitAudioFrame(0.03);
     audioLevel = 0.0;
     stepRafAndTime(800);
     expect(sttSpy).not.toHaveBeenCalled();
+    expect(ttsService.isGreetingSpeaking()).toBe(true);
 
-    // Finish greeting playback -> after 350ms acoustic cooldown, mic begins listening cleanly
+    // Finish greeting playback -> after 350ms acoustic cooldown, normal listening continues cleanly
     const ttsAudios = audioInstances.filter((a) => String(a.src || "").startsWith("blob:"));
     const greetingAudio = ttsAudios[ttsAudios.length - 1];
     await act(async () => {
@@ -751,6 +753,144 @@ describe("Single English Intelligent Voice Pipeline — Barge-In, Pause Recovery
     await waitFor(() => expect(isListening()).toBe(true));
     expect(ttsService.isGreetingSpeaking()).toBe(false);
     expect(sttSpy).not.toHaveBeenCalled();
+  });
+
+  it("allows sustained barge-in during initial greeting: ducks, cancels greeting, preserves initial words, submits once with no duplicate turns", async () => {
+    sessionStorage.setItem("session_id", "greeting-barge-in-session");
+
+    const sttSpy = vi
+      .spyOn(conversationApi, "sendAudioForTranscription")
+      .mockResolvedValueOnce({
+        success: true,
+        text: "Two masala dosas please.",
+        detected_language: "en",
+        language_probability: 1.0,
+        model: "small.en",
+      });
+    const msgSpy = vi
+      .spyOn(conversationApi, "sendCustomerMessage")
+      .mockResolvedValueOnce({
+        message: "Added two Masala Dosas.",
+        intent: "add_to_cart",
+        screen: "menu_items",
+        actions: [],
+        data: { cart: [] },
+      });
+    vi.spyOn(global, "fetch").mockResolvedValue({
+      ok: true,
+      blob: () => Promise.resolve(new Blob(["mock-kokoro-wav"], { type: "audio/wav" })),
+      headers: { get: vi.fn((k) => (k === "X-TTS-Engine" ? "kokoro" : k === "X-TTS-Voice" ? "af_heart" : "false")) },
+    });
+
+    render(
+      <MemoryRouter>
+        <VoiceConversationProvider>
+          <TestHarness />
+        </VoiceConversationProvider>
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      screen.getByTestId("start-voice").click();
+    });
+
+    await waitFor(() => expect(screen.getByTestId("voice-state").textContent).toBe("speaking"));
+    await waitFor(() => expect(isListening()).toBe(true));
+    await waitFor(() => expect(rafCallbacks.size).toBeGreaterThan(0));
+
+    const ttsAudios = audioInstances.filter((a) => String(a.src || "").startsWith("blob:"));
+    expect(ttsAudios.length).toBeGreaterThanOrEqual(1);
+    const greetingAudio = ttsAudios[ttsAudios.length - 1];
+    greetingAudio.currentTime = 1.2;
+    greetingAudio.duration = 3.0;
+
+    // Seed pre-roll PCM representing initial spoken words right before onset confirmation
+    emitAudioFrame(0.16);
+
+    // Onset (~200ms) ducks greeting audio immediately
+    audioLevel = 0.18;
+    stepRafAndTime(260);
+    emitAudioFrame(0.18);
+    expect(greetingAudio.volume).toBeCloseTo(0.15, 2);
+
+    // Sustained interruption (>= 520ms) cancels greeting playback
+    stepRafAndTime(340);
+    emitAudioFrame(0.18);
+    await waitFor(() => expect(greetingAudio.pause).toHaveBeenCalled());
+    expect(ttsService.isSpeaking()).toBe(false);
+    expect(ttsService.isGreetingSpeaking()).toBe(false);
+
+    // Customer finishes speaking -> WAV (with pre-roll + initial words) sent to Whisper once
+    audioLevel = 0.0;
+    stepRafAndTime(720);
+
+    await waitFor(() => expect(sttSpy).toHaveBeenCalledTimes(1));
+    const submittedBlob = sttSpy.mock.calls[0][0];
+    expect(submittedBlob).toBeTruthy();
+    expect(submittedBlob.size).toBeGreaterThan(3200);
+
+    await waitFor(() => expect(msgSpy).toHaveBeenCalledTimes(1));
+    expect(msgSpy.mock.calls[0][0]).toBe("Two masala dosas please.");
+    expect(msgSpy.mock.calls[0][4].interruptedAssistantContext).toMatchObject({
+      fullText: CANONICAL_ENGLISH_GREETING,
+      wasInterrupted: true,
+    });
+  });
+
+  it("resumes initial greeting when customer gives a short passive backchannel ('mm-hm')", async () => {
+    sessionStorage.setItem("session_id", "greeting-backchannel-session");
+
+    vi.spyOn(conversationApi, "sendAudioForTranscription").mockResolvedValueOnce({
+      success: true,
+      text: "mm-hm",
+      detected_language: "en",
+      language_probability: 0.95,
+      model: "small.en",
+    });
+    const bargeSpy = vi.spyOn(conversationApi, "classifyBargeIn").mockResolvedValueOnce({
+      decision: "BACKCHANNEL",
+    });
+    const msgSpy = vi.spyOn(conversationApi, "sendCustomerMessage");
+    vi.spyOn(global, "fetch").mockResolvedValue({
+      ok: true,
+      blob: () => Promise.resolve(new Blob(["mock-kokoro-wav"], { type: "audio/wav" })),
+      headers: { get: vi.fn((k) => (k === "X-TTS-Engine" ? "kokoro" : k === "X-TTS-Voice" ? "af_heart" : "false")) },
+    });
+
+    render(
+      <MemoryRouter>
+        <VoiceConversationProvider>
+          <TestHarness />
+        </VoiceConversationProvider>
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      screen.getByTestId("start-voice").click();
+    });
+
+    await waitFor(() => expect(screen.getByTestId("voice-state").textContent).toBe("speaking"));
+    await waitFor(() => expect(isListening()).toBe(true));
+    await waitFor(() => expect(rafCallbacks.size).toBeGreaterThan(0));
+
+    const ttsAudios = audioInstances.filter((a) => String(a.src || "").startsWith("blob:"));
+    const greetingAudio = ttsAudios[ttsAudios.length - 1];
+    const initialPlayCalls = greetingAudio.play.mock.calls.length;
+
+    // Brief 260ms backchannel (< 520ms) then silence
+    audioLevel = 0.16;
+    stepRafAndTime(260);
+    emitAudioFrame(0.16);
+    audioLevel = 0.0;
+    stepRafAndTime(720);
+
+    await waitFor(() => expect(bargeSpy).toHaveBeenCalledTimes(1));
+    expect(greetingAudio.pause).toHaveBeenCalled();
+    await waitFor(() => expect(greetingAudio.play.mock.calls.length).toBeGreaterThan(initialPlayCalls));
+    expect(greetingAudio.volume).toBeCloseTo(1.0, 2);
+    expect(ttsService.isSpeaking()).toBe(true);
+    expect(ttsService.isGreetingSpeaking()).toBe(true);
+    expect(msgSpy).not.toHaveBeenCalled();
   });
 
   it("executes final complete navigation when an earlier pos_state had no navigation action", async () => {

@@ -18,6 +18,7 @@ vi.mock("../services/voice/voiceService", () => ({
   }),
   stopSpeaking: vi.fn(),
   prepareVoiceInput: vi.fn().mockResolvedValue(true),
+  primeListeningSession: vi.fn(),
   setInterruptionHandler: vi.fn(),
   stopVoiceSession: vi.fn(),
   updateListeningLanguage: vi.fn(),
@@ -293,5 +294,76 @@ describe("Prasadam — English-First Initial Greeting", () => {
 
     expect(mockPlay).toHaveBeenCalledTimes(1);
     expect(sessionStorage.getItem("kiosk_greeting_played_session-autoplay-blocked")).toBe("true");
+  });
+
+  it("initializes microphone and primes listening callbacks before speaking the greeting", async () => {
+    sessionStorage.setItem("session_id", "session-startup-order");
+    const callOrder = [];
+    let resolveMic;
+    voiceService.prepareVoiceInput.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          callOrder.push("prepareVoiceInput");
+          resolveMic = resolve;
+        })
+    );
+    voiceService.primeListeningSession.mockImplementationOnce(() => {
+      callOrder.push("primeListeningSession");
+    });
+    voiceService.speak.mockImplementationOnce(() => {
+      callOrder.push("speak");
+    });
+
+    render(
+      <MemoryRouter>
+        <VoiceConversationProvider>
+          <TestKioskView />
+        </VoiceConversationProvider>
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      screen.getByTestId("start-voice-btn").click();
+    });
+
+    // Greeting must NOT play until mic initialization finishes
+    expect(callOrder).toEqual(["prepareVoiceInput"]);
+    expect(voiceService.speak).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMic(true);
+    });
+
+    await waitFor(() => expect(callOrder).toEqual(["prepareVoiceInput", "primeListeningSession", "speak"]));
+  });
+
+  it("still plays the greeting and skips priming if microphone initialization fails", async () => {
+    sessionStorage.setItem("session_id", "session-mic-fail-greeting");
+    let finishGreeting;
+    voiceService.prepareVoiceInput.mockRejectedValueOnce(new Error("Mic permission denied"));
+    voiceService.speak.mockImplementationOnce((_text, onComplete) => {
+      finishGreeting = onComplete;
+    });
+
+    render(
+      <MemoryRouter>
+        <VoiceConversationProvider>
+          <TestKioskView />
+        </VoiceConversationProvider>
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      screen.getByTestId("start-voice-btn").click();
+    });
+
+    await waitFor(() => expect(voiceService.speak).toHaveBeenCalledTimes(1));
+    expect(voiceService.primeListeningSession).not.toHaveBeenCalled();
+
+    await act(async () => {
+      finishGreeting?.();
+    });
+
+    await waitFor(() => expect(screen.getByTestId("voice-state").textContent).toBe("error"));
   });
 });

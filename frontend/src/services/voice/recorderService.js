@@ -33,6 +33,12 @@ let currentOnComplete = null;
 let currentOnError = null;
 let stopResolvers = [];
 let recordingTimer = null;
+let partialTimer = null;
+let partialIntervalTimer = null;
+let currentOnPartialAudio = null;
+let partialSeq = 0;
+let currentPartialInitialDelayMs = 1200;
+let currentPartialIntervalMs = 1000;
 let recordingStartedPerf = null;
 let firstSpeechPerf = null;
 
@@ -322,6 +328,9 @@ function appendCurrentPreRollToActive(isBargeIn = false) {
 export async function startRecording({
   onComplete,
   onError,
+  onPartialAudio = null,
+  partialInitialDelayMs = 1200,
+  partialIntervalMs = 1000,
   isBargeIn = false,
   deferCaptureUntilSpeech = false,
   enableSilenceTimeout = null,
@@ -332,6 +341,10 @@ export async function startRecording({
 
   currentOnComplete = onComplete || null;
   currentOnError = onError || null;
+  currentOnPartialAudio = typeof onPartialAudio === "function" ? onPartialAudio : null;
+  currentPartialInitialDelayMs = Math.max(400, Number(partialInitialDelayMs) || 1200);
+  currentPartialIntervalMs = Math.max(400, Number(partialIntervalMs) || 1000);
+  partialSeq = 0;
   stopResolvers = [];
   recordingStartedPerf = typeof performance !== "undefined" ? performance.now() : null;
   firstSpeechPerf = null;
@@ -391,6 +404,20 @@ export async function startRecording({
   }
 }
 
+function clearPartialTimers({ clearCallback = false } = {}) {
+  if (partialTimer) {
+    clearTimeout(partialTimer);
+    partialTimer = null;
+  }
+  if (partialIntervalTimer) {
+    clearInterval(partialIntervalTimer);
+    partialIntervalTimer = null;
+  }
+  if (clearCallback) {
+    currentOnPartialAudio = null;
+  }
+}
+
 export function notifySpeechStarted({ isBargeIn = false } = {}) {
   if (!isPcmRecording) return;
 
@@ -419,9 +446,40 @@ export function notifySpeechStarted({ isBargeIn = false } = {}) {
       stopRecording("max_speech_duration_timeout");
     }
   }, VOICE_CALIBRATION.RECORDER.maxSpeechDurationMs);
+
+  clearPartialTimers();
+  if (currentOnPartialAudio && !isBargeIn) {
+    const emitPartialSnapshot = () => {
+      if (!isPcmRecording || deferredUntilSpeech || !currentOnPartialAudio) return;
+      let totalSamples = 0;
+      for (const c of activePcmChunks) totalSamples += c.length;
+      if (totalSamples < Math.round((activeSampleRate || 16000) * 0.6)) return;
+      const flat = new Float32Array(totalSamples);
+      let off = 0;
+      for (const c of activePcmChunks) {
+        flat.set(c, off);
+        off += c.length;
+      }
+      const pcm16 = downsampleFloat32(flat, activeSampleRate, 16000);
+      const wavBuf = encodeWAV(pcm16, 16000);
+      const blob = new Blob([wavBuf], { type: "audio/wav" });
+      const durationMs = Math.round((pcm16.length / 16000) * 1000);
+      partialSeq += 1;
+      try {
+        currentOnPartialAudio({ blob, durationMs, sequence: partialSeq });
+      } catch {
+        // Isolate partial callback errors from capture
+      }
+    };
+    partialTimer = setTimeout(() => {
+      emitPartialSnapshot();
+      partialIntervalTimer = setInterval(emitPartialSnapshot, currentPartialIntervalMs);
+    }, currentPartialInitialDelayMs);
+  }
 }
 
 export function stopRecording(reason = "manual_stop") {
+  clearPartialTimers({ clearCallback: true });
   if (recordingTimer) {
     clearTimeout(recordingTimer);
     recordingTimer = null;
@@ -528,6 +586,7 @@ export function stopRecording(reason = "manual_stop") {
 }
 
 export function cleanupRecorder() {
+  clearPartialTimers({ clearCallback: true });
   if (recordingTimer) {
     clearTimeout(recordingTimer);
     recordingTimer = null;
